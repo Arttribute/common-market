@@ -19,6 +19,8 @@ import { createCommonsAccount } from './commons-account.mjs'
 import { createPersonalAgents } from './personal-agents.mjs'
 import { createAgentDesk } from './agent-desk.mjs'
 import { createPlatformActions } from './market-actions.mjs'
+import { createAgentAutomation } from './agent-automation.mjs'
+import { createEscrowAutomation } from './escrow-automation.mjs'
 import { createMarketReader } from './market-knowledge.mjs'
 import { createCommerce } from './commerce.mjs'
 import { createDelivery } from './service-delivery.mjs'
@@ -102,6 +104,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const markets = createMarkets({ store, connection, group })
   const live = createLiveEvents(env)
   const activity = createTransactionActivity({ store, connection, markets, broadcast: live.publish, fail })
+  const shareTransaction = (entry, receipt) => activity.record(entry, receipt.hash)
+    .catch(error => console.warn('Escrow activity refresh delayed', safeError(error)))
   const personalAgents = createPersonalAgents({ env, chainId, store })
   async function verifyWalletMessage(wallet, signature, signedAt, message) {
     if (!Number.isSafeInteger(signedAt) || Math.abs(Date.now() - signedAt) > 120000
@@ -131,11 +135,16 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
   const delivery = createDelivery({ env, store, personal: personalAgents, fail })
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
-    publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, ...commerceOptions })
+    publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances,
+    learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
   const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
   const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, walletProof: sessions.walletProof, fail })
-  const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, platformActions, fail,
+  const escrowAutomation = createEscrowAutomation({ markets, readRound: delegateRound, signer: managedDelegate, store,
+    unit: connection.chain.nativeCurrency.symbol, shareTransaction })
+  const agentAutomation = createAgentAutomation({ store, group, personal: personalAgents, authorize: commonsAccount.authorizationFor,
+    walletProof: sessions.walletProof, communities, organizations, commerce, escrow: escrowAutomation, fail, origin: env.COMMON_MARKET_ORIGIN })
+  const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, platformActions, agentAutomation, fail,
     offers: communities.offers, recentCollectives: communities.recentPublic, walletProof: sessions.walletProof,
     origin: new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin })
   async function deskOwner(request, progressOnly = false) {
@@ -308,7 +317,9 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.get('/api/agents/:id/desk/alerts', async request => {
     const { owner, authorization, actor } = await deskOwner(request, true)
     if (actor && actor.agent !== request.params.id) fail('Choose this agent from your account before opening its alerts.', 403)
-    return desk.offerAlerts(owner, request.params.id, authorization, actor ? await sessions.proof(request) : null)
+    const [offers, background] = await Promise.all([desk.offerAlerts(owner, request.params.id, authorization, actor ? await sessions.proof(request) : null),
+      actor ? agentAutomation.state(actor.id, request.params.id) : null])
+    return { ...offers, background: background?.activity.filter(item => ['notified', 'accepted'].includes(item.decision)).at(-1) ?? null }
   })
   app.post('/api/agents/:id/desk/media', { bodyLimit: 2800000 }, async request => {
     const actor = await commonsAccount.delegate(request)
@@ -338,6 +349,26 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const actor = await commonsAccount.delegate(request)
     return platformActions.decide(actor.id, request.params.id, request.params.action, await sessions.proof(request), request.body?.decision)
   })
+  app.get('/api/agents/:id/automation', async request => {
+    const actor = await commonsAccount.delegate(request)
+    return agentAutomation.state(actor.id, request.params.id)
+  })
+  app.post('/api/agents/:id/automation', async request => {
+    const actor = await commonsAccount.delegate(request)
+    return agentAutomation.configure(actor, request.params.id, request.body ?? {}, await sessions.proof(request))
+  })
+  app.post('/api/agents/:id/automation/check', async request => {
+    const actor = await commonsAccount.delegate(request)
+    return agentAutomation.check(actor.id, request.params.id)
+  })
+  app.get('/api/agents/:id/automation/memory', async request => {
+    const actor = await commonsAccount.delegate(request)
+    const authorization = await commonsAccount.authorizationFor(actor.link)
+    await personalAgents.selectAgent(personalAgents.client(authorization), request.params.id)
+    return { memories: await personalAgents.marketMemories(authorization, request.params.id) }
+  })
+  app.post('/api/agents/:id/automation/memory/:memory/remove', async request =>
+    agentAutomation.forget(await commonsAccount.delegate(request), request.params.id, request.params.memory))
   app.post('/api/agents/:id/desk/tools/:tool', async request =>
     personalAgents.toggleTool(await agentCredential(request), request.params.id, request.params.tool, request.body?.enabled))
   app.get('/api/agents/:id/check-ins/:task', async request =>
@@ -395,6 +426,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     if (scheduled) {
       await desk.checkOfferAlerts().catch(error => console.warn('Offer check delayed', safeError(error)))
       if (await desk.advance(commonsAccount.authorizationFor)) return [{ service: 'agent-desk' }]
+      if (Math.floor(Date.now() / 60000) % 2 === 0 && await agentAutomation.tick()) return [{ service: 'agent-background' }]
     }
     return commerce.tick({ scheduled })
   })
@@ -699,6 +731,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
             if (quote.review === (result.approved ? 1 : 2)) continue
             const receipt = await managedTreasurer.send(entry.address, 'reviewQuote', [id, result.id, result.approved])
             await store.reports.updateOne({ _id: stored.id }, { $push: { 'report.transactions': receipt } })
+            await shareTransaction(entry, receipt)
           }
         })
       }
@@ -731,6 +764,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
       if (member.acceptedQuote !== offer.id) {
         report.transaction = await withSigner(store, managedDelegate, () =>
           managedDelegate.send(entry.address, 'acceptQuote', [id, offer.id, owner]))
+        await shareTransaction(entry, report.transaction)
       }
     }
     await store.reports.create({ marketId: entry._id, round: id.toString(), report, kind: 'mandate' })
@@ -774,6 +808,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
       report.transaction = await withSigner(store, managedSupplier, () => managedSupplier.send(
         entry.address, 'submitQuote', [id, revision, terms.price, minPacks, maxPacks, latency, retention]))
       await store.reports.updateOne({ _id: stored.id }, { $set: { 'report.transaction': report.transaction } })
+      await shareTransaction(entry, report.transaction)
     }
     return reply.code(201).send(report)
   })

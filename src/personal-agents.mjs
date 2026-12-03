@@ -261,12 +261,44 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
         id: item.id, name: nameOf(item.tool?.displayName ?? item.tool?.name, 'Custom tool'), enabled: item.isEnabled !== false
       })),
       knowledge: asList(knowledge?.data).filter(space => space && isId(space.spaceId))
-        .map(space => ({ id: space.spaceId, name: nameOf(space.name, 'Knowledge space') })),
+        .map(space => ({ id: space.spaceId, name: nameOf(space.name, 'Knowledge space'),
+          ...(space.provider === 'native' && ['write', 'manage'].includes(space.permission) && { writable: true }) })),
       apps: connections ? asList(connections.connections).filter(item => item?.status === 'active')
         .map(item => nameOf(item.providerDisplayName ?? item.providerKey, 'Connected app')) : null,
       wallet: walletFor(wallets?.data ?? wallets, chainId),
       tasks: activeTasks(tasks?.data, id).map(taskView)
     }
+  }
+
+  async function marketMemories(authorization, id) {
+    const result = await client(authorization)('/v1/memory/agents/' + encodeURIComponent(id) + '?limit=80')
+    return asList(result.data).filter(item => item.tags?.includes('common-market-preference') && typeof item.content === 'string')
+      .sort((left, right) => String(right.updatedAt ?? right.createdAt ?? '').localeCompare(String(left.updatedAt ?? left.createdAt ?? '')))
+      .slice(0, 12).map(({ memoryId, content }) => ({ id: memoryId, content: content.slice(0, 320) }))
+  }
+
+  async function addMarketMemory(authorization, id, content) {
+    const result = await client(authorization)('/v1/memory', { agentId: id, memoryType: 'semantic', content,
+      summary: content.split(/\s+/).slice(0, 12).join(' '), importanceScore: 0.65, tags: ['common-market-preference'] })
+    if (!result.data?.memoryId) fail('Agent Commons did not confirm the new memory.', 503)
+    return { id: result.data.memoryId, content }
+  }
+
+  async function marketNotes(authorization, space, id, memories, preserve = false) {
+    const request = client(authorization)
+    const path = 'common-market/preferences-' + id + '.md'
+    const prefix = '/v1/knowledge/' + encodeURIComponent(space)
+    const { data: selected } = await request(prefix)
+    if (selected?.provider !== 'native' || !['write', 'manage'].includes(selected.permission)) fail('Choose a writable native Knowledge Space.', 403)
+    if (memories === undefined) return
+    const title = 'Common Market preferences'
+    const { data } = await request(prefix + '/documents?query=' + encodeURIComponent(path) + '&limit=25&includeContent=' + preserve)
+    const existing = asList(data).find(document => document.path === path)
+    const previous = preserve && typeof existing?.content === 'string' ? existing.content.split('\n').filter(line => line.startsWith('- ')) : []
+    const lines = [...new Set([...memories.map(item => '- ' + item.content.replace(/[\r\n]+/g, ' ')), ...previous])].slice(0, 12)
+    const content = ['# ' + title, '', ...lines].join('\n')
+    await (existing ? request(prefix + '/documents/' + existing.documentId, { path, title, content, expectedRevision: existing.revision }, 'PATCH')
+      : request(prefix + '/documents', { path, title, content }))
   }
 
   async function brief(authorization, id, loadMarket, unit, { knowledgeId, quote } = {}) {
@@ -328,5 +360,6 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     })
   }
 
-  return { list, inspect, brief, schedule, cancelSchedule, checkInResult, client, run, stream, media, selectAgent, toggleTool }
+  return { list, inspect, brief, schedule, cancelSchedule, checkInResult, client, run, stream, media, selectAgent, toggleTool,
+    marketMemories, addMarketMemory, marketNotes }
 }

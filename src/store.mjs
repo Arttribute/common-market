@@ -145,10 +145,12 @@ membershipSchema.index({ organization: 1, status: 1 })
 const organizationSchema = new Schema({
   _id: String, group: String, name: String, about: String, owners: [String],
   services: [{ _id: false, id: String, name: String, about: String, terms: String, published: Boolean }],
+  listedAt: Date,
   createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'organizations' })
 organizationSchema.index({ group: 1, owners: 1 })
 organizationSchema.index({ group: 1, 'services.published': 1 })
+organizationSchema.index({ group: 1, listedAt: -1 })
 
 const organizationInviteSchema = new Schema({
   _id: String, group: String, organization: String, issuer: String, claimedBy: String, wallet: String, label: String, revoked: Boolean,
@@ -168,6 +170,7 @@ communityInviteSchema.index({ communityId: 1, createdAt: -1 })
 const conversationSchema = new Schema({
   communityId: String, channel: String, wallet: String, name: String, role: String,
   text: String, bucket: Number, offerTopic: String, organization: String, actionId: String,
+  agentName: String, replyTo: String, replyRoot: String, replyDepth: Number,
   createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'community_messages' })
 conversationSchema.index({ communityId: 1, channel: 1, _id: -1 })
@@ -209,6 +212,7 @@ const agentDeskSchema = new Schema({
   conversation: String, title: String, updatedAt: Date, archived: Boolean,
   preferredKnowledge: String, readScope: String, readWallet: String, readProof: String, chatMemory: Boolean,
   actionModes: Schema.Types.Mixed, actionWallet: String, actionProof: String,
+  automation: Schema.Types.Mixed, automationLog: [Schema.Types.Mixed], learningQueue: [Schema.Types.Mixed],
   offerTopics: [String], alerts: [Schema.Types.Mixed], alertsCheckedAt: Date,
   location: String, messages: [Schema.Types.Mixed], pending: Schema.Types.Mixed,
   attachments: [{ _id: false, fileId: String, name: String }]
@@ -216,6 +220,7 @@ const agentDeskSchema = new Schema({
 agentDeskSchema.index({ group: 1, 'pending.state': 1, 'pending.retryAt': 1 })
 agentDeskSchema.index({ group: 1, owner: 1, agent: 1, updatedAt: -1 })
 agentDeskSchema.index({ group: 1, readScope: 1, alertsCheckedAt: 1 })
+agentDeskSchema.index({ group: 1, 'automation.enabled': 1, 'automation.nextAt': 1 })
 
 const deskActionSchema = new Schema({
   _id: String, group: String, owner: String, agent: String, wallet: String, name: String, state: String,

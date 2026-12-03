@@ -248,6 +248,7 @@ export function createCommunityWorkspace(ui, initial) {
     state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message',
       'data-message-id': post._id, tabindex: '-1' },
       node('header', {}, node('strong', {}, post.name), badge(labels[post.role] || 'Member'),
+        post.agentName && badge(post.agentName + ' · Agent reply', 'green'),
         post.offerTopic && badge('Offer · ' + post.offerTopic, 'green'),
         node('time', { datetime: post.createdAt }, new Date(post.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
       node('p', {}, post.text), (room.viewer.staff || state.session?.toLowerCase() === post.wallet)

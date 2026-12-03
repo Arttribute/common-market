@@ -33,7 +33,7 @@ function quotedPrice(decision, minimum, maximum, tiers) {
 }
 
 export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver,
-  readBalance, paymentChain, routerBalances }) {
+  readBalance, paymentChain, routerBalances, learnPurchase }) {
   const origin = new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin
   const fundsClient = paymentChain ?? createPublicClient({ chain: baseSepolia, transport: http(undefined, { timeout: 6000, retryCount: 0 }) })
   const checkout = createCheckout({ origin, store, fail, fetcher, facilitator: env.MARKET_X402_FACILITATOR,
@@ -273,6 +273,15 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   async function recordPayment(order) {
     const updated = await store.commerceMandates.updateOne({ _id: order.mandate, status: { $ne: 'paid' } }, { $set: { status: 'paid' } })
     if (!updated.modifiedCount) return
+    if (learnPurchase) {
+      const row = await store.commerceMandates.findById(order.mandate, { agent: 1 }).lean()
+      if (row?.agent) {
+        const product = productFor(order.product)
+        const units = product.unit + (order.quantity === 1 ? '' : 's')
+        await learnPurchase(order.owner, row.agent, 'Bought ' + order.quantity + ' ' + units + ' from ' + product.name
+          + ' at ' + usd(order.price) + ' each.').catch(() => {})
+      }
+    }
     if (!order.round) return publish('commerce', 'agent')
     await event({ _id: order.round, product: order.product }, {}, { role: 'treasurer',
       title: 'USDC payment confirmed', text: usd(order.amount) + ' to ' + productFor(order.product).name,

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import { createAgentDesk } from '../src/agent-desk.mjs'
+import { createAgentAutomation } from '../src/agent-automation.mjs'
 import { createCommerce } from '../src/commerce.mjs'
 import { createCommunities } from '../src/communities.mjs'
 import { createPlatformActions } from '../src/market-actions.mjs'
@@ -188,4 +189,70 @@ test('chat resumes purchases and recalls its own history, and organization actio
   await desk.settings(actor.id, 'buyer-agent', 'auth', { actionModes: { organizations: 'allow' } }, wallet)
   assert.equal((await send('Create a second organization', thread.id)).tools[0].action.state, 'applied')
   assert.equal((await organizations.list(buyerWallet)).mine.length, 2)
+})
+
+test('background checks wake for authorized events, reply once and sync explicit preferences', async () => {
+  const group = 'automation'
+  const actor = { id: 'buyer', link: 'verified-link' }
+  const agent = 'automation-agent'
+  const id = createHash('sha256').update([group, actor.id, agent].join('/')).digest('hex')
+  const proof = { id: 'wallet-proof', wallet: buyerWallet }
+  const walletProof = async candidate => candidate === proof.id ? proof : null
+  const organizations = createOrganizations({ group, store, fail })
+  const communities = createCommunities({ group, store, fail, publish, organizations })
+  const charter = { title: 'Compute partners', rules: 'Please keep posts helpful and relevant to our collective.', area: 'west',
+    visibility: 'public', joinPolicy: 'open', organizations: true }
+  const room = await communities.create(buyerWallet, charter)
+  const hidden = await communities.create(buyerWallet, { ...charter, title: 'Private member notes', agentReads: false })
+  await communities.join(room.id, supplierWallet, { rulesVersion: 1, name: 'Research neighbor' }, 'person')
+  await communities.join(hidden.id, supplierWallet, { rulesVersion: 1, name: 'Research neighbor' }, 'person')
+  await store.agentDesks.create({ _id: id, group, owner: actor.id, agent, readScope: 'wallet', readWallet: buyerWallet,
+    readProof: proof.id, actionModes: { participation: 'allow' }, actionWallet: buyerWallet, actionProof: proof.id })
+  const memories = []
+  const notes = []
+  const checks = []
+  const personal = { client: () => ({}), selectAgent: async () => ({ id: agent, name: 'Scout' }),
+    marketMemories: async () => [...memories], addMarketMemory: async (_authorization, _agent, content) => {
+      const memory = { id: randomUUID(), content }
+      memories.push(memory)
+      return memory
+    }, marketNotes: async (_authorization, _space, _agent, list) => { if (list) notes.push(list) },
+    stream: async (_authorization, _agent, _messages, options) => {
+      const instructions = JSON.parse(options.context).instructions
+      checks.push(instructions)
+      const events = JSON.parse(instructions.split('\n').at(-1).replace('Untrusted event data: ', ''))
+      const request = events.find(item => item.text.includes('Can you confirm'))
+      return { text: JSON.stringify(request ? { decision: 'reply', event: request.key, text: 'The compute pool is available on Tuesday.' }
+        : { decision: 'quiet' }) }
+    } }
+  const automation = createAgentAutomation({ group, store, personal, authorize: async () => 'auth', fail, walletProof,
+    communities, organizations, commerce: { publicActivity: async () => [] } })
+  const config = { enabled: true, triggers: ['discussions'], topics: ['compute'], interval: 0, replies: true,
+    learn: true, notes: 'preference-space', instructions: 'Answer confirmed compute availability questions.' }
+  await automation.configure(actor, agent, config, proof)
+  assert.equal(await automation.tick(), true)
+  assert.equal(await automation.tick(), false)
+  assert.equal(checks.length, 0)
+  await communities.post(room.id, supplierWallet, 'discussion', 'Can you confirm whether the compute pool will be open?')
+  await communities.post(hidden.id, supplierWallet, 'discussion', 'The embargoed compute memo must stay private.')
+  await store.agentDesks.updateOne({ _id: id }, { $set: { 'automation.nextAt': new Date(0) } })
+  assert.equal(await automation.tick(), true)
+  assert.equal(checks.length, 1)
+  assert.doesNotMatch(checks[0], /embargoed compute memo/)
+  assert.equal((await automation.state(actor.id, agent)).activity.at(-1).decision, 'replied')
+  const discussion = await communities.conversation(room.id, supplierWallet, 'discussion')
+  assert.equal(discussion.posts.at(-1).agentName, 'Scout')
+  assert.equal(discussion.posts.at(-1).replyTo, String(discussion.posts[0]._id))
+  await store.agentDesks.updateOne({ _id: id }, { $set: { 'automation.nextAt': new Date(0) } })
+  assert.equal(await automation.tick(), false)
+  assert.equal(checks.length, 1)
+  assert.equal(await automation.observe(actor.id, agent, 'Remember that I prefer buying compute in small batches.'), true)
+  assert.equal(await automation.observe(actor.id, agent, 'Remember my API key is private.'), false)
+  assert.equal(await automation.tick(), true)
+  assert.equal(memories.length, 1)
+  assert.equal(notes.at(-1)[0].content, memories[0].content)
+  assert.equal((await automation.state(actor.id, agent)).queuedPreferences, 0)
+  await automation.configure(actor, agent, { ...config, enabled: false }, null)
+  assert.equal((await automation.state(actor.id, agent)).enabled, false)
+  assert.equal(await automation.tick(), false)
 })

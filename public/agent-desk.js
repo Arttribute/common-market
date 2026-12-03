@@ -33,7 +33,7 @@ function asBase64(file) {
 }
 
 export function createDeskUI({ api, node, button, field, actions, notify, formDialog,
-  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, proposalCard, inlineOrder, closeDialog, onConnect, signWallet,
+  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onConnect, signWallet,
   host, toggle, avatar, onLayout, onPresence, onStep, onReference }) {
   let panelName = 'chat'
   let active
@@ -274,7 +274,8 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
           tool.approval && inlineOrder(tool.approval),
           tool.action && actionReview(tool.action, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
           tool.review && proposalCard(tool.review.proposal, tool.review.turn, false, null, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
-          tool.form === 'check-in' && onCheckIn()
+          tool.form === 'check-in' && onCheckIn(),
+          tool.form === 'background' && onAutomation(id, tool.suggestion)
         ]).flat()),
         item.text && node('div', { class: 'desk-reply' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
         item.attachments?.length > 0 && node('div', { class: 'desk-attachments' },

@@ -68,9 +68,14 @@ export function createOrganizations({ group, store, fail }) {
       if (!input.id && org.services.length >= 20) fail('This organization already lists 20 services.', 409)
       const updated = { id: input.id || newId, name, about, terms, published: input.published === true }
       const services = input.id ? org.services.map(row => row.id === input.id ? updated : row) : [...org.services, updated]
-      await store.organizations.updateOne({ _id: id, group, owners: owner }, { $set: { services } })
+      const newlyListed = updated.published && !org.services.some(row => row.id === updated.id && row.published)
+      await store.organizations.updateOne({ _id: id, group, owners: owner }, { $set: { services, ...(newlyListed && { listedAt: new Date() }) } })
       return updated
     })
+  }
+  async function recentListings(after) {
+    return store.organizations.find({ group, listedAt: { $gt: after }, 'services.published': true },
+      { name: 1, about: 1, services: 1, listedAt: 1 }).sort({ listedAt: -1 }).limit(25).lean()
   }
   async function invite(id, wallet, input = {}) {
     const owner = signIn(wallet)
@@ -107,5 +112,5 @@ export function createOrganizations({ group, store, fail }) {
     if (!org) fail('This organization invitation is no longer valid.', 404)
     return view(org)
   }
-  return { owned, list, create, service, invite, invitations, revokeInvitation, accept }
+  return { owned, list, create, service, recentListings, invite, invitations, revokeInvitation, accept }
 }

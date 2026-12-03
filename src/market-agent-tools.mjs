@@ -1,3 +1,5 @@
+import { normalizeInterests } from '../public/interests.js'
+
 const places = {
   home: 'Home', market: 'Supplier quarter', forum: 'Forum', vault: 'Escrow vault',
   collectives: 'Collectives', inference: 'CommonRouter', compute: 'Common OS'
@@ -36,6 +38,9 @@ function marketTools(usePaid, products) {
       { id: string, service: enumOf(['inference', 'compute']) }, []),
     marketTool('show_check_in_form', 'Show the real schedule picker. Use when the owner wants your agent to check in on this collective automatically.',
       {}, []),
+    marketTool('prepare_background_settings', 'Propose what should wake this agent and what it should look for. Use when the owner asks to watch market events or change a recurring background check. The owner reviews the suggested settings.',
+      { triggers: { type: 'array', items: enumOf(['discussions', 'organizations', 'bids']), maxItems: 3 },
+        topics: { type: 'array', items: string, maxItems: 12 }, interval: { type: 'integer', enum: [0, 1, 6, 24, 168] }, instructions: string }, []),
     ...(usePaid ? [marketTool('queue_paid_work', 'Queue at most one workload from the owner’s paid order in this turn, when explicitly requested. Supply an inference model ID or choose a compute operation, based on the order type.',
       { order: string, prompt: string, operation: enumOf(['statistics', 'sha256']), model: string }, ['order', 'prompt'])] : [])
   ]
@@ -128,6 +133,7 @@ export function marketToolLabel(name, args = {}) {
     case 'review_purchase': return 'Look up purchase'
     case 'prepare_service_checkout': return 'Prepare checkout'
     case 'show_check_in_form': return 'Open check-in scheduler'
+    case 'prepare_background_settings': return 'Prepare background settings'
     case 'queue_paid_work': return 'Queue paid workload'
     default: return name.replace(/[_-]+/g, ' ').slice(0, 90)
   }
@@ -265,6 +271,16 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
     }
     if (name === 'show_check_in_form') {
       return done('Choose when the agent should check in.', { action: 'choose a check-in schedule' }, [], { form: 'check-in' })
+    }
+    if (name === 'prepare_background_settings') {
+      const triggers = Array.isArray(args.triggers) ? [...new Set(args.triggers.filter(name => ['discussions', 'organizations', 'bids'].includes(name)))] : undefined
+      let topics
+      try { if (args.topics !== undefined) topics = normalizeInterests(args.topics) }
+      catch (error) { return blocked(error.message) }
+      const suggestion = { ...(triggers && { triggers }), ...(topics && { topics }),
+        ...([0, 1, 6, 24, 168].includes(args.interval) && { interval: args.interval }),
+        ...(typeof args.instructions === 'string' && { instructions: args.instructions.trim().slice(0, 900) }) }
+      return done('Review when your agent should wake and what it should look for.', { status: 'review', ...suggestion }, [], { form: 'background', suggestion })
     }
     if (!Object.hasOwn(views, args.view)) return blocked('Choose an available market view.')
     const refs = [reference(args.view === 'tasks' ? 'desk' : 'dashboard', args.view, views[args.view])]

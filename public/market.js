@@ -73,6 +73,7 @@ const purchases = createPurchases({ api, node, button, field, modal, actions, ca
 const agentDesk = createDeskUI({ api, node, button, field, actions, notify, formDialog,
   currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess,
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
+  onAutomation: (id, suggestion) => linkedAccount?.verified ? backgroundAgentCard(id, suggestion) : button('Connect your account', connectPersonalAgent),
   signWallet: signInToMarket,
   host: $('#agent-desk-panel'), toggle: $('#agent-toggle'),
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
@@ -332,6 +333,12 @@ async function openDeskReference(reference) {
       return
     }
     await selectMarket(reference.id)
+    if (reference.kind === 'escrow' && reference.quote) {
+      const round = state.market?.round
+      const offer = round && (!reference.round || String(round.id) === reference.round) && round.offers.find(item => item.id === reference.quote)
+      if (offer) showOffer(offer)
+      else notify('This bid belongs to a previous round. Its confirmation is in Market activity.')
+    }
     if (reference.kind === 'market-history') await selectTab('forum')
     return
   }
@@ -1170,10 +1177,81 @@ function personalAgentTasks(id, options, runTask) {
   renderTasks(personalAgent.tasks)
   void refresh().catch(() => {})
   return node('div', { class: 'form' }, node('h3', {}, 'Offer alerts'), offerAlertsView(id, options, runTask),
+    linkedAccount?.verified && backgroundAgentCard(id),
     card('Run a market check', 'Your agent can look up supplier prices and recent activity.',
     actions(button('Check supplier prices', () => runTask('Check the live supplier catalog and compare the available prices.')),
       button('Review market activity', () => runTask('Check the forum for recent buying and bargaining activity.')))),
     checkInCard(refresh), node('h3', {}, 'Scheduled check-ins'), taskList)
+}
+
+function backgroundAgentCard(id, suggestion) {
+  const path = '/agents/' + id + '/automation'
+  const body = node('div', { class: 'form' }, empty('Loading background activity…'))
+  const triggers = [['discussions', 'New messages in my collectives'], ['organizations', 'New public organization services'], ['bids', 'New supplier bids']]
+  function configure(state) {
+    state = { ...state, ...suggestion }
+    const spaces = personalAgent?.knowledge ?? []
+    formDialog('Background activity and learning', [
+      field('Enable background checks', 'enabled', { type: 'checkbox', checked: state.enabled }),
+      ...triggers.map(([value, label]) => field(label, value, { type: 'checkbox', checked: state.triggers.includes(value) })),
+      choice('Recurring check-in', 'interval', [['0', 'Off'], ['1', 'Every hour'], ['6', 'Every six hours'],
+        ['24', 'Every day'], ['168', 'Every week']], String(state.interval)),
+      field('Topics to watch (optional)', 'topics', { value: state.topics.join(', '), maxlength: 396, placeholder: 'Compute, internet' }),
+      node('label', {}, 'What should your agent look for?', node('textarea', { name: 'instructions', rows: 3, maxlength: 900 }, state.instructions)),
+      field('Allow useful replies in eligible collective discussions', 'replies', { type: 'checkbox', checked: state.replies }),
+      node('small', {}, 'Collective messages require member reading access. Replies require a signed-in wallet, delegated message permissions and the collective’s consent.'),
+      state.escrowAvailable && field('Accept eligible escrow bids within my funded mandate', 'escrowAccept', { type: 'checkbox', checked: state.escrowAccept }),
+      state.escrowAvailable && node('small', {}, 'Your escrow mandate must name the Common Market delegate. The contract checks funding, terms and the strike rule.'),
+      choice('Read from Knowledge Space', 'knowledge', [['', 'No Knowledge Space'], ...spaces.map(space => [space.id, space.name])], state.knowledge ?? ''),
+      field('Learn market preferences from my chats and purchase choices', 'learn', { type: 'checkbox', checked: state.learn }),
+      choice('Sync saved preferences to Knowledge Space', 'notes', [['', 'Agent Commons Memory only'],
+        ...spaces.filter(space => space.writable).map(space => [space.id, space.name])], state.notes ?? '')
+    ], 'Save background settings', async data => {
+      const enabled = data.has('enabled')
+      const selected = triggers.filter(([name]) => data.has(name)).map(([name]) => name)
+      if (enabled && (selected.includes('discussions') || data.has('escrowAccept')) && !await signInToMarket()) return { keepOpen: true }
+      const saved = await api(path, { body: { enabled, triggers: selected, interval: Number(data.get('interval')),
+        topics: data.get('topics').split(',').map(value => value.trim()).filter(Boolean), instructions: data.get('instructions'),
+        replies: data.has('replies'), escrowAccept: data.has('escrowAccept'),
+        learn: data.has('learn'), notes: data.get('notes') || null, knowledge: data.get('knowledge') || null } })
+      paint(saved)
+      notify('Background settings saved.')
+    })
+  }
+  async function showMemory() {
+    const result = await api(path + '/memory')
+    modal('Learned market preferences', node('div', { class: 'form' },
+      node('small', {}, 'These preferences are stored in your agent’s Agent Commons Memory.'),
+      result.memories.length ? result.memories.map(item => card(item.content, null, button('Forget', async () => {
+        await api(path + '/memory/' + item.id + '/remove', { body: {} })
+        await showMemory()
+      }))) : empty('Tell your agent what you prefer and it will remember it when learning is enabled.')))
+  }
+  function paint(state) {
+    const choices = { quiet: 'Stayed quiet', notified: 'Notified you', replied: 'Replied', accepted: 'Escrow bid accepted' }
+    const labels = { discussion: 'Collective discussion', organization: 'Service listing', bid: 'Supplier bid' }
+    body.replaceChildren(...[node('p', {}, state.status ?? 'Paused'),
+      state.nextSchedule && node('small', {}, 'Next check-in ' + new Date(state.nextSchedule).toLocaleString()),
+      state.learn && node('small', {}, state.memoryStatus ?? (state.queuedPreferences ? 'Preferences queued for Agent Commons Memory' : 'Learning enabled')),
+      actions(button(suggestion ? 'Review suggested settings' : 'Configure background activity', () => configure(state)),
+        state.enabled && button('Check now', async () => paint(await api(path + '/check', { body: {} }))),
+        button('Refresh activity', async () => paint(await api(path))),
+        button('Review learned preferences', showMemory)),
+      ...state.activity.slice(-6).reverse().map(item => card(choices[item.decision],
+        (labels[item.trigger] ?? item.trigger) + ' · ' + new Date(item.at).toLocaleString(),
+        node('div', { class: 'form' }, node('p', {}, item.text),
+          item.ref && button(item.ref.label, () => openDeskReference(item.ref), 'desk-reference'),
+          item.transaction && stateConfigExplorer(item.transaction))))].filter(Boolean))
+  }
+  void api(path).then(paint).catch(error => body.replaceChildren(empty(error.message),
+    button('Reload background activity', () => agentDesk.open('tasks'))))
+  return card('Background activity', 'Choose when your agent should wake and what it can learn or do.', body)
+}
+
+function stateConfigExplorer(hash) {
+  const explorer = state.config?.chain.explorer
+  return explorer && node('a', { class: 'button', href: explorer.replace(/\/$/, '') + '/transaction/' + hash,
+    target: '_blank', rel: 'noopener noreferrer' }, 'Onchain confirmation')
 }
 
 function offerAlertsView(id, options, runTask) {
@@ -1192,6 +1270,7 @@ function offerAlertsView(id, options, runTask) {
   return alerts
 }
 
+const seenAgentUpdates = new Map()
 async function checkAgentOffers() {
   if (document.hidden || !linkedAccount?.verified || !personalAgent || personalAgent.token) return
   const id = personalAgent.agent.id
@@ -1202,8 +1281,12 @@ async function checkAgentOffers() {
   const fresh = live.find(offer => !known.has(offer.id))
   seenOffers.set(id, new Set(live.map(offer => offer.id)))
   const toggle = $('#agent-toggle')
-  toggle.classList.toggle('has-offers', Boolean(fresh) || (live.length > 0 && toggle.classList.contains('has-offers')))
+  const latest = result.background
+  const alert = latest && latest.at !== seenAgentUpdates.get(id)
+  if (alert) seenAgentUpdates.set(id, latest.at)
+  toggle.classList.toggle('has-offers', Boolean(fresh || alert) || ((live.length > 0 || latest) && toggle.classList.contains('has-offers')))
   if (fresh) notify(personalAgent.agent.name + ' found an offer from ' + fresh.supplier + '. Open Tasks to review it.')
+  if (alert) notify(personalAgent.agent.name + ' has an update. Open Tasks to review it.')
 }
 
 function editInterests() {

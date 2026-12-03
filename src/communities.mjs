@@ -396,7 +396,7 @@ export function createCommunities({ group, store, connection, markets, organizat
     await active(room, wallet, channelName(channel), organization)
     if (after && !/^[a-f0-9]{24}$/.test(after)) fail('Invalid conversation cursor.', 400)
     const posts = await store.messages.find({ communityId: room._id, channel, ...(after ? { _id: { $gt: after } } : {}) },
-      { wallet: 1, name: 1, role: 1, text: 1, offerTopic: 1, createdAt: 1 }).sort({ _id: after ? 1 : -1 }).limit(60).lean()
+      { wallet: 1, name: 1, role: 1, text: 1, offerTopic: 1, agentName: 1, replyTo: 1, createdAt: 1 }).sort({ _id: after ? 1 : -1 }).limit(60).lean()
     return { posts: after ? posts : posts.reverse() }
   }
   async function agentMessages(id, wallet, channel, { before, query, organization } = {}) {
@@ -424,7 +424,7 @@ export function createCommunities({ group, store, connection, markets, organizat
     return { rooms, memberships, actor }
   }
 
-  async function recentPosts(wallet, query) {
+  async function recentPosts(wallet, query, after) {
     const { rooms, memberships, actor } = await readableRooms(wallet)
     const access = new Map(rooms.map(room => {
       const member = memberships.find(item => item.communityId === room._id && item.kind === 'person')
@@ -435,12 +435,14 @@ export function createCommunities({ group, store, connection, markets, organizat
     const personalRooms = [...access.keys()].filter(id => access.get(id).personal)
     const term = searchTerm(query)
     const posts = await store.messages.find({ $or: [{ communityId: { $in: [...access.keys()] }, channel: 'partners' },
-      { communityId: { $in: personalRooms }, channel: 'discussion' }], ...(term && { text: { $regex: term, $options: 'i' } }) },
-    { name: 1, text: 1, createdAt: 1, communityId: 1, channel: 1 }).sort({ _id: -1 }).limit(8).lean()
+      { communityId: { $in: personalRooms }, channel: 'discussion' }], ...(term && { text: { $regex: term, $options: 'i' } }),
+      ...(after && { createdAt: { $gt: after }, wallet: { $ne: actor }, replyDepth: { $nin: [2, 3] } }) },
+    { name: 1, text: 1, createdAt: 1, communityId: 1, channel: 1, replyDepth: 1, replyRoot: 1 }).sort({ _id: -1 }).limit(after ? 24 : 8).lean()
     return posts.map(post => {
       const room = access.get(post.communityId)
       return { id: String(post._id), room: publicId({ _id: post.communityId }), channel: post.channel, title: room.title,
-        name: post.name, text: post.text, at: post.createdAt, organization: room.personal ? undefined : room.organization }
+        name: post.name, text: post.text, at: post.createdAt, organization: room.personal ? undefined : room.organization,
+        ...(after && { depth: post.replyDepth ?? 0, root: post.replyRoot ?? String(post._id) }) }
     })
   }
 
@@ -463,9 +465,10 @@ export function createCommunities({ group, store, connection, markets, organizat
     }).slice(0, 16)
   }
 
-  async function post(id, wallet, channel, value, organization, topic, actionId) {
+  async function post(id, wallet, channel, value, organization, topic, actionId, agentReply) {
     const room = await get(id)
     const viewer = await active(room, wallet, channelName(channel), organization)
+    if (agentReply && (room.agentWrites === false || room.agentReads === false)) fail('This collective requires human-approved posts.', 403)
     if (!viewer.staff && viewer.member.rulesVersion !== room.rulesVersion) fail('Accept the latest charter to post.', 403)
     if (actionId && await store.messages.exists({ actionId, communityId: room._id, wallet: lower(wallet) })) return { posted: true }
     const content = text(value, 'Message', 1, 1500)
@@ -477,7 +480,7 @@ export function createCommunities({ group, store, connection, markets, organizat
     try {
       await store.messages.create({ communityId: room._id, channel, wallet: lower(wallet), role: viewer.role,
         name: viewer.profile?.name ?? viewer.member?.name ?? 'Collective owner', text: content, bucket: Math.floor(Date.now() / 3000),
-        ...(offerTopic && { offerTopic }), ...(organization && { organization }), ...(actionId && { actionId }) })
+        ...(offerTopic && { offerTopic }), ...(organization && { organization }), ...(actionId && { actionId }), ...(agentReply ?? {}) })
     } catch (error) {
       if (error.code !== 11000) throw error
       fail('Give the conversation a moment before posting again.', 429)
