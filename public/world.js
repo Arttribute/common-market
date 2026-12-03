@@ -118,7 +118,7 @@ function sceneGeometry(ctx) {
 
 const easeOut = t => 1 - (1 - t) ** 3
 
-export function createWorld({ stage, canvas, layer, speechLayer, select, describe, openAgent, onArrival }) {
+export function createWorld({ stage, canvas, layer, speechLayer, select, describe, openAgent, openNeighbor, onArrival }) {
   const ctx = canvas.getContext('2d')
   const drawing = sceneGeometry(ctx)
   const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
@@ -153,6 +153,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   let following = false
   let steps = []
   const marketJourneys = new Map()
+  const neighbors = new Map()
+  let neighborScope
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pins = new Map()
   let hovered = null
@@ -280,9 +282,9 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     return [x - scale() * neighborhoodFocus.x + view.x, y - scale() * neighborhoodFocus.y + view.y]
   }
 
-  function character({ x, y, role, step, facing }) {
+  function character({ x, y, role, step, facing, avatar }) {
     if (role === 'event') drawing.actionMarker(x, y)
-    else drawAvatar(ctx, avatarDesigns[role] || newAsset('avatar', role), x, y, { size: .77, step, facing, shade: night })
+    else drawAvatar(ctx, avatar || avatarDesigns[role] || newAsset('avatar', role), x, y, { size: .77, step, facing, shade: night })
   }
 
   function pinY(place, compact) {
@@ -342,6 +344,20 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     } else if (activity) drawingOrder.push(activity)
     const bubbles = []
     if (personalSpeech && avatar) bubbles.push([personalSpeech.element, avatar])
+    let neighborMotion = false
+    for (const neighbor of neighbors.values()) {
+      const progress = neighbor.trip ? Math.min(1, (time - neighbor.trip.start) / 1600) : 1
+      const spot = progress < 1 ? positionAlong(neighbor.trip.path, Math.max(0, progress)) : neighbor.end
+      if (progress >= 1) neighbor.trip = null
+      else neighborMotion = true
+      const x = left + spot.x * factor
+      const y = top + spot.y * factor
+      neighbor.pin.hidden = x < viewport.left + 15 || x > viewport.right - 15 || y < 30 || y > viewport.bottom
+      neighbor.pin.style.left = x + 'px'
+      neighbor.pin.style.top = y + 'px'
+      drawingOrder.push({ ...spot, role: 'personal', avatar: neighbor.agent.avatar, step: progress < 1 ? Math.sin(progress * 30) : 0 })
+      if (neighbor.bubble) bubbles.push([neighbor.bubble, spot])
+    }
     for (const [id, trip] of marketJourneys) {
       if (time < trip.start) continue
       if (time >= trip.depart) { trip.bubble.remove(); marketJourneys.delete(id); continue }
@@ -404,7 +420,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
       bubble.style.setProperty('--pointer', 50 + (x - cx) * 100 / width + '%')
     }
     const ringing = inspectedPlace && motion && !prefersReduced.matches
-    frame = moving || marketJourneys.size || personalTrip || steps.length || camera || ringing ? requestAnimationFrame(render) : 0
+    frame = moving || neighborMotion || marketJourneys.size || personalTrip || steps.length || camera || ringing ? requestAnimationFrame(render) : 0
   }
 
   function placeCard(pin, x, y) {
@@ -707,6 +723,57 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     repaint()
   }
 
+  function sharedAgents(rows, scope) {
+    const remove = (wallet, neighbor) => {
+      clearTimeout(neighbor.timer)
+      neighbor.pin.remove()
+      neighbor.bubble?.remove()
+      neighbors.delete(wallet)
+    }
+    if (scope !== neighborScope) {
+      for (const [wallet, neighbor] of neighbors) remove(wallet, neighbor)
+      neighborScope = scope
+    }
+    const active = new Set()
+    for (const agent of rows) {
+      const residence = scene.find(site => site.resident && site.person?.wallet === agent.wallet)
+      const site = agent.message ? placeFor('forum') : agent.location === 'home' ? residence : placeFor(agent.location)
+      if (!site) continue
+      active.add(agent.wallet)
+      let neighbor = neighbors.get(agent.wallet)
+      if (!neighbor) {
+        const pin = document.createElement('button')
+        pin.type = 'button'
+        pin.className = 'world-agent neighbor-agent'
+        pin.dataset.wallet = agent.wallet
+        pin.addEventListener('click', () => openNeighbor?.(neighbors.get(agent.wallet)?.agent))
+        speechLayer.append(pin)
+        neighbor = { pin, agent }
+        neighbors.set(agent.wallet, neighbor)
+      }
+      if (neighbor.gate && neighbor.gate !== site.gate && motion && !prefersReduced.matches) {
+        const path = routeBetween(neighbor.gate, site.gate)
+        if (path?.length) neighbor.trip = { path, start: performance.now() }
+      }
+      const number = Number.parseInt(agent.wallet.slice(-4), 16)
+      neighbor.gate = site.gate
+      neighbor.end = point(site, (number % 6) * 9 - 17, 10 + (number % 4) * 8)
+      neighbor.agent = agent
+      neighbor.pin.setAttribute('aria-label', agent.name + ' · ' + site.label)
+      neighbor.pin.title = agent.name
+      neighbor.pin.dataset.location = agent.message ? 'forum' : agent.location
+      if (agent.message?.id && neighbor.message !== agent.message.id) {
+        clearTimeout(neighbor.timer)
+        neighbor.bubble?.remove()
+        neighbor.bubble = speech(agent.name, agent.message.text, () => openNeighbor?.(agent))
+        neighbor.message = agent.message.id
+        neighbor.timer = setTimeout(() => { neighbor.bubble?.remove(); neighbor.bubble = null; repaint() }, 6500)
+      }
+    }
+    for (const [wallet, neighbor] of neighbors) if (!active.has(wallet)) remove(wallet, neighbor)
+    repaint()
+  }
+
   function agentStep(step) {
     if (!personal) return
     if (step.kind === 'walk') {
@@ -820,6 +887,6 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     return true
   }
 
-  return { update, journey: runJourney, agentActivities, agentPresence, agentStep, reveal, insets, center, focus, appearance,
+  return { update, journey: runJourney, agentActivities, agentPresence, sharedAgents, agentStep, reveal, insets, center, focus, appearance,
     inspect: inspectKey, clearInspection }
 }

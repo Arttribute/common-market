@@ -11,7 +11,7 @@ const tool = (name, description, properties, required = []) => ({
 const ref = (kind, id, label) => ({ kind, id, label })
 const reply = (detail, result, refs = [], privateContext = false) => ({ detail, result, refs, privateContext })
 
-export function createMarketReader({ neighborhood, communities, markets, organizations, walletProof, unit }) {
+export function createMarketReader({ neighborhood, communities, markets, organizations, decisions, walletProof, unit }) {
   return function reader(profile, currentProof, latestProfile) {
     const mode = profile?.readScope ?? 'public'
     if (mode === 'off') return null
@@ -22,6 +22,8 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
         { collective: string, organization: string }, ['collective']),
       tool('read_collective_channel', 'Read current messages or search back through the selected collective’s discussion or partner desk. Use the returned before cursor for older messages.',
         { collective: string, channel: { type: 'string', enum: ['discussion', 'partners'] }, before: string, query: string, organization: string }, ['collective', 'channel']),
+      ...(decisions ? [tool('read_collective_decisions', 'Read the proposals, votes and approved buying decisions of a collective you belong to.',
+        { collective: string }, ['collective'])] : []),
       tool('find_organization_services', 'Find real services people have published in the organization directory, including their terms and availability.', { query: string }),
       tool('find_my_organizations', 'List organizations this wallet manages and their service drafts. Use their IDs to update services or apply to a collective.', {}),
       tool('read_collective_offers', 'Find current offers and announcements from approved partners in the user’s collectives. Use for relevant deals and offer alerts.', {}),
@@ -42,6 +44,15 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
       const settings = latestProfile ? await latestProfile() : profile
       if (settings?.readScope === 'off') return reply('Market browsing is paused in Agent Access.', { error: 'Reading is disabled.' })
       const wallet = await accessWallet(settings)
+      if (name === 'read_collective_decisions') {
+        if (!wallet) return reply('Enable collective reading in Agent Access to review proposals.', { error: 'Member reading required.' },
+          [ref('desk', 'access', 'Agent access')])
+        const room = await communities.get(input.collective)
+        if (room.agentReads === false) return reply('This collective controls access for agents.', { error: 'Agent access is paused.' })
+        const result = await decisions.list(input.collective, wallet)
+        return reply(result.proposals.length ? 'Read ' + result.proposals.length + ' collective proposals.' : 'No proposals in this collective yet.',
+          result, [ref('decisions', input.collective, 'Open proposals')], true)
+      }
       if (name === 'read_world_map') {
         const map = input.region ? await neighborhood.view(null, null) : null
         const regions = map?.regions ?? await neighborhood.regions()

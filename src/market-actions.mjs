@@ -4,7 +4,8 @@ import { withMarketLock } from './automation.mjs'
 export const actionScopes = [
   ['organizations', 'Organizations and services'],
   ['communities', 'Collective setup and moderation'],
-  ['participation', 'Membership, messages and storefronts']
+  ['participation', 'Membership, messages and storefronts'],
+  ['governance', 'Collective proposals and votes']
 ]
 
 const text = { type: 'string', maxLength: 3000 }
@@ -32,7 +33,7 @@ function isValid(value, schema) {
     && Object.entries(value).every(([key, item]) => Object.hasOwn(schema.properties, key) && isValid(item, schema.properties[key]))
 }
 
-export function createPlatformActions({ group, store, organizations, communities, neighborhood, walletProof, fail }) {
+export function createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, walletProof, fail }) {
   const roomLink = (args, kind = 'room', label = 'Open collective') => link(kind, args.collective, label,
     args.organization ? { organization: args.organization } : {})
   const operations = {
@@ -96,9 +97,25 @@ export function createPlatformActions({ group, store, organizations, communities
     post_collective_message: operation('participation', 'Post to collective',
       'Send a discussion message or partner offer. Use the actual collective ID and optional owned organization ID. Only approved partners can include an offer topic.',
       { collective: text, channel: choice('discussion', 'partners'), text, organization: text, offerTopic: text },
-      ['collective', 'channel', 'text'], async (wallet, input, id) => {
-        await communities.post(input.collective, wallet, input.channel, input.text, input.organization, input.offerTopic, id)
+      ['collective', 'channel', 'text'], async (wallet, input, id, agentAuthor) => {
+        await communities.post(input.collective, wallet, input.channel, input.text, input.organization, input.offerTopic, id,
+          { agentName: agentAuthor.name }, agentAuthor.approved)
         return outcome('Posted to the collective.', roomLink(input, input.channel, 'Open conversation'))
+      }),
+    propose_collective_decision: operation('governance', 'Open collective proposal',
+      'Ask this collective to vote on a shared purchase, charter replacement, partner application or other decision. A purchase uses the listed service ID compute or inference. A partner vote needs the actual pending organization ID and moderator access.',
+      { collective: text, kind: choice('purchase', 'charter', 'partner', 'general'), service: choice('compute', 'inference'), organization: text,
+        title: text, description: text },
+      ['collective', 'kind', 'title', 'description'], async (wallet, input, id, agentAuthor) => {
+        const row = await decisions.propose(input.collective, wallet, input, agentAuthor, id)
+        return outcome('Opened a collective vote on “' + row.title + '”.', link('decisions', input.collective, 'Open proposal', { proposal: row.id }))
+      }),
+    vote_collective_decision: operation('governance', 'Vote on collective proposal',
+      'Cast this member’s vote on a live proposal. Read collective decisions first. A vote is not a spending commitment.',
+      { collective: text, proposal: text, choice: choice('approve', 'decline') }, ['collective', 'proposal', 'choice'], async (wallet, input, _id, agentAuthor) => {
+        const row = await decisions.vote(input.collective, wallet, input.proposal, input.choice, agentAuthor)
+        return outcome('Vote recorded. ' + row.approvals + ' of ' + row.needed + ' approvals received.',
+          link('decisions', input.collective, 'Open decision', { proposal: row.id }))
       }),
     moderate_collective_member: operation('communities', 'Review membership',
       'Act on a real membership application or remove a member. Read the charter and membership requests first. Membership and moderation rules still apply.',
@@ -158,7 +175,7 @@ export function createPlatformActions({ group, store, organizations, communities
       if (row.wallet && row.wallet.toLowerCase() !== credential.wallet.toLowerCase()) fail('Switch to the wallet recorded on this action.', 403)
       const wallet = credential.wallet
       await store.deskActions.updateOne({ _id: id }, { $set: { wallet } })
-      const result = await action.run(wallet, row.input, id)
+      const result = await action.run(wallet, row.input, id, { name: row.agentName || 'Member agent', approved: manual })
       await store.deskActions.updateOne({ _id: id }, { $set: { state: 'applied', result } })
       return view({ ...row, wallet, state: 'applied', result })
     })
@@ -179,7 +196,7 @@ export function createPlatformActions({ group, store, organizations, communities
       const digest = createHash('sha256').update(JSON.stringify([group, actor.id, agent, pending.id, name, normalized])).digest('hex')
       const id = [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20, 32)].join('-')
       const row = await store.deskActions.findOneAndUpdate({ _id: id }, { $setOnInsert: {
-        ...scope(actor.id, agent), name, input: normalized, state: 'review', wallet: actor.walletProof?.wallet, createdAt: new Date()
+        ...scope(actor.id, agent), name, agentName: pending.agentName, input: normalized, state: 'review', wallet: actor.walletProof?.wallet, createdAt: new Date()
       } }, { upsert: true, returnDocument: 'after' }).lean()
       try {
         const action = permission === 'allow' ? await apply(actor.id, agent, id) : view(row)

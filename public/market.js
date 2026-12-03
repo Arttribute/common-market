@@ -1,5 +1,5 @@
 import { createWorld } from './world.js'
-import { neighborhoodMessage, previewInvitation, worldRegions } from './neighborhood.js'
+import { neighborhoodMessage, previewInvitation, residenceFor, worldRegions } from './neighborhood.js'
 import { projectWorld } from './world-view.js'
 import { collectiveInterests, interestOptions, interestSignature, normalizeInterests, normalizeProfileName } from './interests.js'
 import { presenceMessage } from './presence.js'
@@ -68,6 +68,11 @@ let personalAgent = null
 let linkedAccount = null
 let currentView
 let externalAgent = null
+let shared = { key: null, agents: [], members: [] }
+let sharedRequest
+let sharedRegistration
+let agentSharing
+let worldAgentName = ''
 let serviceProducts = []
 let commerceActivity = []
 let purchaseView = { data: null, drafts: [], loading: false, error: null }
@@ -100,10 +105,12 @@ const liveConnection = createLiveConnection({
   },
   onEvent(room, type) {
     if (room === 'neighborhood' && type === 'land') queueSync('land')
+    if (room === 'neighborhood' && type === 'agents') queueSync('agents')
     if (room === 'commerce' && type === 'agent') queueSync('commerce')
     if (same(room, state.selected) && ['market', 'chain'].includes(type)) queueSync(type)
     if (type === 'community' && !state.escrow && state.tab === 'collectives' && room === 'c-' + communityWorkspace.state.id) {
       void communityWorkspace.load()
+      queueSync('agents')
     }
   }
 })
@@ -334,6 +341,15 @@ async function openPurchases(reference = null) {
   }
 }
 
+async function openCollectiveBuy(proposal) {
+  if (!linkedAccount?.verified || !personalAgent) return connectPersonalAgent()
+  if (!await signInToMarket()) return
+  const snapshot = await api('/commerce/desk')
+  const product = snapshot.products.find(item => item.id === proposal.service)
+  if (!product) throw new Error('This service is unavailable in the catalog.')
+  return purchases.newPurchase(snapshot, product, proposal)
+}
+
 async function loadPurchases() {
   if (purchaseView.loading) return
   const agent = personalAgent
@@ -351,6 +367,10 @@ async function loadPurchases() {
 
 async function openDeskReference(reference) {
   if (reference.kind === 'desk') return agentDesk.open(reference.id)
+  if (reference.kind === 'decisions') {
+    deskLayout('workspace')
+    return communityWorkspace.openDecisions(reference.id, reference.proposal)
+  }
   if (reference.kind === 'organization' || reference.id === 'organizations') {
     deskLayout('workspace')
     state.marketMode = 'organizations'
@@ -429,6 +449,8 @@ async function openDeskReference(reference) {
 const world = createWorld({
   stage: $('#stage'), canvas: $('#terrain'), layer: $('#landmarks'), speechLayer: $('#world-speech'),
   openAgent: () => void task(() => agentDesk.open('chat')),
+  openNeighbor: agent => void task(() => agent.message && activeWorldCollective() ? openDeskReference({ kind: 'discussion',
+    id: activeWorldCollective().id, message: agent.message.id }) : showNeighbor({ wallet: agent.wallet, label: agent.name })),
   onArrival(_destination, following) {
     const home = currentView?.agentHome
     if (!following || !home?.claimed) return
@@ -552,9 +574,19 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
   visit(area) {
     if (currentView?.inviterPlot || state.invitation || state.invitePreview) leaveNeighborhoodVisit()
     state.district = area
-    rememberView()
-    render()
+    return selectTab('home')
   },
+  async visitHome(member) {
+    const home = state.land.homes?.find(record => same(record.wallet, member.wallet))
+    if (!home) throw new Error('This home is no longer published.')
+    if (state.invitation || state.invitePreview) leaveNeighborhoodVisit()
+    state.district = areaForPlot(residenceFor(home.plotId))
+    deskLayout('world')
+    await selectTab('home')
+    world.inspect(same(member.wallet, state.wallet ?? state.session) ? 'home' : 'neighbor/' + member.wallet)
+  },
+  sharedMembers: () => shared.key === sharedScope()?.key ? shared.members : [],
+  joinBuy: proposal => openCollectiveBuy(proposal),
   shareInvitation: invitationDialog, invitationFields, invitationValues, notify, district: () => currentView?.area.id ?? 'east',
   regionOptions: () => currentView?.regions ?? worldRegions([]), activate() {
     state.escrow = false
@@ -564,7 +596,8 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
     rememberView()
     render()
   }
-}, { id: arrival.searchParams.get('room'), access: arrival.searchParams.get('access'), organization: arrival.searchParams.get('organization') })
+}, { id: arrival.searchParams.get('room'), access: arrival.searchParams.get('access'), organization: arrival.searchParams.get('organization'),
+  pane: arrival.searchParams.get('pane') })
 
 function preferencesKey(wallet = state.wallet) {
   return 'common-market-neighborhood:' + (wallet?.toLowerCase() || 'visitor')
@@ -727,6 +760,7 @@ async function publishHome(plot, visit = false) {
   if (invite) leaveNeighborhoodVisit()
   if (state.invitePreview && visit) state.invitePlot = plot
   saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: null })
+  if (plot) void syncSharedAgent()
   dialog.close()
   notify(plot ? 'Public home saved.' : 'Your plot is available to other neighbors.')
 }
@@ -831,8 +865,13 @@ async function inviteSomeone() {
 
 function visitNotice(map) {
   if (map.inviterPlot) {
-    return callout('You’re visiting your inviter', 'Look around their neighborhood, then choose a plot nearby.',
-      node('div', { class: 'btn-group' }, button('Meet your inviter', meetInviter, { variant: 'primary', size: 'sm' }),
+    const actual = Boolean(state.land.invitation)
+    return callout('You’re visiting your inviter', actual ? 'Claim a nearby plot to appear in their neighborhood.' : 'This link opens a preview of your inviter’s home.',
+      node('div', { class: 'btn-group' }, actual && button('Join this neighborhood', async () => {
+        if (!linkedAccount?.verified) { await connectPersonalAgent(); return }
+        if (!state.wallet) await connectWallet()
+        if (state.wallet && currentView?.home) await publishHome(currentView.home.plotId, true)
+      }, { variant: 'primary', size: 'sm' }), button('Meet your inviter', meetInviter, { variant: actual ? 'outline' : 'primary', size: 'sm' }),
         button('Leave visit', leaveNeighborhoodVisit, { variant: 'ghost', size: 'sm' })), { icon: 'door-open', tone: 'brand' })
   }
   if (!state.invitation || !state.land.homes) return null
@@ -846,7 +885,7 @@ function visitNotice(map) {
 // quiet: the getting-started guide already shows this view's primary action.
 function plotCard(map, { quiet = false } = {}) {
   const owned = state.land.owned
-  const status = !map.home ? null : map.preview ? badge('Preview', 'amber') : badge('Published', 'green')
+  const status = !map.home ? null : map.preview ? badge('Private preview', 'amber') : badge('Published', 'green')
   return node('section', { class: 'card' },
     node('div', { class: 'card-row' }, Tile({ icon: 'house', label: 'Your plot', color: tileColor('home-plot'), size: 40 }),
       node('div', {}, node('strong', {}, map.home ? plotLabel(map.home) : 'No plot yet'),
@@ -854,6 +893,7 @@ function plotCard(map, { quiet = false } = {}) {
       menu([
         map.home && { label: 'Show on map', icon: 'map-pin', onSelect: () => world.inspect('home') },
         { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
+        { label: 'Edit display name and interests', icon: 'user-round', onSelect: editInterests },
         map.home && { label: 'Invite a neighbor', icon: 'user-plus', onSelect: inviteNeighbor },
         owned && { label: 'Publish home updates', icon: 'upload', onSelect: () => publishHome(owned) },
         owned && 'separator',
@@ -921,6 +961,7 @@ function choosePersonalAgent(token, agents) {
     personalAgent = { token, catalog: agents, ...details }
     agentDesk.sync()
     render()
+    if (!token) void syncSharedAgent()
     await personalAgentSetup()
     return { keepOpen: true }
   })
@@ -967,6 +1008,36 @@ async function restoreCommonsAgent() {
   personalAgent = { ...details, catalog: agents, token: null }
   agentDesk.sync()
   render()
+  void syncSharedAgent()
+}
+
+async function syncSharedAgent(settings, prompt = false) {
+  if (!linkedAccount?.verified || !personalAgent || personalAgent.token) return
+  if (!state.session && !state.land.owned && (!prompt || !await signInToMarket())) return
+  const avatar = assetDesigns.avatars.personal ?? null
+  const key = JSON.stringify([linkedAccount.id, personalAgent.agent.id, state.session ?? state.wallet, avatar])
+  if (!settings && sharedRegistration === key) return
+  sharedRegistration = key
+  try {
+    const result = await api('/world/agents', { body: { avatar, ...settings } })
+    agentSharing = result.sharing
+    worldAgentName = result.displayName ?? ''
+    queueSync('agents')
+    return result
+  } catch (error) {
+    if (sharedRegistration === key) sharedRegistration = null
+    if (prompt) throw error
+  }
+}
+
+function sharedAgentSettings() {
+  return formDialog('Agent in the world', [
+    field('Name shown to neighbors', 'displayName', { value: worldAgentName, maxlength: 40, placeholder: personalAgent.agent.name }),
+    field('Show your agent to neighbors and collective members', 'sharing', { type: 'checkbox', checked: agentSharing !== false })
+  ], 'Save world settings', async data => {
+    const result = await syncSharedAgent({ displayName: data.get('displayName'), sharing: data.has('sharing') }, true)
+    if (result) notify('Agent world settings saved.')
+  })
 }
 
 function protocolLink() {
@@ -1132,6 +1203,7 @@ function personalAgentAccess(id, options) {
       row('Escrow delegate', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet) : 'A wallet that can accept bids for you',
         undefined, configureExternalAgent, lead('Delegate', 'plug'))),
     settingsGroup('Agent',
+      linkedAccount?.verified && row('Agent in the world', worldAgentName || 'Choose a shared name and visibility', undefined, sharedAgentSettings, lead('World', 'map-pin')),
       catalog.length > 1 && row('Switch agent', catalog.length + ' agents in Agent Commons', undefined, () => choosePersonalAgent(token, catalog), lead('Switch', 'arrow-left-right')),
       row('Refresh access', 'Reload tools, apps and knowledge', undefined, refreshAgentAccess, lead('Refresh', 'refresh-cw'))),
     wallet && node('p', { class: 'note mt-4' }, state.config.chain.name + ' delegate wallet ' + short(wallet)),
@@ -1343,6 +1415,9 @@ async function disconnectPersonalAgent() {
   if (linkedAccount) await api('/commons/disconnect', { body: {} })
   linkedAccount = null
   personalAgent = null
+  sharedRegistration = null
+  agentSharing = undefined
+  worldAgentName = ''
   agentDesk.sync()
   dialog.close()
   render()
@@ -1440,7 +1515,8 @@ function personalAgentTasks(id, options, runTask) {
 function backgroundAgentCard(id, suggestion) {
   const path = '/agents/' + id + '/automation'
   const element = node('section', { class: 'card' }, node('p', { class: 'shimmer' }, 'Loading background activity…'))
-  const triggers = [['discussions', 'New messages in my collectives'], ['organizations', 'New public organization services'], ['bids', 'New supplier bids']]
+  const triggers = [['discussions', 'New messages in my collectives'], ['decisions', 'New collective proposals'],
+    ['organizations', 'New public organization services'], ['bids', 'New supplier bids']]
   function configure(state) {
     state = { ...state, ...suggestion }
     const spaces = personalAgent?.knowledge ?? []
@@ -1453,6 +1529,7 @@ function backgroundAgentCard(id, suggestion) {
       field('Topics to watch (optional)', 'topics', { value: state.topics.join(', '), maxlength: 396, placeholder: 'Compute, internet' }),
       node('label', {}, 'What should your agent look for?', node('textarea', { name: 'instructions', rows: 3, maxlength: 900 }, state.instructions)),
       field('Allow useful replies in eligible collective discussions', 'replies', { type: 'checkbox', checked: state.replies }),
+      field('Let my agent vote on eligible proposals', 'votes', { type: 'checkbox', checked: state.votes }),
       node('small', {}, 'Collective messages require member reading access. Replies require a signed-in wallet, delegated message permissions and the collective’s consent.'),
       state.escrowAvailable && field('Accept eligible escrow bids within my funded mandate', 'escrowAccept', { type: 'checkbox', checked: state.escrowAccept }),
       state.escrowAvailable && node('small', {}, 'Your escrow mandate must name the Common Market delegate. The contract checks funding, terms and the strike rule.'),
@@ -1463,10 +1540,10 @@ function backgroundAgentCard(id, suggestion) {
     ], 'Save background settings', async data => {
       const enabled = data.has('enabled')
       const selected = triggers.filter(([name]) => data.has(name)).map(([name]) => name)
-      if (enabled && (selected.includes('discussions') || data.has('escrowAccept')) && !await signInToMarket()) return { keepOpen: true }
+      if (enabled && (selected.includes('discussions') || selected.includes('decisions') || data.has('escrowAccept')) && !await signInToMarket()) return { keepOpen: true }
       const saved = await api(path, { body: { enabled, triggers: selected, interval: Number(data.get('interval')),
         topics: data.get('topics').split(',').map(value => value.trim()).filter(Boolean), instructions: data.get('instructions'),
-        replies: data.has('replies'), escrowAccept: data.has('escrowAccept'),
+        replies: data.has('replies'), votes: data.has('votes'), escrowAccept: data.has('escrowAccept'),
         learn: data.has('learn'), notes: data.get('notes') || null, knowledge: data.get('knowledge') || null } })
       paint(saved)
       notify('Background settings saved.')
@@ -1971,6 +2048,39 @@ async function loadLand() {
   return true
 }
 
+function activeWorldCollective() {
+  return state.tab === 'collectives' && !state.escrow ? communityWorkspace.state.room : null
+}
+
+function sharedScope() {
+  if (!currentView) return null
+  const room = activeWorldCollective()
+  const collective = state.session && room?.viewer.role && room.viewer.role !== 'organization' ? room.id : ''
+  return { area: currentView.area.id, collective, key: [currentView.area.id, collective, state.session ?? state.wallet ?? ''].join('/') }
+}
+
+function showSharedAgents(key) {
+  const me = state.wallet ?? state.session
+  world.sharedAgents(shared.key === key ? shared.agents.filter(agent => !same(agent.wallet, me)) : [], key)
+}
+
+async function loadSharedAgents() {
+  const scope = sharedScope()
+  if (!scope || sharedRequest?.key === scope.key || document.hidden) return
+  const request = { key: scope.key }
+  sharedRequest = request
+  try {
+    const query = new URLSearchParams({ area: scope.area, ...(scope.collective && { collective: scope.collective }) })
+    const data = await api('/world/agents?' + query)
+    if (sharedRequest !== request || sharedScope()?.key !== scope.key) return
+    const membersChanged = JSON.stringify(shared.members) !== JSON.stringify(data.members)
+    shared = { key: scope.key, ...data }
+    if (membersChanged && scope.collective && communityWorkspace.state.pane === 'members') render()
+    else showSharedAgents(scope.key)
+  } catch { /* Keep the last snapshot in this district and retry on the next update. */ }
+  finally { if (sharedRequest === request) sharedRequest = null }
+}
+
 function snapshotKey(market) {
   if (!market?.round) return JSON.stringify(market)
   const { timestamp, block, ...round } = market.round
@@ -2058,6 +2168,7 @@ async function applySync() {
   const reloadLand = reconnect || pendingSync.has('land')
   const reloadMarket = reconnect || pendingSync.has('market') || pendingSync.has('chain')
   const reloadCommerce = reconnect || pendingSync.has('commerce')
+  const reloadAgents = reconnect || reloadLand || pendingSync.has('agents')
   pendingSync.clear()
   await Promise.allSettled([
     reloadLand && loadLand().then(changed => {
@@ -2066,7 +2177,8 @@ async function applySync() {
       if (state.tab === 'discover') void loadPeople(true)
     }),
     reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true)),
-    reloadCommerce && loadCommerceActivity(true)
+    reloadCommerce && loadCommerceActivity(true),
+    reloadAgents && loadSharedAgents()
   ])
   syncing = false
   if (pendingSync.size) syncTimer = setTimeout(applySync, 180)
@@ -2165,7 +2277,15 @@ function tokenField() {
   return field('Operator token', 'token', { type: 'password', required: true, autocomplete: 'off' })
 }
 
-async function connectWallet() {
+let walletConnection
+let marketSignIn
+
+function connectWallet() {
+  if (!walletConnection) walletConnection = requestWallet().finally(() => { walletConnection = null })
+  return walletConnection
+}
+
+async function requestWallet() {
   if (!provider) {
     modal('Connect an EVM wallet', node('div', { class: 'form' }, callout('A wallet is needed to sign',
       'Open Common Market in a browser with an EVM wallet such as MetaMask. Transactions here use testnet funds.', null, { icon: 'wallet' })))
@@ -2176,11 +2296,18 @@ async function connectWallet() {
   await refresh(false, { readAffiliations: true, readLand: true })
 }
 
-async function signInToMarket() {
+function signInToMarket() {
+  if (!marketSignIn) marketSignIn = authenticateWallet().finally(() => { marketSignIn = null })
+  return marketSignIn
+}
+
+async function authenticateWallet() {
   if (state.session && (!state.wallet || same(state.session, state.wallet))) {
     const session = await api('/session')
     state.session = session.wallet
     if (state.session) return state.session
+    communityWorkspace.sessionChanged(null)
+    queueSync('agents')
   }
   if (!state.wallet) await connectWallet()
   if (!state.wallet) return null
@@ -2192,6 +2319,9 @@ async function signInToMarket() {
   if (!same(wallet, state.wallet)) throw new Error('Sign in with the selected wallet.')
   const result = await api('/session', { body: { wallet, signedAt, nonce, signature } })
   state.session = result.wallet
+  communityWorkspace.sessionChanged(state.session)
+  void syncSharedAgent()
+  queueSync('land')
   return state.session
 }
 
@@ -2423,7 +2553,8 @@ function home(map) {
       : 'Buy together with your neighbors. Your agent checks every offer against the limits you set.',
     iconButton('Invite someone', 'user-plus', inviteSomeone),
     menu([
-      { label: 'Edit interests', icon: 'tags', onSelect: editInterests },
+      { label: 'Edit display name and interests', icon: 'tags', onSelect: editInterests },
+      personalAgent && linkedAccount?.verified && { label: 'Agent in the world', icon: 'map-pin', onSelect: sharedAgentSettings },
       { label: 'Share this district', icon: 'share-2', onSelect: shareDistrict },
       { label: 'World map', icon: 'map', onSelect: switchDistrict },
       { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
@@ -2439,10 +2570,11 @@ function home(map) {
       { variant: 'primary', block: true, icon: 'arrow-down-to-line' }),
     section('Your neighborhood', null, iconButton('Find people', 'user-search', openDiscovery, { size: 'sm' })),
     map.neighborhood.length ? rows(map.neighborhood.map(item => row(item.label, item.status, undefined,
-      () => selectMarket(item.key), lead(item.label, 'landmark', item.key))))
+      () => communityWorkspace.open((communityWorkspace.state.directory?.public ?? []).find(room => same(room.market, item.key))?.id ?? item.key),
+      lead(item.label, 'landmark', item.key))))
       : empty('Follow a collective or add interests to see collectives near your home.'),
-    map.people.length > 0 && section('People nearby'),
-    map.people.length > 0 && rows(map.people.slice(0, 5).map(person => row(person.label || short(person.wallet), person.reason, undefined,
+    map.landmarks.some(place => place.tab === 'neighbor') && section('Neighbors in this district'),
+    map.landmarks.filter(place => place.tab === 'neighbor').length > 0 && rows(map.landmarks.filter(place => place.tab === 'neighbor').slice(0, 8).map(place => place.person).map(person => row(person.name || person.label || short(person.wallet), person.reason, undefined,
       () => showNeighbor(person), Tile({ label: person.label || person.wallet.slice(2), color: tileColor(person.wallet), size: 32 })))),
     section('Collectives in the ' + map.area.label, null, button('Browse all', () => communityWorkspace.open(null), 'link')),
     localRooms.length ? rows(localRooms.map(room => row(room.title, room.about, undefined, () => communityWorkspace.open(room.id),
@@ -3236,7 +3368,7 @@ function render() {
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
     wallet: state.wallet ?? state.session, homeLabel: appearance.name, land: state.land,
     invitePreview: state.invitePreview, invitePlot: state.invitePlot, seed: state.wallet?.toLowerCase() || guestSeed,
-    district: state.district, communities: communityWorkspace.state.directory?.public,
+    district: activeWorldCollective()?.area ?? state.district, room: activeWorldCollective(), communities: communityWorkspace.state.directory?.public,
     partners: communityWorkspace.state.directory?.partners, communityId: communityWorkspace.state.id, serviceProducts,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
     recommendations: collectivePicks(),
@@ -3256,6 +3388,9 @@ function render() {
   }
   if (!catalog.hidden) renderCatalog()
   world.update(map)
+  const sharedKey = sharedScope()?.key
+  showSharedAgents(sharedKey)
+  if (shared.key !== sharedKey) void loadSharedAgents()
   $('#world-caption').textContent = map.caption
   configureLive()
 }
@@ -3350,6 +3485,11 @@ setInterval(() => {
 setInterval(() => {
   if (!document.hidden && state.tab === 'collectives' && !state.escrow && communityWorkspace.state.id && !dialog.open) void communityWorkspace.load()
 }, 4000)
+setInterval(() => {
+  if (document.hidden || !state.config) return
+  if (!state.live || activeWorldCollective()?.visibility === 'private') queueSync('agents')
+  if (!state.live) queueSync('land')
+}, 8000)
 document.addEventListener('visibilitychange', () => {
   configureLive()
   if (!document.hidden && state.config) {

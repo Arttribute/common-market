@@ -104,6 +104,24 @@ export function createCommunities({ group, store, connection, markets, organizat
     const viewer = await active(room, wallet)
     if (!viewer.staff) fail('A collective moderator must approve this change.', 403)
   }
+  async function meeting(id, wallet) {
+    const room = await get(id)
+    const viewer = await identity(room, wallet)
+    if (!['owner', 'moderator', 'member'].includes(viewer.role)) fail('Join this collective to take part.', 403)
+    const members = await store.memberships.find({ communityId: room._id, kind: 'person', status: 'active' },
+      { wallet: 1, name: 1, rulesVersion: 1 }).lean()
+    const current = viewer.staff && viewer.role === 'owner' || viewer.member?.rulesVersion === room.rulesVersion
+    return { room, viewer, current, members: [{ wallet: room.owner, rulesVersion: room.rulesVersion }, ...members] }
+  }
+
+  async function adoptCharter(id, wallet, rules, version) {
+    const room = await get(id)
+    if (room.owner !== signIn(wallet)) fail('The collective owner applies approved charter changes.', 403)
+    const result = await store.communities.updateOne({ _id: room._id, rulesVersion: version },
+      { $set: { rules: text(rules, 'Charter', 12, 3000) }, $inc: { rulesVersion: 1 } })
+    if (!result.matchedCount) fail('The charter has changed since this vote opened.', 409)
+    await announce(room)
+  }
   async function inviteAccess(room, token, wallet) {
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(token)) return null
     const record = await store.communityInvites.findOne({ _id: digest(token), communityId: room._id, revoked: false,
@@ -477,10 +495,10 @@ export function createCommunities({ group, store, connection, markets, organizat
     }).slice(0, 16)
   }
 
-  async function post(id, wallet, channel, value, organization, topic, actionId, agentReply) {
+  async function post(id, wallet, channel, value, organization, topic, actionId, agentReply, humanApproved = false) {
     const room = await get(id)
     const viewer = await active(room, wallet, channelName(channel), organization)
-    if (agentReply && (room.agentWrites === false || room.agentReads === false)) fail('This collective requires human-approved posts.', 403)
+    if (agentReply && !humanApproved && (room.agentWrites === false || room.agentReads === false)) fail('This collective requires human-approved posts.', 403)
     if (!viewer.staff && viewer.member.rulesVersion !== room.rulesVersion) fail('Accept the latest charter to post.', 403)
     if (actionId && await store.messages.exists({ actionId, communityId: room._id, wallet: lower(wallet) })) return { posted: true }
     const content = text(value, 'Message', 1, 1500)
@@ -546,6 +564,6 @@ export function createCommunities({ group, store, connection, markets, organizat
     return detail(id, wallet)
   }
 
-  return { seedMarket, directory, recentPublic, create, get, byMarket, detail, settings, join, issue, revokeInvite, decide, leave,
+  return { seedMarket, directory, recentPublic, create, get, byMarket, detail, meeting, adoptCharter, settings, join, issue, revokeInvite, decide, leave,
     conversation, agentDirectory, agentMessages, agentEscrows, recentPosts, offers, post, removePost, deployment, attach, identity, storefront }
 }

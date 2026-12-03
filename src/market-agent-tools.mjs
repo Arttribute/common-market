@@ -39,7 +39,7 @@ function marketTools(usePaid, products) {
     marketTool('show_check_in_form', 'Show the real schedule picker. Use when the owner wants your agent to check in on this collective automatically.',
       {}, []),
     marketTool('prepare_background_settings', 'Propose what should wake this agent and what it should look for. Use when the owner asks to watch market events or change a recurring background check. The owner reviews the suggested settings.',
-      { triggers: { type: 'array', items: enumOf(['discussions', 'organizations', 'bids']), maxItems: 3 },
+      { triggers: { type: 'array', items: enumOf(['discussions', 'organizations', 'bids', 'decisions']), maxItems: 4 },
         topics: { type: 'array', items: string, maxItems: 12 }, interval: { type: 'integer', enum: [0, 1, 6, 24, 168] }, instructions: string }, []),
     ...(usePaid ? [marketTool('queue_paid_work', 'Queue at most one workload from the owner’s paid order in this turn, when explicitly requested. Supply an inference model ID or choose a compute operation, based on the order type.',
       { order: string, prompt: string, operation: enumOf(['statistics', 'sha256']), model: string }, ['order', 'prompt'])] : [])
@@ -273,7 +273,7 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
       return done('Choose when the agent should check in.', { action: 'choose a check-in schedule' }, [], { form: 'check-in' })
     }
     if (name === 'prepare_background_settings') {
-      const triggers = Array.isArray(args.triggers) ? [...new Set(args.triggers.filter(name => ['discussions', 'organizations', 'bids'].includes(name)))] : undefined
+      const triggers = Array.isArray(args.triggers) ? [...new Set(args.triggers.filter(name => ['discussions', 'organizations', 'bids', 'decisions'].includes(name)))] : undefined
       let topics
       try { if (args.topics !== undefined) topics = normalizeInterests(args.topics) }
       catch (error) { return blocked(error.message) }

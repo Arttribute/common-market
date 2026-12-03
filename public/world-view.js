@@ -22,7 +22,7 @@ function flag(key) {
 
 export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [],
   interests = [], peopleFollowed = [], land = {}, previewPlot, invitePreview, invitePlot, seed = '', recommendations = [],
-  district, communities, partners = [], communityId, serviceProducts = [] }) {
+  district, communities, partners = [], communityId, room, serviceProducts = [] }) {
   const current = address(selected)
   const viewer = address(wallet)
   const selectedMarket = current && address(market?.address) === current ? market : null
@@ -78,10 +78,13 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
   }
   const publicRooms = communities ?? entries.map(entry => ({ id: entry.address.toLowerCase(), market: entry.address,
     title: entry.title, area: 'east', visibility: 'public' }))
+  const privateRoom = room?.visibility === 'private' && room.viewer?.role ? room : null
   const regions = land.regions ?? worldRegions(parcels, publicRooms.map(room => room.area))
   const roomLots = regions.flatMap(({ id }) => {
     const plots = hallLots[id] ?? [...districts, ...homePlots]
-    return publicRooms.filter(room => room.visibility === 'public' && room.area === id)
+    const halls = publicRooms.filter(room => room.visibility === 'public' && room.area === id)
+    if (privateRoom?.area === id) halls.push(privateRoom)
+    return halls
       .slice(0, plots.length).map((room, index) => ({ ...plots[index], room, ...(regionNumber(id) > 1 && { region: id }) }))
   })
   const regionHalls = neighborhood.flatMap(item => roomLots.filter(lot => address(lot.room.market) === item.key)
@@ -105,7 +108,7 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     const mine = wallet === viewer && home?.plotId === record.plotId
     const person = people.find(item => address(item.wallet) === wallet) ?? { ...record, plot, reason: 'District resident' }
     return [{ ...plot, key: mine ? 'home' : 'neighbor/' + wallet, tab: mine ? 'home' : 'neighbor', person,
-      resident: true, label: record.label || record.wallet.slice(0, 6) + '…' + record.wallet.slice(-4),
+      resident: true, label: record.label || record.name || record.wallet.slice(0, 6) + '…' + record.wallet.slice(-4),
       status: 'Published home', design: record.design, inviter: wallet === hostWallet }]
   })
   const halls = roomLots.filter(lot => lot.room.area === focus.id).map(({ room, ...plot }, index) => ({

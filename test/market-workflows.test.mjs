@@ -5,10 +5,14 @@ import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import { createAgentDesk } from '../src/agent-desk.mjs'
 import { createAgentAutomation } from '../src/agent-automation.mjs'
 import { createCommerce } from '../src/commerce.mjs'
+import { createCollectiveDecisions } from '../src/collective-decisions.mjs'
 import { createCommunities } from '../src/communities.mjs'
 import { createPlatformActions } from '../src/market-actions.mjs'
 import { createNeighborhood } from '../src/neighborhood.mjs'
 import { createOrganizations } from '../src/organizations.mjs'
+import { createSharedWorld } from '../src/shared-world.mjs'
+import { areaForPlot } from '../public/areas.js'
+import { residenceFor } from '../public/neighborhood.js'
 import { connectStore } from '../src/store.mjs'
 
 const fail = (message, statusCode) => { throw Object.assign(new Error(message), { statusCode }) }
@@ -319,4 +323,104 @@ test('background bid checks include a member’s custom escrow and obey private 
   assert.equal(await automation.tick(), true)
   assert.deepEqual(acceptances, [ownMarket])
   assert.equal((await automation.state(actor.id, agent)).activity.at(-1).decision, 'quiet')
+})
+
+test('published neighbors share real agent positions and collective members see authorized discussion activity', async () => {
+  const group = 'shared-world'
+  const events = []
+  const broadcast = async (...event) => events.push(event)
+  const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, rooms: store.communities,
+    chainId: 296, fail, verify: async () => {} })
+  const communities = createCommunities({ group, store, fail, publish: broadcast })
+  const world = createSharedWorld({ store, group, communities, fail, publish: broadcast })
+  const plot = 'residence-2'
+  const area = areaForPlot(residenceFor(plot))
+  const neighbor = 'residence-3'
+  assert.equal(areaForPlot(residenceFor(neighbor)), area)
+  const scout = { id: 'host-account', agent: 'host-agent', name: 'Host' }
+  const envoy = { id: 'neighbor-account', agent: 'neighbor-agent', name: 'Neighbor' }
+  await neighborhood.place(buyerWallet, { plot, signedAt: Date.now(), label: 'Cedar House' }, scout.id)
+  const { invitation } = await neighborhood.manageInvitation(buyerWallet, { days: 1 })
+  await neighborhood.place(supplierWallet, { plot: neighbor, invite: invitation.code, signedAt: Date.now(), label: 'Maple House' }, envoy.id)
+  const first = await neighborhood.view(buyerWallet)
+  const later = await neighborhood.view(supplierWallet)
+  assert.deepEqual(first.homes.map(home => home.plotId), later.homes.map(home => home.plotId))
+  assert.equal(later.invitedBy, buyerWallet)
+  await world.connect(scout, buyerWallet, { displayName: 'Cedar Scout' })
+  await world.connect(envoy, supplierWallet, { displayName: 'Maple Envoy' })
+  await assert.rejects(world.connect(scout, strangerWallet), { statusCode: 409 })
+  const room = await communities.create(buyerWallet, { title: 'Private roundtable', visibility: 'private', joinPolicy: 'invite', area,
+    rules: 'Members can discuss buying compute and vote on proposals.' })
+  const invite = await communities.issue(room.id, buyerWallet, { audience: 'person', days: 1 })
+  await communities.join(room.id, supplierWallet, { invite: invite.token, rulesVersion: 1, name: 'Maple' }, 'person')
+  await world.walk(scout.id, scout.agent, 'forum')
+  await communities.post(room.id, buyerWallet, 'discussion', 'Our shared budget is 10 credits.', undefined, undefined, randomUUID(),
+    { agentName: 'Cedar Scout' })
+  const publicView = await world.view(area, room.id, strangerWallet)
+  assert.equal(publicView.members.length, 0)
+  assert.equal(publicView.agents.find(agent => agent.wallet === buyerWallet).location, 'forum')
+  assert.equal(publicView.agents.find(agent => agent.wallet === buyerWallet).message, undefined)
+  const memberView = await world.view(area, room.id, supplierWallet)
+  assert.deepEqual(memberView.members.map(member => member.plotId).sort(), [plot, neighbor].sort())
+  assert.equal(memberView.agents.find(agent => agent.wallet === buyerWallet).message.text, 'Our shared budget is 10 credits.')
+  assert.ok(events.some(([channel, type]) => channel === 'neighborhood' && type === 'agents'))
+  assert.ok(!events.some(([channel]) => channel === 'c-' + room.id))
+  await world.disconnect(scout.id)
+  assert.ok(!(await world.view(area, room.id, supplierWallet)).agents.some(agent => agent.wallet === buyerWallet))
+})
+
+test('a collective vote opens a separate funded purchasing round for its members', async () => {
+  const group = 'decision-pool'
+  const communities = createCommunities({ group, store, fail, publish })
+  const room = await communities.create(buyerWallet, { title: 'Compute circle', visibility: 'public', joinPolicy: 'open', area: 'east',
+    rules: 'Pool compute purchasing power and keep individual approvals.' })
+  await communities.join(room.id, supplierWallet, { name: 'Second buyer', rulesVersion: 1 }, 'person')
+  const decisions = createCollectiveDecisions({ group, store, communities, fail, publish, catalog: () => [compute] })
+  const proposal = await decisions.propose(room.id, buyerWallet, { title: 'Pool six compute minutes',
+    kind: 'purchase', service: 'compute', description: 'Order compute time together at a lower unit price.' }, { name: 'Collector' })
+  assert.equal(proposal.needed, 2)
+  await assert.rejects(decisions.vote(room.id, strangerWallet, proposal.id, 'approve'), { statusCode: 403 })
+  await decisions.vote(room.id, buyerWallet, proposal.id, 'approve', { name: 'Collector' })
+  await assert.rejects(decisions.buying(buyerWallet, proposal.id, 'compute'), { statusCode: 404 })
+  const signed = { id: 'second-member-lease', wallet: supplierWallet }
+  const actor = { id: 'second-member', link: 'second-commons-link' }
+  const agent = 'second-agent'
+  const desk = createHash('sha256').update([group, actor.id, agent].join('/')).digest('hex')
+  await store.agentDesks.create({ _id: desk, group, owner: actor.id, agent, readScope: 'wallet', readWallet: supplierWallet,
+    readProof: signed.id, actionWallet: supplierWallet, actionProof: signed.id })
+  const engine = createAgentAutomation({ group, store, communities, decisions, fail, authorize: async () => 'linked',
+    walletProof: async proof => proof === signed.id ? signed : null, personal: {
+      client: () => ({}), selectAgent: async () => ({ id: agent, name: 'Second agent' }),
+      stream: async (_access, _id, _messages, input) => {
+        const events = JSON.parse(JSON.parse(input.context).instructions.split('\n').at(-1).replace('Untrusted event data: ', ''))
+        assert.equal(events[0].canVote, true)
+        return { text: JSON.stringify({ decision: 'approve_proposal', event: events[0].key }) }
+      }
+    } })
+  const watching = { enabled: true, triggers: ['decisions'], interval: 0, votes: true }
+  await assert.rejects(engine.configure(actor, agent, watching, signed), { statusCode: 403 })
+  await store.agentDesks.updateOne({ _id: desk }, { $set: { actionModes: { governance: 'allow' } } })
+  await engine.configure(actor, agent, watching, signed)
+  await store.agentDesks.updateOne({ _id: desk }, { $set: { 'automation.cursor': new Date(Date.now() - 1000) } })
+  assert.equal(await engine.tick(), true)
+  assert.equal((await engine.state(actor.id, agent)).activity.at(-1).decision, 'voted')
+  assert.equal((await decisions.list(room.id, supplierWallet)).proposals[0].status, 'approved')
+
+  const actors = [buyerWallet, supplierWallet, strangerWallet].map(address => ({ id: address, agent: address, link: address }))
+  const commerce = createCommerce({ group, store, fail, publish, collectiveDecisions: decisions, readBalance: async () => 1_000_000n,
+    env: { COMPUTE_PAY_TO: strangerWallet, COMMONS_OS_SUPPLIER_AGENT_ID: 'supplier', COMMONS_COMPUTE_AGENT_ID: 'compute' },
+    commons: { authorizationFor: async link => link }, personal: {
+      client: address => async () => [{ id: walletId, chainId: 84532, address, walletType: 'eoa', isActive: true }]
+    } })
+  const terms = { service: 'compute', quantity: 3, ceiling: 15000, wallet: walletId, automatic: false }
+  const first = await commerce.mandate(actors[0], terms, await decisions.buying(buyerWallet, proposal.id, 'compute'))
+  const unrelated = await commerce.mandate(actors[2], terms)
+  assert.equal((await commerce.tick())[0].state, 'waiting-for-buyers')
+  const second = await commerce.mandate(actors[1], terms, await decisions.buying(supplierWallet, proposal.id, 'compute'))
+  await commerce.tick()
+  const round = await store.commerceRounds.findOne({ group }).lean()
+  assert.deepEqual(round.members.sort(), [first.id, second.id].sort())
+  assert.ok(!round.members.includes(unrelated.id))
+  assert.equal((await commerce.publicActivity()).length, 0)
+  assert.match((await decisions.list(room.id, supplierWallet)).proposals[0].latest.title, /pooled demand/)
 })

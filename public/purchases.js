@@ -259,9 +259,9 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       return
     }
     const requestId = crypto.randomUUID()
-    const withinCap = (proposed.ceiling ?? product.listPrice) >= product.listPrice
+    const withinCap = !proposed.decision && (proposed.ceiling ?? product.listPrice) >= product.listPrice
     const mode = select('Purchase option', 'purchaseMode', [...(withinCap ? [['direct', 'Buy now at list price']] : []),
-      ['group', 'Join a group buy']], withinCap ? 'direct' : 'group')
+      ['group', proposed.decision ? 'Join this collective buy' : 'Join a group buy']], withinCap ? 'direct' : 'group')
     const explanation = node('small', { class: 'note' })
     const total = node('p', { class: 'purchase-total', role: 'status' })
     const groupTerms = node('fieldset', {},
@@ -281,7 +281,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
           wallet: data.get('wallet'), external: data.get('wallet') === 'external' })
         onOrder(order)
       } else {
-        const mandate = await submitMandate(product.id, data, sourceTurn)
+        const mandate = await submitMandate(product.id, data, sourceTurn, proposed.decision)
         onMandate(mandate)
         notify('Buying mandate saved.')
       }
@@ -308,14 +308,14 @@ export function createPurchases({ api, node, button, field, modal, actions, card
     return api('/commerce/orders', { body: { service: product.id, price: product.listPrice, requestId: crypto.randomUUID(), ...input } })
   }
 
-  function submitMandate(service, data, sourceTurn) {
+  function submitMandate(service, data, sourceTurn, decision) {
     return api('/commerce/mandates', { body: { service, quantity: Number(data.get('quantity')),
       ceiling: Math.round(Number(data.get('cap')) * 1e6), wallet: data.get('wallet'),
       external: data.get('wallet') === 'external', sourceTurn,
-      instruction: data.get('instruction'), automatic: data.has('automatic') } })
+      instruction: data.get('instruction'), automatic: data.has('automatic'), ...(decision && { decision }) } })
   }
 
-  async function newPurchase(snapshot, product) {
+  async function newPurchase(snapshot, product, proposal) {
     if (!hasAccount()) return onConnect()
     const current = snapshot.mandates.find(row => row.service === product.id
       && ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status) && !expired(row))
@@ -329,8 +329,9 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       return onReference({ kind: 'mandate', id: current.id })
     }
     const body = node('div', { class: 'form' })
-    showTerms(body, snapshot, product, {}, null, order => body.replaceChildren(inlineOrder(order)), () => onBuying())
-    modal('Buy from ' + product.name, body)
+    showTerms(body, snapshot, product, proposal ? { decision: proposal.id } : {}, null,
+      order => body.replaceChildren(inlineOrder(order)), mandate => onBuying({ kind: 'mandate', id: mandate.id }))
+    modal(proposal ? 'Join ' + proposal.title : 'Buy from ' + product.name, body)
   }
 
   async function useOrder(order) {
@@ -368,5 +369,5 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       }, { variant: 'outline', size: 'sm', icon: 'shopping-cart', block: true })))
   }
 
-  return { products, buying, marketCards, proposalCard, inlineOrder }
+  return { products, buying, marketCards, proposalCard, inlineOrder, newPurchase }
 }

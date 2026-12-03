@@ -1,0 +1,81 @@
+import { createHash } from 'node:crypto'
+import { areaFor, areaForPlot } from '../public/areas.js'
+import { parseAsset } from '../public/assets.js'
+import { residenceFor } from '../public/neighborhood.js'
+
+const locations = new Set(['home', 'market', 'forum', 'vault', 'collectives', 'inference', 'compute'])
+
+export function createSharedWorld({ store, group, communities, publish, fail }) {
+  async function connect(account, wallet, { name, avatar, sharing, displayName } = {}) {
+    if (!account?.agent || !wallet) return null
+    const address = wallet.toLowerCase()
+    const key = group + ':' + address
+    const home = await store.homes.findById(key, { commonsAccount: 1 }).lean()
+    if (home?.commonsAccount && home.commonsAccount !== account.id) fail('Connect the Agent Commons account that owns this home.', 403)
+    const previous = await store.worldAgents.findById(key).lean()
+    if (previous && previous.owner !== account.id) fail('This wallet already shares an agent from another account.', 409)
+    let design = previous?.avatar ?? null
+    try { if (avatar !== undefined) design = avatar === null ? null : parseAsset(avatar, 'avatar') }
+    catch (error) { fail(error.message, 400) }
+    const fields = { group, wallet: address, owner: account.id, agent: account.agent,
+      name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 64) : previous?.name || (account.name || 'Neighbor') + '’s agent',
+      avatar: design, sharing: typeof sharing === 'boolean' ? sharing : previous?.sharing ?? true,
+      displayName: typeof displayName === 'string' ? displayName.trim().slice(0, 40) : previous?.displayName ?? '' }
+    if (previous?.agent === account.agent && ['name', 'avatar', 'sharing', 'displayName'].every(field => JSON.stringify(fields[field]) === JSON.stringify(previous[field]))) {
+      return { sharing: previous.sharing, displayName: previous.displayName }
+    }
+    if (previous?.agent !== account.agent) {
+      const id = createHash('sha256').update([group, account.id, account.agent].join('/')).digest('hex')
+      const desk = await store.agentDesks.findById(id, { location: 1 }).lean()
+      fields.location = locations.has(desk?.location) ? desk.location : 'home'
+      fields.movedAt = new Date()
+    }
+    try { await store.worldAgents.updateOne({ _id: key, owner: account.id }, { $set: fields }, { upsert: true }) }
+    catch (error) {
+      if (error.code !== 11000) throw error
+      fail('This account already shares an agent with a different wallet.', 409)
+    }
+    await publish('neighborhood', 'agents')
+    return { sharing: fields.sharing, displayName: fields.displayName }
+  }
+
+  async function walk(owner, agent, location) {
+    if (!locations.has(location)) return
+    const update = await store.worldAgents.updateOne({ group, owner, agent, location: { $ne: location } },
+      { $set: { location, movedAt: new Date() } })
+    if (update.modifiedCount) await publish('neighborhood', 'agents')
+  }
+
+  async function disconnect(owner) {
+    if (!owner) return
+    const updated = await store.worldAgents.updateOne({ group, owner, sharing: true }, { $set: { sharing: false } })
+    if (updated.modifiedCount) await publish('neighborhood', 'agents')
+  }
+
+  async function view(area, collective, wallet) {
+    if (!areaFor(area)) fail('Choose a town district.', 400)
+    const meeting = collective && wallet ? await communities.meeting(collective, wallet).catch(error => {
+      if ([403, 404].includes(error.statusCode)) return null
+      throw error
+    }) : null
+    const parcels = await store.homes.find({ group, plotId: { $type: 'string' } }, { wallet: 1, plotId: 1, label: 1 }).lean()
+    const plots = new Map(parcels.map(home => [home.wallet, home]))
+    const residents = parcels.filter(home => areaForPlot(residenceFor(home.plotId)) === area).map(home => home.wallet)
+    const members = meeting?.members ?? []
+    const allowed = [...new Set([...residents, ...members.map(member => member.wallet)])]
+    const agents = allowed.length ? await store.worldAgents.find({ group, sharing: true, wallet: { $in: allowed } }).lean() : []
+    const recentPosts = meeting && agents.length ? await store.messages.find({ communityId: meeting.room._id, channel: 'discussion',
+      wallet: { $in: agents.map(agent => agent.wallet) }, agentName: { $type: 'string' }, createdAt: { $gt: new Date(Date.now() - 120000) }
+    }, { wallet: 1, text: 1, createdAt: 1 }).sort({ createdAt: -1 }).limit(32).lean() : []
+    const speaking = new Map()
+    for (const post of recentPosts) if (!speaking.has(post.wallet)) speaking.set(post.wallet, { id: String(post._id), text: post.text, at: post.createdAt })
+    return {
+      members: members.map(({ wallet, name }) => ({ wallet, name: name ?? plots.get(wallet)?.label ?? null,
+        plotId: plots.get(wallet)?.plotId ?? null })),
+      agents: agents.map(agent => ({ wallet: agent.wallet, name: agent.displayName || agent.name, avatar: agent.avatar, location: agent.location, movedAt: agent.movedAt,
+        plotId: plots.get(agent.wallet)?.plotId ?? null, ...(speaking.has(agent.wallet) && { message: speaking.get(agent.wallet) }) }))
+    }
+  }
+
+  return { connect, walk, disconnect, view }
+}

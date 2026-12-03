@@ -33,7 +33,7 @@ function quotedPrice(decision, minimum, maximum, tiers) {
 }
 
 export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver,
-  readBalance, paymentChain, routerBalances, learnPurchase }) {
+  readBalance, paymentChain, routerBalances, learnPurchase, collectiveDecisions }) {
   const origin = new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin
   const fundsClient = paymentChain ?? createPublicClient({ chain: baseSepolia, transport: http(undefined, { timeout: 6000, retryCount: 0 }) })
   const checkout = createCheckout({ origin, store, fail, fetcher, facilitator: env.MARKET_X402_FACILITATOR,
@@ -55,7 +55,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   const walletPath = agent => '/v1/wallets/agent/' + agent
   const viewMandate = row => ({ id: row._id, service: row.product, quantity: row.quantity, ceiling: row.ceiling, agent: row.name,
     instruction: row.instruction, automatic: row.automatic, status: row.status, round: row.round, expires: row.expires, external: row.external,
-    sourceTurn: row.sourceTurn, mode: row.mode ?? 'group', wallet: row.walletId })
+    sourceTurn: row.sourceTurn, mode: row.mode ?? 'group', wallet: row.walletId, decision: row.decision })
   const viewOrder = row => ({ ...checkout.receipt(row), price: row.price, round: row.round, state: row.state,
     mandate: row.mandate, mode: row.mode ?? 'group', payer: row.payer,
     expires: row.expires, remaining: row.state === 'paid' ? row.quantity - (row.redeemed ?? 0) : 0,
@@ -128,8 +128,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       state: { $in: ['settling', 'uncertain'] } })) fail('Open your existing purchase to finish it or withdraw it before buying again.', 409)
   }
 
-  async function mandate(actor, input) {
-    const row = await buyingTerms(actor, input)
+  async function mandate(actor, input, pool) {
+    const row = { ...await buyingTerms(actor, input), ...pool }
     const product = productFor(row.product)
     const scope = { group, owner: actor.id, product: row.product }
     return mandateLock(actor, row.product, async () => {
@@ -267,7 +267,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     await store.commerceRounds.updateOne({ _id: round._id }, {
       $set: { ...update, updatedAt: now }, $push: { events: { $each: [entry], $slice: -22 } }
     })
-    await publish('commerce', 'agent')
+    if (round.communityId) await collectiveDecisions?.announcePurchase(round.communityId)
+    else await publish('commerce', 'agent')
   }
 
   async function recordPayment(order) {
@@ -283,7 +284,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       }
     }
     if (!order.round) return publish('commerce', 'agent')
-    await event({ _id: order.round, product: order.product }, {}, { role: 'treasurer',
+    const scope = await store.commerceRounds.findById(order.round, { communityId: 1 }).lean()
+    await event({ _id: order.round, product: order.product, communityId: scope?.communityId }, {}, { role: 'treasurer',
       title: 'USDC payment confirmed', text: usd(order.amount) + ' to ' + productFor(order.product).name,
       from: 'vault', to: order.product })
   }
@@ -349,7 +351,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   function digest(token) { return createHash('sha256').update(token).digest('hex') }
 
   async function publicActivity() {
-    const rounds = await store.commerceRounds.find({ group }).sort({ updatedAt: -1 }).limit(8).lean()
+    const rounds = await store.commerceRounds.find({ group, decision: null }).sort({ updatedAt: -1 }).limit(8).lean()
     return rounds.flatMap(round => round.events).sort((a, b) => a.createdAt - b.createdAt).slice(-32)
   }
 
@@ -378,19 +380,34 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const available = await store.commerceMandates.find({ group, product: product.id, status: 'open',
       expires: { $gt: new Date(Date.now() + 240000) } }).sort({ createdAt: 1 }).limit(30).lean()
     if (available.length < minimumBuyers) return null
-    const funded = await Promise.all(available.slice(0, 12).map(async row =>
-      await balance(row.payer).catch(() => 0n) >= BigInt(row.quantity * row.ceiling) ? row : null))
-    const matched = []
-    for (const row of funded.filter(Boolean)) {
-      if (!matched.some(item => item.owner === row.owner || same(item.payer, row.payer))) matched.push(row)
-      if (matched.length === limit) break
+    const pools = new Map()
+    for (const row of available) {
+      const key = row.decision ?? ''
+      if (!pools.has(key)) pools.set(key, [])
+      pools.get(key).push(row)
     }
-    if (matched.length < minimumBuyers) return null
-    const now = new Date()
-    const round = { _id: key(), group, product: product.id, step: 'admission', members: matched.map(row => row._id),
-      quantity: matched.reduce((sum, row) => sum + row.quantity, 0), cursor: 0, decisions: [], createdAt: now, updatedAt: now }
-    await store.commerceRounds.create(round)
-    return round
+    for (const candidates of pools.values()) {
+      if (candidates.length < minimumBuyers) continue
+      const funded = await Promise.all(candidates.slice(0, 12).map(async row => {
+        if (row.decision && !await collectiveDecisions?.buying(row.memberWallet, row.decision, product.id).catch(() => null)) return null
+        return await balance(row.payer).catch(() => 0n) >= BigInt(row.quantity * row.ceiling) ? row : null
+      }))
+      const matched = []
+      for (const row of funded.filter(Boolean)) {
+        if (!matched.some(item => item.owner === row.owner || same(item.payer, row.payer)
+          || (row.memberWallet && row.memberWallet === item.memberWallet))) matched.push(row)
+        if (matched.length === limit) break
+      }
+      if (matched.length < minimumBuyers) continue
+      const now = new Date()
+      const [first] = matched
+      const round = { _id: key(), group, product: product.id, step: 'admission', members: matched.map(row => row._id),
+        quantity: matched.reduce((sum, row) => sum + row.quantity, 0), cursor: 0, decisions: [], createdAt: now, updatedAt: now,
+        ...(first.decision && { decision: first.decision, communityId: first.communityId }) }
+      await store.commerceRounds.create(round)
+      return round
+    }
+    return null
   }
 
   async function finish(round, title, text) {
