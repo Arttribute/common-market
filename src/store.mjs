@@ -38,6 +38,29 @@ const reportSchema = new Schema({
   report: { type: Schema.Types.Mixed, required: true }
 }, { versionKey: false, collection: 'agent_sessions' })
 
+const profileSchema = new Schema({
+  _id: { type: String, required: true },
+  group: { type: String, required: true },
+  wallet: { type: String, required: true },
+  interests: [String],
+  signedAt: { type: Number, required: true }
+}, { versionKey: false, collection: 'interest_profiles' })
+profileSchema.index({ group: 1, interests: 1 })
+
+const presenceSchema = new Schema({
+  _id: { type: String, required: true },
+  roundKey: { type: String, required: true, index: true },
+  supplier: { type: String, required: true },
+  name: { type: String, required: true },
+  benefit: { type: String, required: true },
+  sharing: { type: String, enum: ['none', 'demand'], required: true },
+  bid: { type: String, required: true },
+  electorate: [String],
+  threshold: { type: Number, required: true },
+  votes: { type: Schema.Types.Mixed, default: {} },
+  createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'storefront_applications' })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -52,9 +75,11 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const reports = connection.model('AgentSession', reportSchema)
     const signerLocks = connection.model('SignerLock', signerLockSchema)
     const usage = connection.model('InferenceUsage', usageSchema)
-    await Promise.all([markets.init(), reports.init(), signerLocks.init(), usage.init()])
+    const profiles = connection.model('InterestProfile', profileSchema)
+    const presences = connection.model('StorefrontApplication', presenceSchema)
+    await Promise.all([markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(), presences.init()])
     return {
-      markets, reports, signerLocks, usage,
+      markets, reports, signerLocks, usage, profiles, presences,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

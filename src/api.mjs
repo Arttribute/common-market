@@ -7,6 +7,9 @@ import { createAgents, describeDecision } from './agents.mjs'
 import { prepareAction } from './actions.mjs'
 import { connectChain, jsonSafe, phase } from './chain.mjs'
 import { createDirectory } from './directory.mjs'
+import { interestSignature, normalizeInterests } from '../public/interests.js'
+import { presenceMessage } from '../public/presence.js'
+import { createPresences } from './presence.mjs'
 import { redeemPack } from './fulfillment.mjs'
 import { createMarkets, validAddress } from './markets.mjs'
 import { decideForBuyer, evaluateOffers, recommendOffer } from './policy.mjs'
@@ -17,6 +20,9 @@ const publicFiles = {
   '/market.css': ['market.css', 'text/css; charset=utf-8'],
   '/market.js': ['market.js', 'text/javascript; charset=utf-8'],
   '/world.js': ['world.js', 'text/javascript; charset=utf-8'],
+  '/presence.js': ['presence.js', 'text/javascript; charset=utf-8'],
+  '/interests.js': ['interests.js', 'text/javascript; charset=utf-8'],
+  '/world-view.js': ['world-view.js', 'text/javascript; charset=utf-8'],
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
@@ -64,6 +70,21 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   const group = env.MARKET_GROUP || 'hedera-testnet'
   const store = await connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
   const markets = createMarkets({ store, connection, group })
+  async function verifyWalletMessage(wallet, signature, signedAt, message) {
+    if (!Number.isSafeInteger(signedAt) || Math.abs(Date.now() - signedAt) > 120000
+      || typeof signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(signature)) {
+      fail('Sign a fresh request from your wallet.', 400)
+    }
+    const valid = await connection.client.verifyMessage({ address: wallet, message, signature }).catch(() => false)
+    if (!valid) fail('That signature does not match the wallet.', 401)
+  }
+
+  const presences = createPresences({ store, markets, fail, verify: async ({ kind, wallet, entry, expected, signedAt, signature, terms }) => {
+    roundId(expected)
+    const message = presenceMessage({ kind, wallet, chain: chainId, market: entry.address,
+      round: expected, signedAt, terms })
+    await verifyWalletMessage(wallet, signature, signedAt, message)
+  } })
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
 
   try {
@@ -131,6 +152,48 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
     }
   })
 
+  app.get('/api/world/affiliations', async (request, reply) => {
+    const wallet = address(request.query.wallet)
+    reply.header('Cache-Control', 'private, no-store')
+    return { wallet, collectives: await markets.affiliations(wallet) }
+  })
+
+  app.get('/api/world/people', async (request, reply) => {
+    const topics = request.query.interest ? [].concat(request.query.interest) : []
+    let interests
+    try { interests = normalizeInterests(topics) } catch (error) { fail(error.message, 400) }
+    reply.header('Cache-Control', 'no-store')
+    const matches = interests.length
+      ? await store.profiles.find({ group, interests: { $in: interests } }, { _id: 0, wallet: 1, interests: 1 })
+        .sort({ wallet: 1 }).limit(32).lean()
+      : []
+    return { people: matches.map(person => ({
+      wallet: person.wallet, interests: person.interests.filter(interest => interests.includes(interest))
+    })) }
+  })
+
+  app.post('/api/world/people', async (request, reply) => {
+    const body = request.body || {}
+    const wallet = address(body.wallet)
+    const signedAt = body.signedAt
+    let interests
+    try { interests = normalizeInterests(body.interests) } catch (error) { fail(error.message, 400) }
+    const message = interestSignature({ wallet, chain: chainId, interests, signedAt })
+    await verifyWalletMessage(wallet, body.signature, signedAt, message)
+    if (interests.length && !await markets.isAdmitted(wallet)) {
+      fail('Join a collective with an admitted wallet before publishing interests.', 403)
+    }
+    try {
+      await store.profiles.updateOne({ _id: group + ':' + wallet.toLowerCase(), signedAt: { $lt: signedAt } },
+        { $set: { group, wallet, interests, signedAt } }, { upsert: true })
+    } catch (error) {
+      if (error.code === 11000) fail('A newer profile change is already saved.', 409)
+      throw error
+    }
+    reply.header('Cache-Control', 'private, no-store')
+    return { wallet, interests }
+  })
+
   app.post('/api/markets', async (request, reply) => {
     auth(request)
     const body = request.body || {}
@@ -146,8 +209,20 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
 
   app.get('/api/markets/:address', async request => {
     const wallet = request.query.wallet ? address(request.query.wallet) : undefined
-    const market = await markets.describe(await entryFor(request), wallet)
-    return jsonSafe(market)
+    const entry = await entryFor(request)
+    const market = await markets.describe(entry, wallet)
+    const storefronts = await presences.list(entry, market.round, wallet, market.account?.admitted)
+    return jsonSafe({ ...market, storefronts })
+  })
+
+  app.post('/api/markets/:address/presence', async request => {
+    const body = request.body || {}
+    return presences.apply(await entryFor(request), address(body.wallet), body)
+  })
+
+  app.post('/api/markets/:address/presence/:supplier/vote', async request => {
+    const body = request.body || {}
+    return presences.vote(await entryFor(request), address(body.wallet), address(request.params.supplier), body)
   })
 
   app.post('/api/markets/:address/prepare', async request => {

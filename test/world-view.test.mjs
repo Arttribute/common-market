@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { homePlots } from '../public/town-map.js'
+import { collectiveInterests, normalizeInterests } from '../public/interests.js'
+import { projectWorld } from '../public/world-view.js'
+
+const address = n => '0x' + n.toString(16).padStart(40, '0')
+const [ai, energy, compute, hardware, wallet, delegate, bidder, incumbent] = Array.from({ length: 8 }, (_, i) => address(i + 1))
+const entries = [ { address: ai, title: 'AI Inference', pack: 'Model credits' },
+  { address: energy, title: 'Solar purchasing', pack: 'Energy pack' },
+  { address: compute, title: 'Cloud compute', pack: 'GPU hours' },
+  { address: hardware, title: 'Shared laptops', pack: 'Hardware' } ]
+const defaults = { entries, selected: ai }
+
+test('membership, followed collectives and interests build distinct neighborhoods from the same public registry', () => {
+  const publicMap = projectWorld(defaults)
+  assert.deepEqual(publicMap.neighborhood, [])
+  assert.deepEqual(publicMap.neighboringBuildings, homePlots)
+  assert.equal(publicMap.landmarks.find(item => item.key === ai).gate, 'collective')
+  const tailored = projectWorld({
+    ...defaults, wallet, interests: ['energy', 'compute'], follows: [compute],
+    affiliations: [{ address: hardware, status: 'funded', delegated: true }]
+  })
+  assert.deepEqual(tailored.neighborhood.map(item => [item.key, item.standing]), [
+    [hardware, 'funded'], [compute, 'following'], [ai, 'related'], [energy, 'related']
+  ])
+  assert.equal(tailored.landmarks.find(item => item.key === hardware).gate, 'homeWest')
+  assert.equal(tailored.landmarks.find(item => item.key === compute).gate, 'homeEast')
+  assert.ok(tailored.landmarks.find(item => item.key === 'home').color)
+  assert.equal(tailored.delegated, true)
+  assert.equal(projectWorld({ ...defaults, interests: ['energy'] }).landmarks.find(item => item.key === energy).gate, 'homeWest')
+})
+
+test('approved storefronts appear next to their chosen hall and unapproved bidders have no plot', () => {
+  const market = { address: ai, round: { id: '7', phase: 2, timestamp: '90', deadline: '110',
+    incumbent, strikeActive: true, offers: [{ supplier: bidder, id: 'first' }, { supplier: bidder, id: 'second' }] },
+    storefronts: [{ supplier: bidder, bid: 'first', status: 'approved', name: 'Model provider' },
+      { supplier: incumbent, bid: 'other', status: 'suspended', name: 'Incumbent' }] }
+  const map = projectWorld({ ...defaults, market, interests: ['ai'] })
+  assert.equal(map.landmarks.find(item => item.key === bidder).gate, 'storefrontWest')
+  assert.equal(map.landmarks.some(item => item.key === incumbent), false)
+  assert.equal(projectWorld({ ...defaults, market, selected: energy }).landmarks.some(item => item.key === bidder), false)
+  assert.equal(projectWorld({ ...defaults, market: { ...market, storefronts: [] } }).landmarks.some(item => item.key === bidder), false)
+})
+
+test('the selected account snapshot overrides stale affiliations and checks the connected wallet', () => {
+  const market = { address: ai, round: { id: '1', phase: 1, timestamp: '90', deadline: '110', offers: [] },
+    account: { wallet, lastAllocation: 0, mandate: { deposit: '1', delegate } } }
+  assert.equal(projectWorld({ ...defaults, market, wallet }).delegated, true)
+  assert.equal(projectWorld({ ...defaults, market, wallet: bidder }).delegated, false)
+  const expired = { ...market, round: { ...market.round, timestamp: '111' } }
+  assert.equal(projectWorld({ ...defaults, market: expired, wallet }).delegated, false)
+  const revoked = { ...market, account: { ...market.account, mandate: null } }
+  assert.deepEqual(projectWorld({ ...defaults, market: revoked, wallet,
+    affiliations: [{ address: ai, status: 'funded', delegated: true }] }).neighborhood, [])
+})
+
+test('interest tags normalize and link to matching collective descriptions', () => {
+  assert.deepEqual(normalizeInterests(['  Home  Internet ', 'Energy', 'ENERGY']), ['energy', 'home internet'])
+  assert.deepEqual(collectiveInterests(entries[0], ['ai', 'compute', 'energy']), ['ai', 'compute'])
+  assert.throws(() => normalizeInterests(['%$']), /short interest/)
+})

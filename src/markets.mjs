@@ -1,4 +1,4 @@
-import { decodeEventLog, getAddress, isAddress, isAddressEqual } from 'viem'
+import { decodeEventLog, getAddress, isAddress, isAddressEqual, zeroAddress } from 'viem'
 import { useMarket } from './chain.mjs'
 
 export function validAddress(value) {
@@ -65,6 +65,43 @@ export function createMarkets({ store, connection, group }) {
       .sort({ createdAt: 1 }).limit(20).lean()
   }
 
+  async function isAdmitted(wallet) {
+    const entries = await list()
+    for (let i = 0; i < entries.length; i += 4) {
+      const credentials = await Promise.all(entries.slice(i, i + 4).map(entry => binding(entry).read('credentials', [wallet])))
+      if (credentials.some(credential => credential[1])) return true
+    }
+    return false
+  }
+
+  async function affiliations(wallet) {
+    const entries = await list()
+    if (!entries.length) return []
+    const { number, timestamp } = await connection.client.getBlock({ blockTag: 'latest' })
+    async function membership(entry) {
+      const market = binding(entry)
+      const latest = await market.read('latestRound', [], number)
+      if (!latest) return null
+      const mandate = await market.read('getMandate', [latest, wallet], number)
+      if (mandate.deposit > 0n) {
+        const round = await market.read('getRound', [latest], number)
+        const delegated = mandate.delegate !== zeroAddress && [1, 2].includes(round.phase) && round.deadline > timestamp
+        return { address: entry.address, status: 'funded', delegated }
+      }
+      if (mandate.allocatedPacks > 0) return { address: entry.address, status: 'settled', delegated: false }
+      const settled = await market.read('latestSettlement', [], number)
+      if (!settled || settled === latest) return null
+      const prior = await market.read('getMandate', [settled, wallet], number)
+      return prior.allocatedPacks > 0 ? { address: entry.address, status: 'settled', delegated: false } : null
+    }
+
+    const memberships = []
+    for (let i = 0; i < entries.length; i += 4) {
+      memberships.push(...await Promise.all(entries.slice(i, i + 4).map(membership)))
+    }
+    return memberships.filter(Boolean)
+  }
+
   async function recentEvents(entry) {
     const market = binding(entry)
     const events = connection.artifact.abi.filter(fragment => fragment.type === 'event')
@@ -100,5 +137,5 @@ export function createMarkets({ store, connection, group }) {
     return { logs, recordings }
   }
 
-  return { register, get, list, binding, describe, timeline }
+  return { register, get, list, binding, describe, timeline, affiliations, isAdmitted }
 }

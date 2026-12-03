@@ -1,4 +1,7 @@
 import { createWorld } from './world.js'
+import { projectWorld } from './world-view.js'
+import { interestOptions, interestSignature, normalizeInterests } from './interests.js'
+import { presenceMessage } from './presence.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
 const $ = selector => document.querySelector(selector)
@@ -14,12 +17,15 @@ const state = {
   selected: new URL(location.href).searchParams.get('collective'),
   market: null,
   wallet: null,
+  affiliations: null,
   tab: tabs.includes(initialTab) ? initialTab : 'home',
   history: null,
   busy: false
 }
 let toastTimer
 let refreshGeneration = 0
+let readingMarket = false
+let affiliationGeneration = 0
 let playback = 0
 const catalog = $('#catalog')
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 })
@@ -156,12 +162,84 @@ const world = createWorld({
       if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
       else await selectTab(place.tab)
       if (place.tab === 'market' && place.key.startsWith('0x')) {
-        const offer = state.market?.round?.offers.find(item => same(item.supplier, place.key))
+        const offer = state.market?.round?.offers.find(item => item.id === place.offerId)
         if (offer) showOffer(offer)
       }
     })
   }
 })
+
+function preferencesKey() {
+  return 'common-market-neighborhood:' + (state.wallet?.toLowerCase() || 'visitor')
+}
+
+function neighborhoodPreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(preferencesKey()) || '{}')
+    const follows = Array.isArray(saved.follows)
+      ? saved.follows.filter(value => /^0x[0-9a-f]{40}$/.test(value)).slice(0, 20)
+      : []
+    return { follows, interests: normalizeInterests(saved.interests ?? []) }
+  } catch {
+    return { interests: [], follows: [] }
+  }
+}
+
+function saveNeighborhood(preferences) {
+  localStorage.setItem(preferencesKey(), JSON.stringify(preferences))
+  render()
+}
+
+function followCollective(address) {
+  const key = address.toLowerCase()
+  const preferences = neighborhoodPreferences()
+  preferences.follows = preferences.follows.includes(key)
+    ? preferences.follows.filter(item => item !== key) : [...preferences.follows, key]
+  saveNeighborhood(preferences)
+}
+
+function editInterests() {
+  const preferences = neighborhoodPreferences()
+  formDialog('Your interests', [
+    field('Interests', 'interests', { value: preferences.interests.join(', '), maxlength: 396, placeholder: 'AI, Internet, Energy' }),
+    node('small', {}, 'Separate interests with commas. Try ' + interestOptions.join(', ') + ', or add your own.')
+  ], 'Save interests', data => {
+    const interests = normalizeInterests(String(data.get('interests')).split(',').map(value => value.trim()).filter(Boolean))
+    saveNeighborhood({ ...preferences, interests })
+    notify('Neighborhood updated.')
+  })
+}
+
+async function shareInterests(interests) {
+  if (!state.wallet || !provider) throw new Error('Connect your wallet to share interests.')
+  const wallet = state.wallet
+  const signedAt = Date.now()
+  const message = interestSignature({ wallet, chain: state.config.chain.id, interests, signedAt })
+  const signature = await signMessage(wallet, message)
+  await api('/world/people', { body: { wallet, signedAt, interests, signature } })
+  notify(interests.length ? 'Your interests are now discoverable.' : 'Your public interests were removed.')
+}
+
+async function discoverPeople() {
+  const { interests } = neighborhoodPreferences()
+  const query = new URLSearchParams()
+  interests.forEach(interest => query.append('interest', interest))
+  const { people } = interests.length ? await api('/world/people?' + query) : { people: [] }
+  const matches = people.filter(person => !same(person.wallet, state.wallet))
+  modal('People with shared interests', node('div', { class: 'form' },
+    matches.length ? node('ul', { class: 'people-list' }, matches.map(person => node('li', { title: person.wallet },
+      node('strong', {}, short(person.wallet)), node('small', {}, person.interests.join(' · ')))))
+      : empty(interests.length ? 'No wallets have shared matching interests yet.' : 'Add interests to find people exploring the same topics.'),
+    state.wallet
+      ? node('small', {}, 'An admitted wallet can publish its address and chosen interests. You can remove them at any time.')
+      : node('small', {}, 'Connect your wallet if you want other people to discover you.'),
+    actions(
+      state.wallet && interests.length && button('Publish my interests', () => shareInterests(interests), 'primary'),
+      state.wallet && button('Remove my public interests', () => shareInterests([])),
+      !interests.length && button('Edit interests', editInterests)
+    )
+  ))
+}
 
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const themes = ['system', 'light', 'dark']
@@ -197,7 +275,7 @@ function applyTheme() {
   control.textContent = dark ? '☀' : '☾'
   control.title = dark ? 'Use day theme' : 'Use night theme'
   control.setAttribute('aria-label', control.title)
-  document.querySelector('meta[name="theme-color"]').content = dark ? '#263f2e' : '#96c369'
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#1d3629' : '#8fc45f'
   world.appearance({ dark, animate: appearance.animate, ...assetDesigns })
   render()
 }
@@ -380,20 +458,58 @@ $('#appearance').addEventListener('click', customizeAppearance)
 systemTheme.addEventListener('change', applyTheme)
 applyTheme()
 
-async function refresh(includeConfig = true) {
+async function refresh(includeConfig = true, { readAffiliations = includeConfig, silent = false } = {}) {
+  if (silent && readingMarket) return
   const current = ++refreshGeneration
-  const config = includeConfig || !state.config ? await api('/world') : state.config
-  if (current !== refreshGeneration) return
-  state.config = config
-  const entry = config.collectiveApi.find(item => same(item.address, state.selected)) || config.collectiveApi[0]
-  state.selected = entry?.address || null
-  const wallet = state.wallet ? '?wallet=' + encodeURIComponent(state.wallet) : ''
-  const market = entry ? await api(marketPath() + wallet) : null
-  if (current !== refreshGeneration) return
-  state.market = market
-  rememberView()
+  readingMarket = true
+  try {
+    const config = includeConfig || !state.config ? await api('/world') : state.config
+    if (current !== refreshGeneration) return
+    const registryChanged = JSON.stringify(config.collectiveApi) !== JSON.stringify(state.config?.collectiveApi)
+    state.config = config
+    const entry = config.collectiveApi.find(item => same(item.address, state.selected)) || config.collectiveApi[0]
+    state.selected = entry?.address || null
+    const wallet = state.wallet ? '?wallet=' + encodeURIComponent(state.wallet) : ''
+    const market = entry ? await api(marketPath() + wallet) : null
+    if (current !== refreshGeneration) return
+    const changed = !silent || snapshotKey(state.market) !== snapshotKey(market) || registryChanged
+    state.market = market
+    if (changed) {
+      rememberView()
+      render()
+    }
+    if (!silent && state.tab === 'forum' && market) await loadHistory()
+    if (readAffiliations && state.wallet) void loadAffiliations()
+  } finally {
+    if (current === refreshGeneration) readingMarket = false
+  }
+}
+
+function snapshotKey(market) {
+  if (!market?.round) return JSON.stringify(market)
+  const { timestamp, block, ...round } = market.round
+  return JSON.stringify({ ...market, round, closed: Number(timestamp) >= Number(round.deadline) })
+}
+
+async function loadAffiliations() {
+  const wallet = state.wallet
+  const current = ++affiliationGeneration
+  try {
+    const result = await api('/world/affiliations?wallet=' + encodeURIComponent(wallet))
+    if (current !== affiliationGeneration || !same(result.wallet, state.wallet)) return
+    state.affiliations = result
+    render()
+  } catch {
+    // The selected collective's account snapshot can still place its own hall.
+  }
+}
+
+function setWallet(wallet) {
+  if (same(wallet, state.wallet) || (!wallet && !state.wallet)) return
+  state.wallet = wallet || null
+  state.affiliations = null
+  if (state.market) state.market = { ...state.market, account: null }
   render()
-  if (state.tab === 'forum' && market) await loadHistory()
 }
 
 async function loadHistory() {
@@ -465,8 +581,8 @@ async function connectWallet() {
     return
   }
   const wallets = await provider.request({ method: 'eth_requestAccounts' })
-  state.wallet = wallets[0] || null
-  await refresh(false)
+  setWallet(wallets[0])
+  await refresh(false, { readAffiliations: true })
 }
 
 async function switchChain() {
@@ -494,6 +610,7 @@ async function transact(action, input = {}, move = {}) {
   if (state.busy) throw new Error('A transaction is already in progress.')
   if (!provider || !state.wallet) throw new Error('Connect the wallet that has this permission first.')
   state.busy = true
+  const context = [state.wallet, state.selected].join('/')
   try {
     await switchChain()
     const { transaction } = await api(marketPath() + '/prepare', {
@@ -505,8 +622,8 @@ async function transact(action, input = {}, move = {}) {
       const receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] })
       if (receipt) {
         if (receipt.status !== '0x1') throw new Error('The network rejected the transaction ' + short(hash) + '.')
-        world.journey(move)
-        await refresh(false)
+        await refresh(false, { readAffiliations: true })
+        if ([state.wallet, state.selected].join('/') === context) world.journey(move)
         notify('Confirmed ' + short(hash) + '.')
         return hash
       }
@@ -630,7 +747,7 @@ function marketStage(round) {
   return badge(labels[round.phase], round.phase === 1 || round.phase === 3 ? 'green' : 'amber')
 }
 
-function home() {
+function home(map) {
   const account = state.market?.account
   const mandate = account?.mandate
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
@@ -648,6 +765,11 @@ function home() {
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
     button('Open asset workshop', () => openWorkshop(), 'wide'),
+    section('Your neighborhood'),
+    actions(button('Edit interests', editInterests), button('Find people', discoverPeople)),
+    map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
+      row(item.label, item.status, node('span', { 'aria-hidden': 'true' }, '↗'), () => selectMarket(item.key))))
+      : empty('Follow a collective or add interests to find collectives near your home.'),
     section('Collectives', state.config?.collectiveApi.length ? count(state.config.collectiveApi.length) + ' registered' : null),
     collectiveRows(),
     state.config?.agents === 'commons' && card('Agent Commons connected', 'Bargaining and review tasks appear in the Forum when they run.')
@@ -669,7 +791,10 @@ function collective() {
   if (!market) return [title('Collectives', 'Fund purchasing commitments within conditions you control.'), collectiveRows()]
   const { round, account } = market
   const mandate = account?.mandate
-  const items = [title(market.title, market.pack + ' · ' + short(market.address)), marketStage(round)]
+  const following = neighborhoodPreferences().follows.includes(market.address.toLowerCase())
+  const follow = button(following ? 'Unfollow on map' : 'Follow on map', () => followCollective(market.address))
+  follow.setAttribute('aria-pressed', following)
+  const items = [title(market.title, market.pack + ' · ' + short(market.address)), actions(marketStage(round), follow)]
   if (!round) return [...items, card('Awaiting a round', 'The coordinator can open a round when the terms are ready.'), ...management()]
   items.push(metrics([
     ['Funded wallets', count(round.fundedMembers)],
@@ -715,8 +840,12 @@ function collective() {
           && button('Use an inference pack', () => inferenceRequest(round), 'primary wide'))))
 
   }
-  return [...items, ...management(), state.config.collectiveApi.length > 1 && section('Other collectives'),
+  return [...items, ...storefronts(market), ...management(), state.config.collectiveApi.length > 1 && section('Other collectives'),
     state.config.collectiveApi.length > 1 && collectiveRows()]
+}
+
+function signMessage(wallet, message) {
+  return provider.request({ method: 'personal_sign', params: ['0x' + hex(new TextEncoder().encode(message)), wallet] })
 }
 
 function hex(bytes) {
@@ -740,10 +869,10 @@ function inferenceRequest(round) {
     const signature = await provider.request({
       method: 'personal_sign', params: ['0x' + hex(new TextEncoder().encode(message)), state.wallet]
     })
-    world.journey({ from: 'home', to: state.config.fulfilledSupplier, role: 'inference' })
     const result = await api(marketPath() + '/redeem', {
       body: { prompt: text, round: round.id, wallet: state.wallet, nonce, expires, signature }
     })
+    world.journey({ from: 'home', to: state.config.fulfilledSupplier, role: 'inference' })
     notify('Inference task ' + short(result.taskId) + ' completed.')
     modal('Inference response', node('p', {}, result.text))
     return { keepOpen: true }
@@ -794,11 +923,11 @@ function showOffer(offer) {
       allowedToApply && field('Sign acceptance if the offer fits', 'apply', { type: 'checkbox' }),
       tokenField()
     ], 'Evaluate this bid', async form => {
-      world.journey({ from: 'home', to: 'forum' })
       const result = await api(marketPath() + '/mandate-decision', {
         token: form.get('token'), body: { wallet: state.wallet, quote: offer.id, round: round.id, apply: form.has('apply') }
       })
       if (result.transaction) await refresh(false)
+      world.journey({ from: 'home', to: 'forum', role: 'personal' })
       notify((result.transaction ? 'Agent signed acceptance. ' : result.accept ? 'Agent accepts. ' : 'Agent declines. ') + result.agent.reason)
     })))
   }
@@ -830,7 +959,6 @@ function requestSupplierBid() {
     tokenField()
   ], 'Request bid', async data => {
     const supplier = state.config.agentsCanSign.supplier
-    world.journey({ from: 'forum', to: supplier, role: 'bargaining' })
     const result = await api(marketPath() + '/supplier-quote', {
       token: data.get('token'),
       body: {
@@ -840,12 +968,77 @@ function requestSupplierBid() {
         latency: Number(data.get('latency')), retention: data.has('retention'), apply: data.has('apply')
       }
     })
-    if (result.transaction) {
-      await refresh(false)
-      world.journey({ from: supplier, to: 'forum', role: 'supplier' })
-    }
+    if (result.transaction) await refresh(false)
+    world.journey({ from: supplier || 'market', to: 'forum', role: 'supplier' })
     notify((result.transaction ? 'Supplier agent signed a bid at ' : 'Supplier agent drafted a bid at ') + cost(result.terms.price) + ' per pack.')
   })
+}
+
+const storefrontStatus = {
+  pending: ['Voting open', 'amber'], approved: ['Storefront approved', 'green'],
+  declined: ['Declined', 'red'], suspended: ['Supplier unavailable', 'red'], closed: ['Round closed', '']
+}
+
+async function storefrontRequest(market, kind, path, input, terms) {
+  const wallet = state.wallet
+  if (!wallet || !provider) throw new Error('Connect the wallet that will sign this request.')
+  const round = String(market.round.id)
+  const signedAt = Date.now()
+  const message = presenceMessage({ kind, wallet, market: market.address, chain: state.config.chain.id, round, signedAt, terms })
+  const signature = await signMessage(wallet, message)
+  await api('/markets/' + market.address + '/presence' + path, { body: { wallet, round, signedAt, signature, ...input } })
+  await refresh(false)
+}
+
+function applyForStorefront(market, bids) {
+  const benefit = node('textarea', { name: 'benefit', rows: 3, minlength: 12, maxlength: 300, required: true })
+  formDialog('Propose a storefront', [
+    field('Organization name', 'name', { minlength: 2, maxlength: 36, required: true }),
+    choice('Signed bid', 'bid', bids.map(bid => [bid.id, cost(bid.price) + ' per pack · ' + short(bid.id)]), bids[0].id),
+    node('label', {}, 'What will you offer the collective?', benefit),
+    choice('Data terms', 'sharing', [['none', 'No demand report'], ['demand', 'Public aggregate demand report']], 'none'),
+    node('small', {}, 'Members vote on the storefront for this round. The optional report contains public pack and funded-wallet totals when at least three wallets are funded.')
+  ], 'Sign application', async data => {
+    const input = {
+      name: data.get('name').trim(), benefit: data.get('benefit').trim(), sharing: data.get('sharing'), bid: data.get('bid')
+    }
+    await storefrontRequest(market, 'application', '', input,
+      ['Bid ' + input.bid, 'Name ' + JSON.stringify(input.name), 'Collective benefit ' + JSON.stringify(input.benefit), 'Demand summary ' + input.sharing])
+    notify('Storefront application submitted to the collective.')
+  })
+}
+
+function voteOnStorefront(market, store, support) {
+  confirm(support ? 'Approve ' + store.name + '’s storefront' : 'Decline ' + store.name + '’s storefront',
+    store.benefit + (store.sharing === 'demand' ? ' Terms include a summary of public aggregate demand.' : ''),
+    async () => {
+      await storefrontRequest(market, 'vote', '/' + store.supplier + '/vote', { support },
+        ['Supplier ' + store.supplier.toLowerCase(), 'Approve ' + support])
+      notify('Your storefront vote was saved.')
+    }, 'Sign vote')
+}
+
+function storefronts(market) {
+  const { round, account } = market
+  const applications = market.storefronts ?? []
+  const eligibleBids = round?.phase === 2 && !closed(round) && account?.supplier
+    && !applications.some(item => same(item.supplier, state.wallet))
+    ? round.offers.filter(offer => same(offer.supplier, state.wallet) && offerStatus(offer)[1] !== 'red') : []
+  return [
+    section('Collective storefronts'),
+    eligibleBids.length > 0 && button('Propose a storefront', () => applyForStorefront(market, eligibleBids), 'primary'),
+    applications.length ? node('div', { class: 'rows' }, applications.map(item => card(item.name, item.benefit,
+      node('div', { class: 'form' },
+        actions(badge(...storefrontStatus[item.status]),
+          node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' approvals required')),
+        node('small', {}, item.sharing === 'demand' ? 'Data terms include a public demand summary.' : 'No demand report.'),
+        item.report && metrics([['Funded wallets', count(item.report.fundedWallets)], ['Committed packs', count(item.report.committedPacks)]]),
+        item.canVote && actions(
+          button(item.myVote === true ? 'Approved by you' : 'Approve storefront', () => voteOnStorefront(market, item, true), '', item.myVote === true),
+          button(item.myVote === false ? 'Declined by you' : 'Decline storefront', () => voteOnStorefront(market, item, false), '', item.myVote === false)
+        )
+      )))) : empty('Storefronts appear near the hall after funded members approve a supplier’s application.')
+  ]
 }
 
 function marketView() {
@@ -907,8 +1100,8 @@ function eventRow(event) {
   const to = ['Settled', 'StrikeActivated'].includes(event.name)
     ? event.data.supplier || event.data.incumbent || destination
     : destination
-  const role = event.name === 'QuoteReviewed' ? 'treasurer' : event.name === 'QuoteSubmitted' ? 'supplier' : 'personal'
-  return { heading, from, to, role, note: 'Block ' + event.block, event }
+  return { heading, from: event.name === 'QuoteSubmitted' ? event.data.supplier || from : from,
+    to, role: 'event', note: 'Block ' + event.block, event }
 }
 
 function sessionRow(session) {
@@ -951,11 +1144,11 @@ function reviewBids() {
       && field('Sign the treasurer’s decisions on-chain', 'apply', { type: 'checkbox' }),
     tokenField()
   ], 'Run agents', async data => {
-    world.journey({ from: 'forum', to: 'vault', role: 'treasurer' })
     const result = await api(marketPath() + '/review', {
       token: data.get('token'), body: { round: state.market.round.id, referencePrice: ticks(data.get('reference')), apply: data.has('apply') }
     })
     await refresh(false)
+    world.journey({ from: 'forum', to: 'vault', role: 'bargaining' })
     notify(result.recommendation ? 'Bargaining review recorded an eligible bid.' : 'Review recorded. No bids were eligible.')
   })
 }
@@ -964,9 +1157,9 @@ async function replay(items) {
   const active = ++playback
   for (const item of items) {
     if (active !== playback || state.tab !== 'forum') return
-    world.journey(item)
+    const duration = world.journey(item)
     notify('Replay · ' + item.heading)
-    await sleep(1450)
+    await sleep(Math.max(1000, duration + 500))
   }
 }
 
@@ -1001,17 +1194,16 @@ function render() {
   $('#network').classList.remove('offline')
   $('#footnote').textContent = (state.market ? 'Escrow ' + short(state.market.address) + ' · ' : '')
     + (state.config.chain.id === 296 ? 'Testnet' : state.config.chain.name)
-  panel.replaceChildren(...views[state.tab]().filter(Boolean))
-  if (!catalog.hidden) renderCatalog()
-  world.update({
-    entries: state.config.collectiveApi, selected: state.selected,
-    offers: (state.market?.round?.offers || []).map(offer => ({ ...offer, label: supplierLabel(offer) })),
-    owner: state.wallet, homeLabel: appearance.name,
-    suspended: state.market?.round?.strikeActive ? state.market.round.incumbent : null
+  const map = projectWorld({
+    entries: state.config.collectiveApi, selected: state.selected, market: state.market,
+    wallet: state.wallet, homeLabel: appearance.name,
+    affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
+    ...neighborhoodPreferences()
   })
-  $('#world-caption').textContent = state.market?.round?.strikeActive && state.market.round.phase === 2
-    ? 'Renewal payments to the incumbent are suspended.'
-    : 'Visit a landmark to see its market activity.'
+  panel.replaceChildren(...views[state.tab](map).filter(Boolean))
+  if (!catalog.hidden) renderCatalog()
+  world.update(map)
+  $('#world-caption').textContent = map.caption
 }
 
 $('#tabs').addEventListener('click', event => {
@@ -1028,8 +1220,8 @@ window.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !dialog.open) catalog.hidden = true
 })
 provider?.on?.('accountsChanged', wallets => {
-  state.wallet = wallets[0] || null
-  void task(() => refresh(false))
+  setWallet(wallets[0])
+  void task(() => refresh(false, { readAffiliations: true }))
 })
 void (async () => {
   try {
@@ -1041,3 +1233,8 @@ void (async () => {
     panel.replaceChildren(title('Common Market'), empty(error.message), button('Retry connection', refresh, 'primary wide'))
   }
 })()
+
+setInterval(() => {
+  if (!state.config || document.hidden || state.busy || dialog.open || !catalog.hidden) return
+  void refresh(true, { readAffiliations: false, silent: true }).catch(() => { /* Keep the last known market view. */ })
+}, 45000)
