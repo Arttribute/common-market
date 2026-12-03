@@ -102,5 +102,9 @@ export function createDelivery({ env, personal, store, fail, fetcher = fetch }) 
     return routerCall('/internal/keys', { owner: order.owner, order: order._id })
   }
 
-  return { deliver, models, routerKey }
+  async function routerBalances(owner) {
+    return (await routerCall('/internal/balances', { owner })).balances
+  }
+
+  return { deliver, models, routerKey, routerBalances }
 }

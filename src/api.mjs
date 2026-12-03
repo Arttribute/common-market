@@ -124,7 +124,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
   const delivery = createDelivery({ env, store, personal: personalAgents, fail })
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
-    publish: live.publish, fail, deliver: delivery.deliver, ...commerceOptions })
+    publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, ...commerceOptions })
   const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, fail })
   async function deskOwner(request) {
     const authorization = await agentCredential(request)

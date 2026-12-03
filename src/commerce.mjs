@@ -20,7 +20,8 @@ function parseDecision(text) {
   try { return JSON.parse(text.slice(first, last + 1)) ?? {} } catch { return {} }
 }
 
-export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver, readBalance, paymentChain }) {
+export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver,
+  readBalance, paymentChain, routerBalances }) {
   const origin = new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin
   const fundsClient = paymentChain ?? createPublicClient({ chain: baseSepolia, transport: http(undefined, { timeout: 6000, retryCount: 0 }) })
   const checkout = createCheckout({ origin, store, fail, fetcher, facilitator: env.MARKET_X402_FACILITATOR,
@@ -44,6 +45,12 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     expires: row.expires, remaining: row.state === 'paid' ? row.quantity - (row.redeemed ?? 0) : 0,
     delivery: row.delivery, result: row.result, external: row.external,
     workStatus: row.queuedWork?.state ?? null })
+
+  async function viewOrders(rows, owner) {
+    const balances = routerBalances && rows.some(row => row.product === 'inference' && row.state === 'paid')
+      ? new Map((await routerBalances(owner).catch(() => [])).map(pack => [pack.id, pack.remaining])) : new Map()
+    return rows.map(row => ({ ...viewOrder(row), ...(balances.has(row._id) && { remaining: balances.get(row._id) }) }))
+  }
 
   function productFor(id) {
     const product = suppliers.find(item => item.id === id)
@@ -142,7 +149,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       wallets(actor),
       store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
     ])
-    return { products: catalog(), wallets: funds, mandates: mandates.map(viewMandate), orders: orders.map(viewOrder),
+    return { products: catalog(), wallets: funds, mandates: mandates.map(viewMandate), orders: await viewOrders(orders, actor.id),
       external: external ? { wallet: external.wallet, name: external.name, expires: external.expires } : null }
   }
 
@@ -202,8 +209,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         return round && row.status === 'negotiating' && row.externalDecision === undefined
           ? [{ mandate: row._id, round: row.round, quantity: row.quantity, amountPerUnit: round.price, maximumPerUnit: row.ceiling }] : []
       }),
-      orders: orders.filter(order => keys.has(order.mandate)).map(order => ({
-        ...viewOrder(order), ...(order.state === 'waiting' ? { checkout: checkout.url(order._id) } : {})
+      orders: (await viewOrders(orders.filter(order => keys.has(order.mandate)), actor.id)).map(order => ({
+        ...order, ...(order.state === 'waiting' ? { checkout: checkout.url(order.id) } : {})
       })) }
   }
 
