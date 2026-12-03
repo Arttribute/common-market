@@ -59,8 +59,8 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
       throw error
     }) : null
     const parcels = await store.homes.find({ group, plotId: { $type: 'string' } }, { wallet: 1, plotId: 1, label: 1 }).lean()
-    const plots = new Map(parcels.map(home => [home.wallet, home]))
-    const residents = parcels.filter(home => areaForPlot(residenceFor(home.plotId)) === area).map(home => home.wallet)
+    const plots = new Map(parcels.map(home => [home.wallet.toLowerCase(), home]))
+    const residents = [...plots].filter(([, home]) => areaForPlot(residenceFor(home.plotId)) === area).map(([wallet]) => wallet)
     const members = meeting?.members ?? []
     const allowed = [...new Set([...residents, ...members.map(member => member.wallet)])]
     const agents = allowed.length ? await store.worldAgents.find({ group, sharing: true, wallet: { $in: allowed } }).lean() : []

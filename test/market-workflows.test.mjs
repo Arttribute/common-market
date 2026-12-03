@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
+import { getAddress } from 'viem'
 import { createAgentDesk } from '../src/agent-desk.mjs'
 import { createAgentAutomation } from '../src/agent-automation.mjs'
 import { createCommerce } from '../src/commerce.mjs'
@@ -327,6 +328,12 @@ test('background bid checks include a member’s custom escrow and obey private 
 
 test('published neighbors share real agent positions and collective members see authorized discussion activity', async () => {
   const group = 'shared-world'
+  const hostWallet = getAddress('0x' + 'a3'.repeat(20))
+  const guestWallet = getAddress('0x' + 'b7'.repeat(20))
+  const host = hostWallet.toLowerCase()
+  const guest = guestWallet.toLowerCase()
+  assert.notEqual(hostWallet, host)
+  assert.notEqual(guestWallet, guest)
   const events = []
   const broadcast = async (...event) => events.push(event)
   const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, rooms: store.communities,
@@ -339,34 +346,35 @@ test('published neighbors share real agent positions and collective members see 
   assert.equal(areaForPlot(residenceFor(neighbor)), area)
   const scout = { id: 'host-account', agent: 'host-agent', name: 'Host' }
   const envoy = { id: 'neighbor-account', agent: 'neighbor-agent', name: 'Neighbor' }
-  await neighborhood.place(buyerWallet, { plot, signedAt: Date.now(), label: 'Cedar House' }, scout.id)
-  const { invitation } = await neighborhood.manageInvitation(buyerWallet, { days: 1 })
-  await neighborhood.place(supplierWallet, { plot: neighbor, invite: invitation.code, signedAt: Date.now(), label: 'Maple House' }, envoy.id)
-  const first = await neighborhood.view(buyerWallet)
-  const later = await neighborhood.view(supplierWallet)
+  await neighborhood.place(hostWallet, { plot, signedAt: Date.now(), label: 'Cedar House' }, scout.id)
+  const { invitation } = await neighborhood.manageInvitation(hostWallet, { days: 1 })
+  await neighborhood.place(guestWallet, { plot: neighbor, invite: invitation.code, signedAt: Date.now(), label: 'Maple House' }, envoy.id)
+  const first = await neighborhood.view(hostWallet)
+  const later = await neighborhood.view(guestWallet)
   assert.deepEqual(first.homes.map(home => home.plotId), later.homes.map(home => home.plotId))
-  assert.equal(later.invitedBy, buyerWallet)
-  await world.connect(scout, buyerWallet, { displayName: 'Cedar Scout' })
-  await world.connect(envoy, supplierWallet, { displayName: 'Maple Envoy' })
+  assert.equal(later.invitedBy.toLowerCase(), host)
+  assert.equal(first.homes.find(home => home.wallet === guest).invited, true)
+  await world.connect(scout, hostWallet, { displayName: 'Cedar Scout' })
+  await world.connect(envoy, guestWallet, { displayName: 'Maple Envoy' })
   await assert.rejects(world.connect(scout, strangerWallet), { statusCode: 409 })
-  const room = await communities.create(buyerWallet, { title: 'Private roundtable', visibility: 'private', joinPolicy: 'invite', area,
+  const room = await communities.create(hostWallet, { title: 'Private roundtable', visibility: 'private', joinPolicy: 'invite', area,
     rules: 'Members can discuss buying compute and vote on proposals.' })
-  const invite = await communities.issue(room.id, buyerWallet, { audience: 'person', days: 1 })
-  await communities.join(room.id, supplierWallet, { invite: invite.token, rulesVersion: 1, name: 'Maple' }, 'person')
+  const invite = await communities.issue(room.id, hostWallet, { audience: 'person', days: 1 })
+  await communities.join(room.id, guestWallet, { invite: invite.token, rulesVersion: 1, name: 'Maple' }, 'person')
   await world.walk(scout.id, scout.agent, 'forum')
-  await communities.post(room.id, buyerWallet, 'discussion', 'Our shared budget is 10 credits.', undefined, undefined, randomUUID(),
+  await communities.post(room.id, hostWallet, 'discussion', 'Our shared budget is 10 credits.', undefined, undefined, randomUUID(),
     { agentName: 'Cedar Scout' })
   const publicView = await world.view(area, room.id, strangerWallet)
   assert.equal(publicView.members.length, 0)
-  assert.equal(publicView.agents.find(agent => agent.wallet === buyerWallet).location, 'forum')
-  assert.equal(publicView.agents.find(agent => agent.wallet === buyerWallet).message, undefined)
-  const memberView = await world.view(area, room.id, supplierWallet)
+  assert.equal(publicView.agents.find(agent => agent.wallet === host).location, 'forum')
+  assert.equal(publicView.agents.find(agent => agent.wallet === host).message, undefined)
+  const memberView = await world.view(area, room.id, guestWallet)
   assert.deepEqual(memberView.members.map(member => member.plotId).sort(), [plot, neighbor].sort())
-  assert.equal(memberView.agents.find(agent => agent.wallet === buyerWallet).message.text, 'Our shared budget is 10 credits.')
+  assert.equal(memberView.agents.find(agent => agent.wallet === host).message.text, 'Our shared budget is 10 credits.')
   assert.ok(events.some(([channel, type]) => channel === 'neighborhood' && type === 'agents'))
   assert.ok(!events.some(([channel]) => channel === 'c-' + room.id))
   await world.disconnect(scout.id)
-  assert.ok(!(await world.view(area, room.id, supplierWallet)).agents.some(agent => agent.wallet === buyerWallet))
+  assert.ok(!(await world.view(area, room.id, guestWallet)).agents.some(agent => agent.wallet === host))
 })
 
 test('a collective vote opens a separate funded purchasing round for its members', async () => {

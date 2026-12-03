@@ -30,15 +30,15 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
     const owner = wallet && (parcels.find(record => lower(record.wallet) === lower(wallet))
       ?? await homes.findById(key(wallet), { plotId: 1, invitedBy: 1 }).lean())
     const host = await invitationFor(invitation, verifiedWallet)
-    const interests = parcels.length ? await profiles.find({ group, wallet: { $in: parcels.map(record => record.wallet) } },
+    const interests = parcels.length ? await profiles.find({ group, wallet: { $in: [...new Set(parcels.flatMap(record => [record.wallet, lower(record.wallet)]))] } },
       { _id: 0, wallet: 1, interests: 1, name: 1, published: 1 }).lean() : []
     const byWallet = new Map(interests.map(record => [lower(record.wallet), record]))
     return {
       wallet: wallet ?? null, owned: owner?.plotId ?? null, invitedBy: owner?.invitedBy ?? null,
-      invitation: host ? { wallet: host.wallet, plotId: host.plotId } : null, regions: await regions(parcels),
+      invitation: host ? { wallet: lower(host.wallet), plotId: host.plotId } : null, regions: await regions(parcels),
       homes: parcels.map(parcel => {
         const profile = byWallet.get(lower(parcel.wallet))
-        return { wallet: parcel.wallet, plotId: parcel.plotId, design: parcel.design, label: parcel.label,
+        return { wallet: lower(parcel.wallet), plotId: parcel.plotId, design: parcel.design, label: parcel.label,
           name: profile?.published ? profile.name : undefined, interests: profile?.interests ?? [],
           invited: Boolean(wallet && lower(parcel.invitedBy) === lower(wallet)) }
       })
