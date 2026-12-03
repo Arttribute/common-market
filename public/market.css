@@ -192,10 +192,11 @@ dialog header { position: sticky; top: 0; background: var(--paper); border-botto
   .bar { padding: 0 12px; }
   .brand { font-size: 15px; gap: 6px; }
   .brand img { width: 30px; height: 30px; flex-basis: 30px; }
-  .bar-controls { gap: 6px; }
+  .bar-controls { gap: 3px; }
   .network { display: none; }
   .bar-controls .button.quiet { padding: 0 5px; font-size: 18px; }
-  .bar-controls .button.primary { min-height: 34px; font-size: 12px; padding: 5px 9px; }
+  .bar-controls .button.primary { min-height: 34px; font-size: 12px; padding: 5px 9px; white-space: nowrap; }
+  .landmark { max-width: 110px; min-height: 27px; padding: 3px 6px; font-size: 10px; }
   .panel { left: 9px; right: 9px; bottom: 9px; width: auto; top: auto; height: min(55dvh, 470px); }
   .world-caption { top: 12px; left: 12px; }
   .world-caption p { display: none; }
@@ -235,3 +236,8 @@ dialog header { position: sticky; top: 0; background: var(--paper); border-botto
 .asset-preview .button { position: absolute; top: 7px; right: 7px; min-height: 29px; padding: 4px 7px; font-size: 11px; }
 
 .sheet-footer { position: sticky; bottom: -16px; margin: 0 -16px -16px; padding: 10px 16px 13px; background: var(--paper); border-top: 1px solid var(--line); }
+
+@media (max-width: 350px) {
+  .bar-controls #refresh { display: none; }
+  .landmark { max-width: 96px; }
+}
