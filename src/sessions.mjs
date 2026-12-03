@@ -9,11 +9,19 @@ export function createSessions({ store, group, chain, verify, fail }) {
   const tokenFrom = request => (request.headers.cookie || '').match(/(?:^|;\s*)cm_session=([A-Za-z0-9_-]{43})(?=;|$)/)?.[1]
   const cookie = (token, age) => [cookieName + '=' + token, 'Path=/api', 'HttpOnly', 'Secure', 'SameSite=Strict', 'Max-Age=' + age].join('; ')
 
-  async function current(request) {
+  async function walletProof(id) {
+    if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return null
+    const session = await store.sessions.findOne({ _id: id, group, expires: { $gt: new Date() } }, { wallet: 1 }).lean()
+    return session?.wallet ? { id, wallet: session.wallet } : null
+  }
+
+  async function proof(request) {
     const token = tokenFrom(request)
-    if (!token) return null
-    const session = await store.sessions.findOne({ _id: digest(token), group, expires: { $gt: new Date() } }, { wallet: 1 }).lean()
-    return session?.wallet ?? null
+    return token ? walletProof(digest(token)) : null
+  }
+
+  async function current(request) {
+    return (await proof(request))?.wallet ?? null
   }
 
   async function signIn(wallet, { signedAt, nonce, signature }) {
@@ -37,5 +45,5 @@ export function createSessions({ store, group, chain, verify, fail }) {
     return cookie('', 0)
   }
 
-  return { current, signIn, logout }
+  return { current, proof, walletProof, signIn, logout }
 }

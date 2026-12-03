@@ -1,7 +1,7 @@
-import { buildings, districts, homePlots, storefrontPlots, supplierPlots } from './town-map.js'
+import { buildings, districts, homePlots, storefrontsFor, supplierPlots } from './town-map.js'
 import { collectiveInterests } from './interests.js'
-import { rankNeighbors, rankPlots, residenceFor } from './neighborhood.js'
-import { areaForPlot, areas } from './areas.js'
+import { rankNeighbors, rankPlots, residenceFor, worldRegions } from './neighborhood.js'
+import { areaForPlot, areaFor, regionNumber } from './areas.js'
 
 const phases = ['Awaiting a round', 'Accepting commitments', 'Bidding', 'Settled', 'Expired']
 
@@ -78,20 +78,24 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
   }
   const publicRooms = communities ?? entries.map(entry => ({ id: entry.address.toLowerCase(), market: entry.address,
     title: entry.title, area: 'east', visibility: 'public' }))
-  const roomLots = Object.entries(hallLots).flatMap(([area, plots]) => publicRooms.filter(room => room.visibility === 'public' && room.area === area)
-    .slice(0, plots.length).map((room, index) => ({ ...plots[index], room })))
+  const regions = land.regions ?? worldRegions(parcels, publicRooms.map(room => room.area))
+  const roomLots = regions.flatMap(({ id }) => {
+    const plots = hallLots[id] ?? [...districts, ...homePlots]
+    return publicRooms.filter(room => room.visibility === 'public' && room.area === id)
+      .slice(0, plots.length).map((room, index) => ({ ...plots[index], room, ...(regionNumber(id) > 1 && { region: id }) }))
+  })
   const regionHalls = neighborhood.flatMap(item => roomLots.filter(lot => address(lot.room.market) === item.key)
     .map(lot => ({ ...lot, standing: item.standing })))
-  const rankedPlots = rankPlots(parcels, rankNeighbors(parcels, relationships), { home: land.owned, invitation, landmarks: regionHalls, seed })
+  const rankedPlots = rankPlots(parcels, rankNeighbors(parcels, relationships), { home: land.owned, invitation, landmarks: regionHalls, seed, regions })
   const inviterPlot = signedHost ? residenceFor(signedHost.plotId) : previewHost || null
-  const area = Object.hasOwn(areas, district) ? district : null
+  const area = district === 'square' || regions.some(region => region.id === district) ? district : null
   const localOptions = inviterPlot || area ? rankedPlots.filter(plot => areaForPlot(plot) === (inviterPlot ? areaForPlot(inviterPlot) : area)) : []
   const plotOptions = localOptions.length ? localOptions : rankedPlots
   const publicHome = parcels.find(record => address(record.wallet) === viewer)
   const selectedPlot = plotOptions.find(plot => plot.plotId === (invitation ? invitePlot : previewPlot))
   const owned = residenceFor(land.owned)
   const home = selectedPlot ?? (invitation || (area && areaForPlot(owned) !== area) ? plotOptions[0] : owned ?? plotOptions[0])
-  const focus = areas[inviterPlot ? areaForPlot(inviterPlot) : area ?? areaForPlot(home)]
+  const focus = areaFor(inviterPlot && localOptions.length ? areaForPlot(inviterPlot) : area ?? areaForPlot(home)) ?? areaFor('square')
   const people = rankNeighbors(parcels, { ...relationships, around: home })
   const residentLots = parcels.flatMap(record => {
     const plot = residenceFor(record.plotId)
@@ -109,24 +113,27 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     selected: communityId === room.id || (current && current === address(room.market)), color: flag(room.id)
   }))
   const commerceSites = { inference: supplierPlots[2], compute: supplierPlots[3] }
-  const services = serviceProducts.flatMap(product => {
+  const serviceLandmarks = serviceProducts.flatMap(product => {
     const plot = commerceSites[product.id]
-    return plot && areaForPlot(plot) === focus.id ? [{ ...plot, key: product.id, label: product.name,
+    return plot ? [{ ...plot, key: product.id, label: product.name,
       tab: 'market', status: product.unit, service: product.id, kind: product.id === 'compute' ? 'tilehouse' : 'glasshouse',
       sign: 'glass', color: flag(product.id) }] : []
   })
-  const partnerSites = [...storefrontPlots, ...supplierPlots].filter(plot => areaForPlot(plot) === focus.id
-    && !services.some(service => service.gate === plot.gate))
-  const shops = partners.filter(partner => partner.area === focus.id).slice(0, partnerSites.length).map((partner, index) => ({
-    ...partnerSites[index], key: 'partner/' + partner.id, label: partner.name, status: 'Collective partner',
-    tab: 'community', communityId: partner.community, kind: partnerSites[index].kind || 'glasshouse', sign: 'glass'
-  }))
+  const services = serviceLandmarks.filter(place => focus.id === 'east' || regionNumber(focus.id) > 1)
+  const partnerSites = focus.id === 'square' ? [] : storefrontsFor(focus.id)
+  const reserved = new Set(partners.filter(partner => partner.area === focus.id && partner.gate).map(partner => partner.gate))
+  const available = partnerSites.filter(place => !reserved.has(place.gate))
+  const shops = partners.filter(partner => partner.area === focus.id).flatMap(partner => {
+    const site = partner.gate ? partnerSites.find(place => place.gate === partner.gate) : available.shift()
+    return site ? [{ ...site, key: 'partner/' + partner.id, label: partner.name, status: 'Collective partner',
+      tab: 'community', communityId: partner.community, kind: site.kind || 'glasshouse', sign: 'glass' }] : []
+  })
   const preview = home?.plotId !== land.owned
   const homePreview = preview && home && areaForPlot(home) === focus.id && { ...home, key: 'home', tab: 'home', preview,
     label: homeLabel || publicHome?.label || buildings.home.label, status: 'Home preview' }
   return {
     context: [current, round?.id, viewer, home?.gate, focus.id].join('/'),
-    neighborhood, people, home, plotOptions, inviterPlot, focus, area: focus, preview,
+    neighborhood, people, home, plotOptions, inviterPlot, focus, area: focus, preview, serviceLandmarks, regions,
     delegated: collectives.some(item => memberships.get(item.key)?.delegated),
     landmarks: [
       { ...buildings.vault, key: 'vault', tab: 'collectives' },
@@ -134,7 +141,7 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
       { ...buildings.market, key: 'market', tab: 'market' },
       ...halls, ...services, ...shops, ...residentLots,
       ...(homePreview ? [homePreview] : []),
-      ...(previewHost ? [{ ...previewHost, key: 'inviter-preview', tab: 'inviter-preview', inviter: true,
+      ...(previewHost && areaForPlot(previewHost) === focus.id ? [{ ...previewHost, key: 'inviter-preview', tab: 'inviter-preview', inviter: true,
         label: invitePreview.label || 'Your inviter', status: 'Invited you · Home preview' }] : [])
     ],
     caption: suspended ? 'Renewal payments to the incumbent are suspended.'

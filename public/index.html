@@ -21,6 +21,7 @@
       <button id="theme" class="button quiet" type="button" aria-label="Use night theme" title="Use night theme">☾</button>
       <button id="appearance" class="button quiet" type="button" aria-label="Customize appearance" title="Customize appearance">⚙</button>
       <button id="refresh" class="button quiet" type="button" aria-label="Refresh market" title="Refresh market">↻</button>
+      <button id="agent-toggle" class="button agent-toggle" type="button" aria-label="Agent desk" aria-controls="agent-desk-panel" aria-expanded="false"><span aria-hidden="true">◈</span><span>Agent desk</span></button>
       <button id="wallet" class="button primary" type="button">Connect wallet</button>
     </div>
   </header>
@@ -28,10 +29,12 @@
     <section id="stage" class="stage" aria-label="Interactive market world">
       <canvas id="terrain" aria-hidden="true"></canvas>
       <div id="landmarks" class="landmarks"></div>
+      <div id="world-speech" class="world-speech"></div>
       <div class="world-caption">
         <p id="world-caption">Connecting to the market…</p>
       </div>
       <div class="stage-controls">
+        <button id="map-regions" type="button" class="button control" aria-label="World map" title="World map">▦</button>
         <button id="map-minus" type="button" class="button control" aria-label="Zoom out">−</button>
         <button id="map-plus" type="button" class="button control" aria-label="Zoom in">+</button>
         <button id="map-home" type="button" class="button control" aria-label="Center map" title="Center map">⌾</button>
@@ -45,9 +48,10 @@
         <button data-tab="market" type="button">Market</button>
         <button data-tab="forum" type="button">Forum</button>
       </nav>
-      <div id="content" class="panel-body" aria-live="polite"><p class="empty">Connecting to the market…</p></div>
+      <div id="content" class="panel-body" aria-live="polite" tabindex="-1"><p class="empty">Connecting to the market…</p></div>
       <footer id="panel-footer" class="panel-footer"><span id="footnote">Waiting for market connection</span><span id="live-status" hidden>Live updates</span></footer>
     </aside>
+    <aside id="agent-desk-panel" class="agent-desk-panel" aria-labelledby="agent-desk-heading" hidden></aside>
     <section id="catalog" class="catalog" aria-labelledby="catalog-title" hidden>
       <header class="catalog-head">
         <div><h2 id="catalog-title">Supplier catalog</h2><p>Browse bids by price and funded volume.</p></div>

@@ -30,6 +30,10 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
     return { id: order._id, service: order.product, quantity: order.quantity, amount: order.amount,
       network: baseSepoliaUSDC.network, transaction: order.transaction, payer: order.payer, recipient: order.payTo }
   }
+  function paidResponse(reply, order, settled) {
+    const response = settled ?? { success: true, transaction: order.transaction, network: baseSepoliaUSDC.network, payer: order.payer }
+    return reply.header('PAYMENT-RESPONSE', encode(response)).send(receipt(order))
+  }
 
   async function call(path, body) {
     const response = await fetcher(facilitator + '/' + path, {
@@ -69,32 +73,40 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
       const fromBlock = BigInt(order.paymentBlock)
       const actualBlock = await chain.getBlockNumber()
       const toBlock = actualBlock < fromBlock + 240n ? actualBlock : fromBlock + 240n
+      if (order.settlementTransaction && await confirmedTransfer(order, order.settlementTransaction).catch(() => false)) {
+        return markPaid(order, order.settlementTransaction)
+      }
       const used = await chain.getLogs({ address: baseSepoliaUSDC.asset, event: authorizationUsed,
         args: { authorizer: getAddress(order.payer), nonce: order.paymentNonce }, fromBlock, toBlock })
       const transaction = used.find(entry => entry.transactionHash)?.transactionHash
       if (!transaction) return order
-      const confirmed = await chain.getTransactionReceipt({ hash: transaction })
-      const matching = confirmed.logs.some(log => {
-        if (!same(log.address, baseSepoliaUSDC.asset)) return false
-        try {
-          const { args } = decodeEventLog({ abi: [transfer], topics: log.topics, data: log.data })
-          return same(args.from, order.payer) && same(args.to, order.payTo) && args.value === BigInt(order.amount)
-        } catch { return false }
-      })
-      if (confirmed.status === 'success' && matching) return markPaid(order, transaction)
+      if (await confirmedTransfer(order, transaction)) return markPaid(order, transaction)
     } catch { /* A failed chain check leaves the payment protected from another attempt. */ }
     return order
+  }
+
+  async function confirmedTransfer(order, transaction) {
+    const confirmed = await chain.getTransactionReceipt({ hash: transaction })
+    if (confirmed.status !== 'success') return false
+    const events = confirmed.logs.flatMap(log => {
+      if (!same(log.address, baseSepoliaUSDC.asset)) return []
+      try { return [decodeEventLog({ abi: [authorizationUsed, transfer], topics: log.topics, data: log.data })] }
+      catch { return [] }
+    })
+    return events.some(event => event.eventName === 'AuthorizationUsed' && same(event.args.authorizer, order.payer) && same(event.args.nonce, order.paymentNonce))
+      && events.some(event => event.eventName === 'Transfer' && same(event.args.from, order.payer) && same(event.args.to, order.payTo)
+        && event.args.value === BigInt(order.amount))
   }
 
   async function handle(id, request, reply) {
     if (!/^[a-f0-9]{32}$/.test(id)) fail('Order unavailable.', 404)
     const order = await store.commerceOrders.findById(id).lean()
     if (!order) fail('Order unavailable.', 404)
-    if (order.state === 'paid') return receipt(order)
+    if (order.state === 'paid') return paidResponse(reply, order)
     if (order.state === 'cancelled') fail('The buyer withdrew this order.', 410)
     if (order.state === 'settling' || order.state === 'uncertain') {
       const settled = await reconcile(order)
-      if (settled.state === 'paid') return receipt(settled)
+      if (settled.state === 'paid') return paidResponse(reply, settled)
       fail('Settlement is being checked. Use the existing order before trying another payment.', 409)
     }
     if (order.expires <= new Date()) fail('This offer has expired.', 410)
@@ -111,8 +123,9 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
     if (!validated.isValid || !same(validated.payer, order.payer)) fail('Payment verification failed.', 422)
 
     const block = await chain?.getBlockNumber().catch(() => null)
+    if (chain && block == null) fail('The payment network is unavailable. Try this order again shortly.', 503)
     const claimed = await store.commerceOrders.updateOne({ _id: id, state: 'waiting', expires: { $gt: new Date() } },
-      { $set: { state: 'settling', authorizationId, paymentNonce: nonce, ...(block && { paymentBlock: block.toString() }) } }).catch(error => {
+      { $set: { state: 'settling', authorizationId, paymentNonce: nonce, ...(block != null && { paymentBlock: block.toString() }) } }).catch(error => {
       if (error.code === 11000) fail('This authorization belongs to another order.', 409)
       throw error
     })
@@ -124,8 +137,12 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
       await store.commerceOrders.updateOne({ _id: id, state: 'settling' }, { $set: { state: 'uncertain' } })
       fail('The payment result is unresolved. Review this order before paying again.', 409)
     }
-    const paid = await markPaid(order, settled.transaction)
-    return reply.header('PAYMENT-RESPONSE', encode(settled)).send(receipt(paid))
+    if (chain && !await confirmedTransfer({ ...order, paymentNonce: nonce }, settled.transaction).catch(() => false)) {
+      await store.commerceOrders.updateOne({ _id: id, state: 'settling' },
+        { $set: { state: 'uncertain', settlementTransaction: settled.transaction } })
+      fail('The transaction is awaiting confirmation. Check this order for the receipt.', 409)
+    }
+    return paidResponse(reply, await markPaid(order, settled.transaction), settled)
   }
 
   return { handle, terms, url, receipt, reconcile }

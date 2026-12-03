@@ -116,7 +116,7 @@ function sceneGeometry(ctx) {
   return { terrain, box, actionMarker }
 }
 
-export function createWorld({ stage, canvas, layer, select }) {
+export function createWorld({ stage, canvas, layer, speechLayer, select, openAgent }) {
   const ctx = canvas.getContext('2d')
   const drawing = sceneGeometry(ctx)
   const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
@@ -127,8 +127,12 @@ export function createWorld({ stage, canvas, layer, select }) {
   let homeDesign
   let avatarDesigns = {}
   let scene = []
+  let visibleSites = []
+  let suppliers = []
+  const revealedSites = new Set()
   let view = { zoom: 1, x: 0, y: 0 }
   let size = { width: 1, height: 1 }
+  let viewport = { left: 0, right: 1, top: 0, bottom: 1 }
   let context
   let pointer
   let journey
@@ -139,6 +143,12 @@ export function createWorld({ stage, canvas, layer, select }) {
   let visiting = false
   let activity
   let activityTimer
+  let personal
+  let personalTrip
+  let personalSpeech
+  let avatarPin
+  let following = false
+  let steps = []
   const marketJourneys = new Map()
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pins = new Map()
@@ -174,22 +184,33 @@ export function createWorld({ stage, canvas, layer, select }) {
     }
   }
 
-  function mapHeight() {
-    return size.width <= 760 ? Math.max(160, size.height - Math.min(innerHeight * .55, 470) - 8) : size.height
+  function insets(previousScale = scale()) {
+    const bounds = stage.getBoundingClientRect()
+    viewport = { left: 0, right: size.width, top: 0, bottom: size.height }
+    for (const card of [document.querySelector('.panel'), document.querySelector('#agent-desk-panel')]) {
+      const rect = card?.getBoundingClientRect()
+      if (!rect?.width || !rect.height) continue
+      if (size.width <= 760) viewport.bottom = Math.min(viewport.bottom, rect.top - bounds.top)
+      else if (card.classList.contains('panel')) viewport.left = rect.right - bounds.left
+      else viewport.right = rect.left - bounds.left
+    }
+    const ratio = scale() / previousScale
+    view.x *= ratio
+    view.y *= ratio
+    repaint()
   }
 
   function scale() {
     const factor = size.width <= 760
-      ? Math.min(size.width / 905, mapHeight() / 752)
+      ? Math.min(size.width / 905, (viewport.bottom - viewport.top) / 635)
       : Math.min(size.width / 1820, size.height / 1150)
     return Math.max(.22, factor) * view.zoom
   }
 
   function origin() {
-    const compact = size.width <= 760
-    const x = compact ? size.width / 2 : Math.max(size.width / 2, 388 + (size.width - 388) * .28)
-    return [x - scale() * neighborhoodFocus.x + view.x,
-      mapHeight() / 2 - scale() * neighborhoodFocus.y + view.y]
+    const x = (viewport.left + viewport.right) / 2
+    const y = (viewport.top + viewport.bottom) / 2
+    return [x - scale() * neighborhoodFocus.x + view.x, y - scale() * neighborhoodFocus.y + view.y]
   }
 
   function character({ x, y, role, step, facing }) {
@@ -210,6 +231,13 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function render(time = performance.now()) {
+    advancePersonal(time)
+    const avatar = personal ? personalPosition(time) : null
+    if (avatar && following && personalTrip) {
+      const factor = scale()
+      view.x += ((neighborhoodFocus.x - avatar.x) * factor - view.x) * .13
+      view.y += ((neighborhoodFocus.y - avatar.y) * factor - view.y) * .13
+    }
     const dpr = Math.min(devicePixelRatio || 1, 2)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.fillStyle = night ? landscapes.night.grass : landscapes.day.grass
@@ -223,7 +251,8 @@ export function createWorld({ stage, canvas, layer, select }) {
 
     const moving = Boolean(journey && time < journey.until)
     const drawingOrder = [...scene]
-    if (delegated && scene.some(place => place.key === 'home') && activity?.role !== 'personal') {
+    if (avatar) drawingOrder.push(avatar)
+    else if (delegated && scene.some(place => place.key === 'home') && activity?.role !== 'personal') {
       const [x, y] = gatePoint(home.gate)
       drawingOrder.push({ x: x + 25, y: y + 12, role: 'personal' })
     }
@@ -233,12 +262,16 @@ export function createWorld({ stage, canvas, layer, select }) {
       const step = Math.sin(progress * journey.path.length * Math.PI / 15)
       drawingOrder.push({ ...position, step, role: activity.role })
     } else if (activity) drawingOrder.push(activity)
+    const bubbles = []
+    if (personalSpeech && avatar) bubbles.push([personalSpeech.element, avatar])
     for (const [id, trip] of marketJourneys) {
-      if (time >= trip.depart) { marketJourneys.delete(id); continue }
+      if (time < trip.start) continue
+      if (time >= trip.depart) { trip.bubble.remove(); marketJourneys.delete(id); continue }
       const progress = trip.path ? Math.max(0, Math.min(1, (time - trip.start) / 2100)) : 1
       const position = trip.path ? positionAlong(trip.path, progress) : trip.end
       drawingOrder.push({ ...position, role: trip.role,
         step: progress < 1 ? Math.sin(progress * trip.path.length * Math.PI / 15) : 0 })
+      bubbles.push([trip.bubble, position])
     }
 
     for (const item of drawingOrder.sort((a, b) => a.y - b.y)) {
@@ -246,6 +279,15 @@ export function createWorld({ stage, canvas, layer, select }) {
       else drawLandmark(item)
     }
     const compact = size.width <= 760
+    if (avatarPin && avatar) {
+      const x = left + avatar.x * factor
+      const y = top + avatar.y * factor
+      avatarPin.hidden = x < viewport.left + 18 || x > viewport.right - 18 || y < 35 || y > viewport.bottom
+      avatarPin.style.left = x + 'px'
+      avatarPin.style.top = y + 'px'
+      avatarPin.dataset.location = personal.location
+      avatarPin.dataset.walking = String(Boolean(personalTrip))
+    }
     const homeLabelY = top + pinY(scene.find(place => place.key === 'home') ?? home, compact) * factor
     const labelGap = compact ? 42 : 53
     for (const place of scene) {
@@ -258,10 +300,26 @@ export function createWorld({ stage, canvas, layer, select }) {
       }
       element.style.left = x + 'px'
       element.style.top = y + 'px'
-      element.hidden = x < (compact ? 29 : 390) || x > size.width - 26 || y < 28 || y > mapHeight() - 11
+      element.hidden = x < viewport.left + 29 || x > viewport.right - 26 || y < 28 || y > viewport.bottom - 11
       element.classList.toggle('selected', Boolean(place.selected))
     }
-    frame = moving || marketJourneys.size ? requestAnimationFrame(render) : 0
+    const placed = []
+    for (const [bubble, point] of bubbles) {
+      const x = left + point.x * factor
+      const y = top + point.y * factor
+      bubble.hidden = x < viewport.left + 12 || x > viewport.right - 12 || y < 25 || y > viewport.bottom - 4
+      if (bubble.hidden) continue
+      const width = Math.min(196, Math.max(90, (viewport.right - viewport.left) * .53))
+      const cx = Math.max(viewport.left + width / 2 + 6, Math.min(x, viewport.right - width / 2 - 6))
+      let cy = y - 29
+      while (cy > 96 && placed.some(item => Math.abs(item.x - cx) < width && Math.abs(item.y - cy) < 60)) cy -= 65
+      placed.push({ x: cx, y: cy })
+      bubble.style.width = width + 'px'
+      bubble.style.left = cx + 'px'
+      bubble.style.top = Math.max(76, cy) + 'px'
+      bubble.style.setProperty('--pointer', 50 + (x - cx) * 100 / width + '%')
+    }
+    frame = moving || marketJourneys.size || personalTrip || steps.length ? requestAnimationFrame(render) : 0
   }
 
   function repaint() {
@@ -269,11 +327,13 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function center() {
+    following = false
     view = { zoom: 1, x: 0, y: 0 }
     repaint()
   }
 
   function focus(place) {
+    following = false
     view = { zoom: 1, x: 0, y: 0 }
     view.x = (neighborhoodFocus.x - place.x) * scale()
     view.y = (neighborhoodFocus.y - place.y) * scale()
@@ -281,11 +341,12 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function resize() {
+    const previousScale = scale()
     const bounds = stage.getBoundingClientRect()
     size = { width: bounds.width, height: bounds.height }
     canvas.width = Math.floor(bounds.width * Math.min(devicePixelRatio || 1, 2))
     canvas.height = Math.floor(bounds.height * Math.min(devicePixelRatio || 1, 2))
-    repaint()
+    insets(previousScale)
   }
 
   function stopJourney() {
@@ -295,7 +356,11 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function update(view) {
-    if (context !== view.context) { stopJourney(); marketJourneys.clear() }
+    if (context !== view.context) {
+      stopJourney()
+      for (const trip of marketJourneys.values()) trip.bubble.remove()
+      marketJourneys.clear()
+    }
     context = view.context
     delegated = view.delegated
     const nextHome = view.home ?? buildings.home
@@ -305,8 +370,18 @@ export function createWorld({ stage, canvas, layer, select }) {
     home = nextHome
     neighborhoodFocus = nextFocus
     visiting = Boolean(view.inviterPlot)
-    scene = view.landmarks
+    visibleSites = view.landmarks
+    suppliers = view.serviceLandmarks ?? []
     if (relocated) center()
+    syncSites()
+    repaint()
+  }
+
+  function syncSites() {
+    scene = [...visibleSites]
+    for (const site of suppliers) {
+      if (revealedSites.has(site.key) && !scene.some(place => place.gate === site.gate)) scene.push(site)
+    }
     for (const place of scene) {
       let pin = pins.get(place.key)
       if (!pin) {
@@ -336,15 +411,29 @@ export function createWorld({ stage, canvas, layer, select }) {
       pin.remove()
       pins.delete(key)
     }
-    repaint()
+  }
+
+  function placeFor(key) {
+    if (key === 'home') return home
+    return scene.find(place => place.key === key || place.marketAddress === key)
+      || suppliers.find(place => place.key === key)
+      || (key === 'collectives' && scene.find(place => place.selected || place.tab === 'community'))
+      || (Object.hasOwn(buildings, key) ? buildings[key] : null)
+  }
+
+  function reveal(key) {
+    const place = placeFor(key)
+    if (!place) return false
+    revealedSites.add(key)
+    syncSites()
+    focus(place)
+    return true
   }
 
   function runJourney({ from = 'home', to = 'forum', role = 'event' } = {}) {
     stopJourney()
-    const find = key => scene.find(place => place.key === key?.toLowerCase() || place.marketAddress === key?.toLowerCase())
-      || (key === 'collectives' && scene.find(place => place.selected)) || (Object.hasOwn(buildings, key) ? buildings[key] : null)
-    const start = find(from) || (from?.startsWith('0x') ? buildings.market : home)
-    const end = find(to) || (to?.startsWith('0x') ? buildings.market : buildings.forum)
+    const start = placeFor(from?.toLowerCase()) || (from?.startsWith('0x') ? buildings.market : home)
+    const end = placeFor(to?.toLowerCase()) || (to?.startsWith('0x') ? buildings.market : buildings.forum)
     const [x, y] = gatePoint(end.gate)
     activity = { x, y, role }
     const path = routeBetween(start.gate, end.gate)
@@ -359,15 +448,126 @@ export function createWorld({ stage, canvas, layer, select }) {
     return duration
   }
 
-  function agentActivities(events) {
+  function speech(name, text, click) {
+    const element = document.createElement(click ? 'button' : 'div')
+    if (click) { element.type = 'button'; element.addEventListener('click', click) }
+    element.className = 'world-bubble'
+    const speaker = document.createElement('strong')
+    speaker.textContent = name
+    const content = document.createElement('span')
+    const tidy = text.replace(/[*`]/g, '').replace(/\s+/g, ' ').trim()
+    content.textContent = tidy.length > 132 ? tidy.slice(0, 130).trimEnd() + '…' : tidy
+    element.append(speaker, content)
+    element.title = text
+    element.hidden = true
+    speechLayer.append(element)
+    return element
+  }
+
+  function clearSpeech() {
+    if (!personalSpeech) return
+    clearTimeout(personalSpeech.timer)
+    personalSpeech.element.remove()
+    personalSpeech = null
+  }
+
+  function say(text, duration) {
+    clearSpeech()
+    personalSpeech = { element: speech(personal.name, text, openAgent) }
+    personalSpeech.timer = setTimeout(() => { clearSpeech(); repaint() }, duration)
+  }
+
+  function point(place, dx = 0, dy = 0) {
+    const [x, y] = gatePoint(place.gate)
+    return { x: x + dx, y: y + dy }
+  }
+
+  function personalPosition(time) {
+    if (!personalTrip) return { ...point(placeFor(personal.location) ?? home, 17, 4), role: 'personal' }
+    const progress = Math.min(1, Math.max(0, (time - personalTrip.start) / personalTrip.duration))
+    return { ...positionAlong(personalTrip.path, progress), role: 'personal',
+      step: Math.sin(progress * personalTrip.path.length * Math.PI / 15) }
+  }
+
+  function advancePersonal(time) {
+    if (personalTrip && time < personalTrip.start + personalTrip.duration) return
+    if (personalTrip) {
+      personal.location = personalTrip.destination
+      personalTrip = null
+    }
+    if (!personal || !steps.length) return
+    const step = steps.shift()
+    if (step.kind === 'speak') { say(step.text, 5200); return }
+    const start = placeFor(personal.location) ?? home
+    const end = placeFor(step.to)
+    if (!end) return
+    const path = routeBetween(start.gate, end.gate)
+    const title = end.label.replace(/^Your home$/, 'home')
+    if (motion && !prefersReduced.matches && path?.length) {
+      const duration = Math.min(4200, Math.max(950, path.length * 3.1))
+      personalTrip = { path, start: time, duration, destination: step.to }
+      following = true
+      say('Heading to ' + title + '.', duration + 700)
+    } else {
+      personal.location = step.to
+      if (following) {
+        view.x = (neighborhoodFocus.x - end.x) * scale()
+        view.y = (neighborhoodFocus.y - end.y) * scale()
+      }
+      say('Arrived at ' + title + '.', 3800)
+    }
+  }
+
+  function agentPresence(agent, location) {
+    if (personal?.id !== agent?.id) {
+      clearSpeech()
+      personalTrip = null
+      steps = []
+      revealedSites.clear()
+      syncSites()
+      avatarPin?.remove()
+      avatarPin = null
+      personal = agent ? { id: agent.id, name: agent.name, location: location ?? 'home' } : null
+      if (personal) {
+        avatarPin = document.createElement('button')
+        avatarPin.type = 'button'
+        avatarPin.className = 'world-agent'
+        avatarPin.setAttribute('aria-label', 'Chat with ' + agent.name)
+        avatarPin.addEventListener('click', openAgent)
+        speechLayer.append(avatarPin)
+      }
+    } else if (personal && location && !personalTrip && !steps.length) personal.location = location
+    if (personal && location && !revealedSites.has(location)) {
+      revealedSites.add(location)
+      syncSites()
+    }
+    repaint()
+  }
+
+  function agentStep(step) {
+    if (!personal) return
+    if (step.kind === 'walk') {
+      revealedSites.add(step.to)
+      syncSites()
+      following = true
+    }
+    steps.push(step)
+    repaint()
+  }
+
+  function agentActivities(events, spotlight = false) {
     const now = performance.now()
-    const place = key => scene.find(item => item.key === key) ?? buildings[key] ?? buildings.market
+    const place = key => placeFor(key) ?? buildings.market
+    if (spotlight) reveal(events[0]?.to)
     events.forEach((event, index) => {
+      if (marketJourneys.has(event.id)) return
       const from = place(event.from)
       const to = place(event.to)
-      const [x, y] = gatePoint(to.gate)
-      const start = now + index * 390
-      marketJourneys.set(event.id, { role: event.role, start, depart: start + 3400, end: { x, y },
+      const speaker = { supplier: place(event.product).label, bargaining: 'Bargaining agent',
+        treasurer: 'Treasurer agent', personal: 'Buying agent', inference: place(event.product).label }[event.role] ?? 'Market agent'
+      const start = now + index * 850
+      marketJourneys.set(event.id, { role: event.role, start, depart: start + 5600, end: point(to),
+        bubble: speech(speaker, event.title + (event.text ? ' · ' + event.text : '')),
         path: motion && !prefersReduced.matches ? routeBetween(from.gate, to.gate) : null })
     })
     repaint()
@@ -380,6 +580,7 @@ export function createWorld({ stage, canvas, layer, select }) {
 
   stage.addEventListener('pointerdown', event => {
     if (event.target !== canvas || event.button !== 0) return
+    following = false
     pointer = { x: event.clientX, y: event.clientY, pointerId: event.pointerId }
     stage.setPointerCapture(event.pointerId)
     stage.classList.add('dragging')
@@ -420,5 +621,5 @@ export function createWorld({ stage, canvas, layer, select }) {
     repaint()
   }
 
-  return { update, journey: runJourney, agentActivities, center, focus, appearance }
+  return { update, journey: runJourney, agentActivities, agentPresence, agentStep, reveal, insets, center, focus, appearance }
 }

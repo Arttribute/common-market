@@ -1,273 +1,559 @@
-const price = amount => new Intl.NumberFormat(undefined, { maximumFractionDigits: 6, minimumFractionDigits: 2 }).format(amount / 1e6) + ' USDC'
-const labels = {
-  open: 'Looking for a group', negotiating: 'Bargaining', ordered: 'Offer accepted by your agent',
-  'payment-review': 'Payment needs review', paid: 'Paid', withdrawn: 'Withdrawn', expired: 'Expired', closed: 'Closed'
+const locations = {
+  home: 'Home', market: 'Supplier quarter', forum: 'Forum', vault: 'Escrow vault',
+  collectives: 'Collectives', inference: 'CommonRouter', compute: 'Common OS'
+}
+const prompts = ['Walk to the supplier quarter', 'Compare the suppliers', 'Pick a buying plan within 2 USDC']
+
+function chatText(node, text) {
+  const inline = value => value.split(/(\*\*.+?\*\*|\x60[^\x60]+\x60)/g).map(part => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) return node('strong', {}, part.slice(2, -2))
+    if (part.startsWith('\x60') && part.endsWith('\x60') && part.length > 2) return node('code', {}, part.slice(1, -1))
+    return part
+  })
+  return (text ?? '').split(/(\x60{3}[\s\S]*?\x60{3})/g).flatMap(block => {
+    if (block.startsWith('\x60\x60\x60') && block.endsWith('\x60\x60\x60')) {
+      return node('pre', {}, node('code', {}, block.slice(3, -3).replace(/^[\w-]*\n/, '').trimEnd()))
+    }
+    return block.trim().split(/\n{2,}/).filter(Boolean).map(paragraph => {
+      const lines = paragraph.split('\n')
+      if (lines.every(line => /^[-*] /.test(line))) return node('ul', {}, lines.map(line => node('li', {}, inline(line.slice(2)))))
+      if (lines.every(line => /^\d+\. /.test(line))) return node('ol', {}, lines.map(line => node('li', {}, inline(line.replace(/^\d+\. /, '')))))
+      return node('p', {}, inline(paragraph.replace(/^#{1,4}\s+/gm, '')))
+    })
+  })
 }
 
-export function createDeskUI({ api, node, button, field, modal, actions, card, notify, formDialog, select,
-  currentAgent, hasAccount, onAccess, onMotion, close, onConnect, connectExternal }) {
+function asBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',')[1])
+    reader.onerror = () => reject(new Error('This file could not be read.'))
+    reader.readAsDataURL(file)
+  })
+}
+
+export function createDeskUI({ api, node, button, field, actions, notify, formDialog,
+  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, proposalCard, inlineOrder, closeDialog, onConnect,
+  host, toggle, avatar, onLayout, onPresence, onStep, onReference }) {
   let panelName = 'chat'
   let active
-  let catalog = []
-  let view = 0
+  let revision = 0
+  let conversation
+  const chats = new Map()
+  let currentSession = 'default'
+  let showArchived = false
+  let location = 'home'
 
-  async function products() {
-    catalog = await api('/commerce/catalog')
-    return catalog
+  function endpoint() {
+    return '/agents/' + encodeURIComponent(active.agent.id) + '/desk'
   }
 
-  function controls(activePanel) {
+  function controls() {
     return node('nav', { class: 'desk-tabs', 'aria-label': 'Agent desk sections' },
-      ['Chat', 'Buying', 'Access'].map(label => node('button', { class: 'button', type: 'button',
-        'aria-pressed': String(label.toLowerCase() === activePanel),
+      ['Chat', 'Sessions', 'Tasks', 'Access'].map(label => node('button', { class: 'button', type: 'button',
+        'aria-pressed': String(label.toLowerCase() === panelName),
         onclick: () => void open(label.toLowerCase()).catch(error => notify(error.message, true))
       }, label)))
   }
 
-  function updateHeading(contents, tab) {
-    modal(active.agent.name, node('div', { class: 'desk' }, controls(tab), contents))
+  function display(contents, scroll = false) {
+    host.replaceChildren(node('header', { class: 'desk-head' },
+      currentAgent() && avatar(), node('div', { class: 'desk-heading' },
+        node('h2', { id: 'agent-desk-heading' }, active.agent.name),
+        node('small', { id: 'desk-location' }, currentAgent() ? 'Agent desk · ' + locations[location] : 'Buying and approvals')),
+      button('Map & dashboard', () => onLayout('workspace'), 'desk-workspace-link'),
+      node('button', { type: 'button', class: 'button desk-close', 'aria-label': 'Close agent desk', onclick: close }, '×')),
+    controls(), node('div', { class: scroll ? 'desk-body scrolling' : 'desk-body', 'data-desk-section': panelName }, contents))
+    host.hidden = false
+    toggle.setAttribute('aria-expanded', 'true')
+    onLayout('desk')
   }
 
-  async function open(tab = 'chat') {
-    const currentView = ++view
-    active = currentAgent()
-    if (!active && tab === 'buying' && hasAccount()) active = { agent: { name: 'Agent buying desk' } }
-    if (!active || (!currentAgent() && tab !== 'buying')) return onConnect()
+  function close() {
+    if (host.hidden) return
+    revision++
+    conversation?.stopRecording()
+    host.hidden = true
+    toggle.setAttribute('aria-expanded', 'false')
+    onLayout('workspace')
+    toggle.focus({ preventScroll: true })
+  }
+
+  function setLocation(next) {
+    if (!Object.hasOwn(locations, next)) return
+    location = next
+    const indicator = host.querySelector('#desk-location')
+    if (indicator && currentAgent()) indicator.textContent = 'Agent desk · ' + locations[location]
+  }
+
+  function sync() {
+    const agent = currentAgent()
+    if (active?.agent.id !== agent?.agent.id || active?.token !== agent?.token) {
+      for (const chat of chats.values()) chat.dispose()
+      chats.clear()
+      conversation = null
+      currentSession = 'default'
+      showArchived = false
+      active = agent
+      if (agent) {
+        try { currentSession = sessionStorage.getItem('market-conversation-' + agent.agent.id) || 'default' } catch {}
+      }
+      setLocation('home')
+      onPresence(agent?.agent)
+    } else active = agent
+    if (agent) {
+      const id = encodeURIComponent(agent.agent.id)
+      void api('/agents/' + id + '/desk/progress', { token: agent.token }).then(progress => {
+        if (currentAgent()?.agent.id !== agent.agent.id || conversation) return
+        setLocation(progress.location)
+        onPresence(agent.agent, progress.location)
+      }).catch(() => {})
+    } else close()
+  }
+
+  async function open(tab = 'chat', session) {
+    if (!currentAgent()) return onConnect()
+    const agent = currentAgent()
+    if (active?.agent.id !== agent.agent.id || active?.token !== agent.token) sync()
+    active = agent
+    const current = ++revision
     panelName = tab
+    if (tab !== 'chat' || (session && session !== currentSession)) conversation?.stopRecording()
+    closeDialog()
     const id = encodeURIComponent(active.agent.id)
     const options = { token: active.token }
-    if (tab === 'access') return updateHeading(onAccess(id, options), tab)
-    if (tab === 'buying') {
-      const details = hasAccount() ? await api('/commerce/desk') : { products: await products(), wallets: [], mandates: [], orders: [] }
-      if (panelName === tab) updateHeading(buying(details), tab)
-      return
+    if (tab === 'access') return display(onAccess(id, options), true)
+    if (tab === 'tasks') return display(onTasks(id, options, runTask), true)
+    const path = endpoint()
+    if (tab === 'chat') {
+      currentSession = session ?? currentSession
+      conversation = chats.get(currentSession)
+      if (conversation) return openChat()
     }
-    const thread = await api('/agents/' + id + '/desk', options)
-    if (currentView !== view) return
+    display(node('p', { class: 'desk-loading', role: 'status' }, tab === 'chat' ? 'Opening your conversation…' : 'Loading conversations…'), true)
+    try {
+      if (tab === 'sessions') {
+        const items = await api(path + '/conversations', options)
+        if (current !== revision) return
+        display(sessionList(items, path, options), true)
+        return
+      }
+      const thread = await api(path + '?conversation=' + encodeURIComponent(currentSession), options)
+      if (current !== revision) return
+      setLocation(thread.location)
+      onPresence(active.agent, thread.location)
+      conversation = chat(id, options, thread)
+      chats.set(currentSession, conversation)
+      openChat()
+    } catch (error) {
+      if (current !== revision) return
+      if (tab === 'chat' && currentSession !== 'default' && error.status === 404) return open('chat', 'default')
+      display(node('div', { class: 'desk-loading' }, node('p', {}, error.message),
+        button('Try again', () => open(tab, session))), true)
+    }
+  }
+
+  function openChat() {
+    try { sessionStorage.setItem('market-conversation-' + active.agent.id, currentSession) } catch {}
+    display(conversation.element)
+    conversation.scroll()
+  }
+
+  async function newChat() {
+    const next = await api(endpoint() + '/conversations', { token: active.token, body: {} })
+    await open('chat', next.id)
+  }
+
+  function sessionList(items, path, options) {
+    function edit(item, change) {
+      return api(path + '/conversations/' + encodeURIComponent(item.id), { ...options, body: change }).then(updated => {
+        chats.get(item.id)?.updateThread(updated)
+        return open('sessions')
+      })
+    }
+    const visible = items.filter(item => item.archived === showArchived)
+    const statuses = { queued: 'Queued', sending: 'Running', review: 'Needs review' }
+    return node('section', { class: 'desk-sessions form' },
+      node('div', { class: 'desk-section-heading' }, node('h3', {}, showArchived ? 'Archived chats' : 'Recent chats'),
+        button('New chat', newChat, 'primary')),
+      visible.length ? visible.map(item => node('article', { class: 'desk-session-item' },
+        node('button', { class: 'desk-session-link', type: 'button', onclick: () => void open('chat', item.id),
+          'aria-current': item.id === currentSession ? 'true' : undefined },
+        node('strong', {}, item.title), node('small', {}, statuses[item.pending] ??
+          (item.updatedAt ? new Date(item.updatedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'No messages yet'))),
+        actions(button('Rename', () => formDialog('Rename chat', [
+          field('Chat name', 'title', { value: item.title, maxlength: 76, required: true })
+        ], 'Save name', data => edit(item, { title: data.get('title') })), 'desk-session-action'),
+        button(item.archived ? 'Restore' : 'Archive', () => edit(item, { archived: !item.archived }), 'desk-session-action',
+          ['queued', 'sending'].includes(item.pending)))))
+        : node('p', { class: 'muted' }, showArchived ? 'There are no archived chats.' : 'Your conversations will appear here.'),
+      button(showArchived ? 'Back to recent chats' : 'Archived chats', () => { showArchived = !showArchived; return open('sessions') }, 'source-link'))
+  }
+
+  async function runTask(text) {
+    await open('chat')
+    conversation?.ask(text)
+  }
+
+  function follow(reference) {
+    if (reference.kind === 'desk' && ['tasks', 'access'].includes(reference.id)) return open(reference.id)
+    return onReference(reference)
+  }
+
+  function chat(id, options, thread) {
+    const name = thread.agent.name
+    const deskPath = '/agents/' + id + '/desk'
+    let session = thread.conversation ?? { id: 'default', title: 'New chat', archived: false }
     let messages = thread.messages
     let pending = thread.pending
     let timer
-    let submitting = false
-    let draft = null
-    const log = node('div', { class: 'desk-thread', role: 'log', 'aria-label': 'Chat messages' })
-    const displayed = () => currentView === view && Boolean(log.closest('dialog')?.open)
-    function paint() {
-      const shown = pending && pending.state !== 'review' ? [...messages, { role: 'user', text: pending.text }] : messages
-      log.replaceChildren(...(shown.length ? shown.map(message) : [
-        node('p', { class: 'empty' }, 'Ask your agent to compare offers, check an order, or suggest a buying mandate.')
-      ]))
-      log.scrollTop = log.scrollHeight
-    }
-    function message(item) {
-      return node('article', { class: 'desk-message ' + item.role },
-        node('strong', {}, item.role === 'user' ? 'You' : active.agent.name),
-        node('p', {}, item.text),
-        item.proposal && button('Review proposed purchase', () => newMandate(item.proposal.service, item.proposal)),
-        item.queued && button('View queued workload', () => open('buying')))
-    }
-    const input = node('textarea', { name: 'message', rows: 3, required: true, maxlength: 2000,
-      placeholder: 'What should your agent work on?', 'aria-label': 'Message your agent' })
-    const send = node('button', { type: 'submit', class: 'button primary' }, 'Send message')
-    const status = node('small', { role: 'status' })
+    let ended = false
+    let sending = null
+    let retryDraft = null
+    let attachments = pending?.state === 'review' ? pending.attachments ?? [] : []
+    let uploading = false
+    let recorder
+    let microphone
+    let recordTimer
+    let cancelRecording = false
+    const seenTools = new Set(messages.flatMap(item => (item.tools ?? []).map(tool => tool.id)))
+    const seenReplies = new Set(messages.filter(item => item.role === 'assistant').map(item => item.turn))
+    const log = node('div', { class: 'desk-thread', role: 'log', 'aria-label': 'Chat messages', tabindex: '0' })
+    const scroller = node('div', { class: 'desk-scroller' }, log)
+    const input = node('textarea', { name: 'message', rows: 2, maxlength: 2000,
+      placeholder: 'Message your agent…', 'aria-label': 'Message your agent' })
+    const send = node('button', { type: 'submit', class: 'button primary desk-send', 'aria-label': 'Send message', title: 'Send message' }, '↑')
+    const status = node('small', { role: 'status', class: 'desk-status' })
+    const sessionTitle = node('strong', { class: 'desk-chat-title', title: session.title }, session.title)
+    const sessionRow = node('div', { class: 'desk-chat-session' }, sessionTitle, button('New chat', newChat, 'desk-session-action'))
     const authorization = node('input', { type: 'checkbox', name: 'use-paid' })
-    const form = node('form', { class: 'form desk-composer' }, input,
-      hasAccount() && node('label', { class: 'check' }, authorization, 'Allow this message to use one purchased unit'),
-      actions(send, status))
-    const deskPath = '/agents/' + id + '/desk'
+    const files = node('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json' })
+    const chips = node('div', { class: 'desk-attachments' })
+    const voice = node('button', { type: 'button', class: 'button desk-composer-action',
+      'aria-label': 'Record voice message', title: 'Record voice message' }, 'Voice')
+    const addFile = node('button', { type: 'button', class: 'button desk-composer-action',
+      'aria-label': 'Attach files', title: 'Attach files', onclick: () => files.click() }, '＋')
+    const form = node('form', { class: 'desk-composer' }, files, chips, input,
+      node('div', { class: 'desk-composer-tools' }, hasAccount() && addFile,
+        hasAccount() && navigator.mediaDevices?.getUserMedia && window.MediaRecorder && voice,
+        hasAccount() && node('label', { class: 'desk-paid', title: 'Allow this message to use one unit from an existing paid order' },
+          authorization, 'Use a paid unit'), send), status)
+    const empty = node('div', { class: 'desk-start' }, avatar(), node('h3', {}, 'What should your agent do?'),
+      node('p', {}, 'Ask it to explore the market or put together a proposal.'),
+      prompts.map(prompt => button(prompt, () => {
+        input.value = prompt
+        refreshComposer()
+        input.focus()
+      }, 'desk-prompt')))
+    const elements = new Map()
 
-    function showPending() {
-      clearTimeout(timer)
-      const waiting = Boolean(pending && pending.state !== 'review')
-      send.disabled = input.disabled = authorization.disabled = waiting || submitting
-      if (pending?.state === 'review') {
-        if (!input.value) {
-          input.value = pending.text
-          authorization.checked = pending.usePaid === true
-        }
-        status.textContent = 'Your message is saved. You can edit it and send it again.'
-      } else if (waiting) {
-        status.textContent = pending.state === 'sending' ? 'Your agent is working…'
-          : pending.reason === 'concurrency' ? 'Message queued. It will send when an agent run slot opens.'
-            : 'Message queued. It will send when Agent Commons accepts requests again.'
-        timer = setTimeout(resume, Math.max(1500, Math.min(60000, Date.parse(pending.retryAt) - Date.now())))
-      } else if (!submitting) status.textContent = ''
-      paint()
+    function activity(tool) {
+      const check = tool.status === 'done' ? '✓' : tool.status === 'failed' ? '!' : '·'
+      return node('div', { class: 'desk-tool', 'data-tool': tool.name, 'data-status': tool.status },
+        node('span', { class: 'desk-tool-status', 'aria-label': tool.status }, check),
+        node('div', {}, node('strong', {}, tool.label), tool.detail && node('small', {}, tool.detail),
+          tool.refs?.length > 0 && node('div', { class: 'desk-references' }, tool.refs
+            .filter(ref => ref.kind !== 'proposal' || !tool.proposal)
+            .map(ref => button(ref.label, () => follow(ref), 'desk-reference')))))
+    }
+
+    function entry(item) {
+      const user = item.role === 'user'
+      const copy = item.text && !user && !item.live && navigator.clipboard && node('button', {
+        type: 'button', class: 'desk-copy', title: 'Copy reply', 'aria-label': 'Copy reply',
+        onclick: () => void navigator.clipboard.writeText(item.text).then(() => notify('Reply copied.')).catch(() => {})
+      }, 'Copy')
+      return node('article', { class: 'desk-message ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined },
+        node('header', {}, node('strong', {}, user ? 'You' : name), copy),
+        item.tools?.length > 0 && node('div', { class: 'desk-tools' }, item.tools.map(tool => [
+          activity(tool), tool.approval && inlineOrder(tool.approval),
+          tool.form === 'check-in' && onCheckIn()
+        ]).flat()),
+        item.text && node('div', { class: 'desk-reply' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
+        item.attachments?.length > 0 && node('div', { class: 'desk-attachments' },
+          item.attachments.map(file => node('span', {}, file.name))),
+        item.proposal && proposalCard(item.proposal, item.turn),
+        !item.tools?.length && item.queued && button('View queued workload', () => follow({ kind: 'order', id: item.queued })),
+        item.live && !item.text && !item.tools?.length && node('small', { class: 'desk-thinking' }, 'Working on it…'))
+    }
+
+    function scroll() { log.scrollTop = log.scrollHeight }
+
+    function paint(forceScroll = false) {
+      const anchored = forceScroll || log.scrollHeight - log.scrollTop - log.clientHeight < 85
+      const rows = pending ? [...messages, { role: 'user', text: pending.text, attachments: pending.attachments, turn: pending.id },
+        { role: 'assistant', text: pending.partial, tools: pending.tools,
+          proposal: pending.tools?.find(tool => tool.proposal)?.proposal, live: pending.state === 'sending', turn: pending.id }] : messages
+      const keys = new Set(rows.map((item, index) => (item.turn ?? index) + '-' + item.role))
+      for (const [key, row] of elements) {
+        if (keys.has(key)) continue
+        row.element.remove()
+        elements.delete(key)
+      }
+      if (!rows.length) {
+        if (log.firstChild !== empty) log.replaceChildren(empty)
+      } else {
+        empty.remove()
+        rows.forEach((item, index) => {
+          const key = (item.turn ?? index) + '-' + item.role
+          const signature = JSON.stringify(item)
+          const old = elements.get(key)
+          if (old?.signature === signature) return
+          const element = entry(item)
+          if (old) old.element.replaceWith(element)
+          else log.insertBefore(element, log.children[index] ?? null)
+          elements.set(key, { element, signature })
+        })
+      }
+      if (anchored) scroll()
+    }
+
+    function refreshComposer() {
+      input.style.height = 'auto'
+      input.style.height = Math.min(input.scrollHeight, 136) + 'px'
+      send.disabled = !input.value.trim() || uploading || Boolean(recorder) || Boolean(pending && pending.state !== 'review')
+      authorization.disabled = Boolean(pending && pending.state !== 'review')
+      form.hidden = session.archived
+      chips.replaceChildren(...attachments.map(file => node('span', {}, file.name,
+        node('button', { type: 'button', 'aria-label': 'Remove ' + file.name, onclick: () => {
+          attachments = attachments.filter(item => item.fileId !== file.fileId)
+          refreshComposer()
+        } }, '×'))))
+    }
+
+    function present(result) {
+      const assistant = [...result.messages].reverse().find(item => item.role === 'assistant')
+      const tools = assistant?.tools ?? result.pending?.tools ?? []
+      for (const tool of tools) {
+        if (tool.status !== 'done' || seenTools.has(tool.id)) continue
+        seenTools.add(tool.id)
+        if (tool.scene) onStep(tool.scene)
+      }
+      if (assistant && !seenReplies.has(assistant.turn)) {
+        seenReplies.add(assistant.turn)
+        if (assistant.text && !assistant.interrupted) onStep({ kind: 'speak', text: assistant.text })
+      }
+      if (result.location) setLocation(result.location)
+      else if (tools.some(tool => tool.scene?.kind === 'walk')) setLocation(tools.filter(tool => tool.scene?.kind === 'walk').at(-1).scene.to)
     }
 
     function merge(result) {
+      present(result)
       pending = result.pending ?? null
       messages = [...messages, ...result.messages.filter(item => !item.turn ||
         !messages.some(previous => previous.turn === item.turn && previous.role === item.role))]
+      if (messages.length > 36) messages = messages.slice(-36)
+      if (pending?.state === 'review') {
+        if (!input.value) {
+          input.value = pending.text
+          attachments = pending.attachments ?? []
+          authorization.checked = pending.usePaid === true && !pending.tools?.some(tool => tool.name === 'queue_paid_work')
+        }
+        status.textContent = 'This reply was interrupted. Review the actions above before sending again.'
+      } else if (pending?.state === 'queued') {
+        status.textContent = pending.reason === 'concurrency' ? 'Queued until your agent has a free run slot.' : 'Queued. Your agent will retry shortly.'
+      } else status.textContent = ''
+      refreshComposer()
+      paint()
     }
 
-    async function resume() {
-      if (!displayed() || !pending) return
-      if (Date.parse(pending.retryAt) > Date.now()) { showPending(); return }
-      try {
-        const result = await api(deskPath + '/resume', { ...options, body: { turnId: pending.id } })
-        if (!displayed()) return
-        merge(result)
-        showPending()
-      } catch (error) {
-        if (!displayed()) return
-        if (error.status === 409 || error.status === 429) {
-          timer = setTimeout(resume, 5000)
-          return
-        }
-        const saved = await api(deskPath, options).catch(() => null)
-        if (!displayed()) return
-        if (saved) {
-          messages = saved.messages
-          pending = saved.pending ?? null
-          showPending()
-        } else status.textContent = 'Your message is saved. Reopen the agent desk to check its status.'
+    function pollSoon(delay = 1200) {
+      clearTimeout(timer)
+      if (!ended && pending && pending.state !== 'review' && !(options.token && sending)) {
+        timer = setTimeout(poll, options.token ? Math.max(delay, Date.parse(pending.retryAt) - Date.now() || 0) : delay)
       }
     }
 
+    async function poll() {
+      if (ended || !pending || pending.state === 'review') return
+      if (document.hidden) { pollSoon(5000); return }
+      const { id: turnId, state, retryAt } = pending
+      try {
+        const due = retryAt && Date.parse(retryAt) <= Date.now() && sending !== turnId
+        const result = due ? await api(deskPath + '/resume', { ...options, body: { turnId, conversation: session.id } })
+          : await api(deskPath + '/progress?' + new URLSearchParams({ turn: turnId, conversation: session.id }), options)
+        if (ended || !pending || pending.id !== turnId) return
+        if (result.messages.length || result.pending) merge(result)
+        pollSoon(state === 'queued' && pending?.state === 'queued' ? 3500 : 1200)
+      } catch { pollSoon(3500) }
+    }
+
+    async function upload(selected) {
+      if (!selected.length || uploading || !hasAccount()) return
+      const batch = Array.from(selected).slice(0, Math.max(0, 4 - attachments.length))
+      if (!batch.length) { status.textContent = 'Attach up to four files per message.'; return }
+      uploading = true
+      refreshComposer()
+      try {
+        for (const file of batch) {
+          status.textContent = 'Uploading ' + file.name + '…'
+          if (file.size > 2 * 1024 * 1024) throw new Error('Choose a file up to 2 MB.')
+          const uploaded = await api(deskPath + '/media', { ...options,
+            body: { kind: 'file', name: file.name, data: await asBase64(file) } })
+          if (!ended) attachments = [...attachments, uploaded]
+        }
+        status.textContent = ''
+      } catch (error) { status.textContent = error.message }
+      finally { uploading = false; refreshComposer() }
+    }
+
+    files.addEventListener('change', () => { void upload(Array.from(files.files)); files.value = '' })
+    form.addEventListener('dragover', event => { if (hasAccount() && event.dataTransfer.types.includes('Files')) event.preventDefault() })
+    form.addEventListener('drop', event => {
+      if (!hasAccount() || !event.dataTransfer.files.length) return
+      event.preventDefault()
+      void upload(event.dataTransfer.files)
+    })
+    input.addEventListener('paste', event => {
+      if (!hasAccount() || !event.clipboardData.files.length) return
+      event.preventDefault()
+      void upload(event.clipboardData.files)
+    })
+    voice.addEventListener('click', async () => {
+      if (recorder?.state === 'recording') { recorder.stop(); return }
+      if (uploading || recorder) return
+      voice.disabled = true
+      try {
+        microphone = await navigator.mediaDevices.getUserMedia({ audio: true })
+        if (ended || !host.contains(voice) || host.hidden) { microphone.getTracks().forEach(track => track.stop()); return }
+        recorder = new MediaRecorder(microphone)
+        cancelRecording = false
+        const recording = recorder
+        const chunks = []
+        const started = performance.now()
+        recording.ondataavailable = event => { if (event.data.size) chunks.push(event.data) }
+        recording.onstop = async () => {
+          clearTimeout(recordTimer)
+          microphone.getTracks().forEach(track => track.stop())
+          recorder = null
+          voice.textContent = 'Voice'
+          voice.setAttribute('aria-label', 'Record voice message')
+          if (ended || cancelRecording) { status.textContent = ''; refreshComposer(); return }
+          uploading = true
+          refreshComposer()
+          status.textContent = 'Transcribing…'
+          try {
+            const file = new Blob(chunks, { type: recording.mimeType })
+            if (file.size > 2 * 1024 * 1024) throw new Error('Record a shorter message.')
+            const { text } = await api(deskPath + '/media', { ...options, body: {
+              kind: 'voice', type: file.type, durationMs: Math.min(120000, performance.now() - started), data: await asBase64(file)
+            } })
+            input.value = [input.value.trimEnd(), text].filter(Boolean).join(' ').slice(0, 2000)
+            status.textContent = ''
+            if (host.contains(input)) input.focus()
+          } catch (error) { status.textContent = error.message }
+          finally { uploading = false; refreshComposer() }
+        }
+        recording.start()
+        recordTimer = setTimeout(() => { if (recording.state === 'recording') recording.stop() }, 90000)
+        voice.textContent = 'Stop'
+        voice.setAttribute('aria-label', 'Stop recording')
+        status.textContent = 'Recording your voice…'
+        refreshComposer()
+      } catch {
+        microphone?.getTracks().forEach(track => track.stop())
+        recorder = null
+        status.textContent = 'Microphone access is unavailable. You can type your message.'
+        refreshComposer()
+      } finally { voice.disabled = false }
+    })
+
+    input.addEventListener('input', refreshComposer)
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault()
+        if (!send.disabled) form.requestSubmit()
+      }
+    })
     form.addEventListener('submit', async event => {
       event.preventDefault()
-      if (send.disabled || !input.value.trim()) return
+      if (send.disabled || session.archived || !input.value.trim()) return
       const text = input.value.trim()
       const usePaid = authorization.checked
-      if (draft?.text !== text || draft?.usePaid !== usePaid) draft = { turnId: crypto.randomUUID(), text, usePaid }
-      submitting = true
-      send.disabled = input.disabled = authorization.disabled = true
-      status.textContent = 'Your agent is working…'
+      const draftFiles = attachments
+      const fileIds = draftFiles.map(file => file.fileId)
+      const sameDraft = retryDraft?.text === text && retryDraft?.usePaid === usePaid && retryDraft?.attachments.join() === fileIds.join()
+      const body = sameDraft ? retryDraft : { turnId: crypto.randomUUID(), text, usePaid, attachments: fileIds, conversation: session.id }
+      retryDraft = body
+      sending = body.turnId
+      pending = { id: sending, text, attachments: draftFiles, state: 'sending' }
+      input.value = ''
+      if (session.title === 'New chat') {
+        session = { ...session, title: text.replace(/\s+/g, ' ').trim().slice(0, 76) }
+        sessionTitle.textContent = session.title
+        sessionTitle.title = session.title
+      }
+      attachments = []
+      authorization.checked = false
+      status.textContent = ''
+      refreshComposer()
+      paint(true)
+      pollSoon()
       try {
-        const result = await api(deskPath, { ...options, body: draft })
-        if (!displayed()) return
-        merge(result)
-        draft = null
-        input.value = ''
-        authorization.checked = false
-        submitting = false
-        showPending()
+        const result = await api(deskPath, { ...options, body })
+        if (!ended && pending?.id === body.turnId) merge(result)
+        if (retryDraft?.turnId === body.turnId) retryDraft = null
       } catch (error) {
-        if (!displayed()) return
-        if (error.status) draft = null
-        submitting = false
-        send.disabled = input.disabled = authorization.disabled = false
-        status.textContent = error.message
+        if (ended || (pending && pending.id !== body.turnId)) return
+        const saved = await api(deskPath + '/progress?' + new URLSearchParams({ turn: body.turnId, conversation: session.id }), options).catch(() => null)
+        if (ended || (pending && pending.id !== body.turnId)) return
+        if (saved?.messages.length || saved?.pending) {
+          if (retryDraft?.turnId === body.turnId) retryDraft = null
+          merge(saved)
+        }
+        else {
+          pending = null
+          if (!input.value) {
+            input.value = text
+            attachments = draftFiles
+            authorization.checked = usePaid
+          }
+          refreshComposer()
+          paint()
+        }
+        if (!pending) status.textContent = error.message
+      } finally {
+        if (sending === body.turnId) sending = null
+        pollSoon()
+        if (!ended && document.activeElement === document.body && host.contains(input)) input.focus({ preventScroll: true })
       }
     })
-    updateHeading(node('div', { class: 'form' }, log, form), tab)
-    showPending()
+
+    present({ messages: [], pending, location: thread.location })
+    if (pending?.state === 'review') merge({ messages: [], pending })
+    else { paint(true); refreshComposer() }
+    pollSoon()
+    return {
+      element: node('div', { class: 'desk-chat' }, sessionRow, scroller, form),
+      scroll,
+      ask(text) {
+        if (session.archived) { notify('Restore this chat from Sessions before sending a message.'); return }
+        if (pending && pending.state !== 'review') { notify('Your agent is already working in this chat.'); return }
+        if (!input.value.trim()) {
+          input.value = text
+          refreshComposer()
+          form.requestSubmit()
+        }
+        input.focus()
+      },
+      updateThread(updated) {
+        session = updated
+        sessionTitle.textContent = session.title
+        sessionTitle.title = session.title
+        refreshComposer()
+      },
+      stopRecording() {
+        if (recorder?.state === 'recording') { cancelRecording = true; recorder.stop() }
+      },
+      dispose() {
+        ended = true
+        clearTimeout(timer)
+        clearTimeout(recordTimer)
+        if (recorder?.state === 'recording') recorder.stop()
+        microphone?.getTracks().forEach(track => track.stop())
+      }
+    }
   }
 
-  function buying(details) {
-    const products = details.products
-    const hasWallet = details.wallets.length > 0
-    return node('div', { class: 'form' },
-      !hasAccount() && card('Connect your account to buy', 'Verified account linking connects your buying agent and its spending permissions.',
-        actions(button('Connect account', onConnect))),
-      hasAccount() && !hasWallet && card('Your agent’s test wallet', 'Create a Base Sepolia wallet for USDC purchases.',
-        actions(button('Create test wallet', async () => { await api('/commerce/wallet', { body: {} }); await open('buying') }))),
-      hasWallet && card('Base Sepolia wallets', 'Fund one of these agent wallets with test USDC before authorizing a purchase.',
-        node('div', { class: 'desk-wallets' }, details.wallets.map(wallet => node('code', {}, wallet.address)))),
-      hasAccount() && card('External agent', details.external ? details.external.name + ' · ' + details.external.wallet
-        : 'Connect a wallet you control to give an external agent access to its market orders.',
-      actions(button(details.external ? 'Rotate connection key' : 'Connect external agent', connectExternal),
-        details.external && button('Revoke', async () => {
-          await api('/commerce/external/revoke', { body: {} }); await open('buying')
-        }))),
-      products.map(product => card(product.name, price(product.listPrice) + ' list price per ' + product.unit,
-        actions(button('Set buying mandate', () => newMandate(product.id), 'primary', !hasWallet && !details.external)))),
-      details.mandates.length > 0 && node('h3', {}, 'Mandates'),
-      details.mandates.map(row => node('article', { class: 'desk-line' },
-        node('div', {}, node('strong', {}, (products.find(item => item.id === row.service)?.name ?? row.service) + ' · ' + row.quantity),
-          node('small', {}, (labels[row.status] ?? row.status) + ' · ' + price(row.ceiling) + ' cap per unit')),
-        ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status) && button('Withdraw', async () => {
-          await api('/commerce/mandates/' + row.id + '/withdraw', { body: {} })
-          await open('buying')
-        }))),
-      details.orders.length > 0 && node('h3', {}, 'Orders'),
-      details.orders.map(order => orderCard(order, products)))
-  }
-
-  function orderCard(order, products) {
-    const product = products.find(item => item.id === order.service)
-    return card(product?.name ?? order.service, order.quantity + ' units · ' + price(order.amount), node('div', { class: 'form' },
-      node('small', {}, order.state === 'paid' ? 'Paid on Base Sepolia · ' + order.remaining + ' market units available'
-        : order.state === 'waiting' ? 'Waiting for payment' : order.state),
-      order.workStatus && node('small', {}, 'Agent workload · ' + order.workStatus),
-      actions(
-        order.state === 'waiting' && !order.external && button('Approve ' + price(order.amount), async () => {
-          const result = await api('/commerce/orders/' + order.id + '/approve', { body: {} })
-          if (result.state === 'paid') onMotion({ from: 'vault', to: order.service, role: 'treasurer' })
-          notify(result.state === 'paid' ? 'USDC payment confirmed.' : 'Payment needs review. Check your agent wallet.')
-          await open('buying')
-        }, 'primary'),
-        order.state === 'paid' && order.remaining > 0 && button(order.service === 'inference' ? 'Use a model credit' : 'Run a compute job', () => useOrder(order), 'primary'),
-        ['uncertain', 'settling'].includes(order.state) && button('Check payment', async () => {
-          const refreshed = await api('/commerce/orders/' + order.id + '/check-payment', { body: {} })
-          notify(refreshed.state === 'paid' ? 'USDC payment confirmed.' : 'Settlement is still being checked.')
-          await open('buying')
-        }),
-        order.state === 'paid' && order.service === 'inference' && button('Create API key', async () => {
-          const result = await api('/commerce/orders/' + order.id + '/router-key', { body: {} })
-          modal('CommonRouter API key', node('div', { class: 'form' }, node('p', {}, 'This key expires after 24 hours. Copy it now to connect an external agent.'),
-            node('code', { class: 'desk-key' }, result.key),
-            node('small', {}, 'Model API ' + result.endpoint),
-            node('small', {}, 'Use order ' + order.id + ' in the X-Common-Router-Order request header.'),
-            actions(button('Copy key', async () => { await navigator.clipboard.writeText(result.key); notify('API key copied.') }),
-              button('Return to your orders', () => open('buying')))))
-        }),
-        order.transaction && node('a', { class: 'button', href: 'https://sepolia.basescan.org/tx/' + order.transaction,
-          target: '_blank', rel: 'noopener noreferrer' }, 'Onchain receipt')),
-      order.result?.text && node('p', { class: 'desk-result' }, order.result.text)))
-  }
-
-  async function newMandate(service, proposed = {}) {
-    if (!hasAccount()) return onConnect()
-    const snapshot = await api('/commerce/desk')
-    const product = snapshot.products.find(item => item.id === service)
-    if (!product) throw new Error('This supplier is unavailable.')
-    if (!snapshot.wallets.length && !snapshot.external) { await open('buying'); return }
-    formDialog('Buying mandate · ' + product.name, [
-      node('p', {}, 'Your agent will look for at least one more buyer and evaluate the group offer against your terms. Prices are in test USDC.'),
-      field('Quantity', 'quantity', { type: 'number', min: 1, max: 12, value: proposed.quantity ?? 2, required: true }),
-      field('Maximum USDC per ' + product.unit, 'cap', { type: 'number', min: .000001, max: product.listPrice / 1e6,
-        step: .000001, value: (proposed.ceiling ?? product.listPrice) / 1e6, required: true }),
-      select('Agent wallet', 'wallet', [...snapshot.wallets.map(item => [item.id, item.label || item.address]),
-        ...(snapshot.external ? [['external', snapshot.external.name + ' · external wallet']] : [])]),
-      node('label', {}, 'Preferences', node('textarea', { name: 'instruction', rows: 3, maxlength: 600 }, proposed.instruction ?? '')),
-      field('Let my agent pay within this cap for 12 hours', 'automatic', { type: 'checkbox' })
-    ], 'Start bargaining', async data => {
-      await api('/commerce/mandates', { body: { service, quantity: Number(data.get('quantity')),
-        ceiling: Math.round(Number(data.get('cap')) * 1e6), wallet: data.get('wallet'),
-        external: data.get('wallet') === 'external',
-        instruction: data.get('instruction'), automatic: data.has('automatic') } })
-      notify('Mandate saved. Your agent will negotiate when a second buyer is ready.')
-      await open('buying')
-      return { keepOpen: true }
-    })
-  }
-
-  async function useOrder(order) {
-    const inference = order.service === 'inference'
-    const models = inference ? await api('/commerce/models') : []
-    if (inference && !models.length) throw new Error('CommonRouter has no models available right now.')
-    formDialog(inference ? 'Use a CommonRouter credit' : 'Use a Common OS compute minute', [
-      inference ? select('Model', 'model', models.map(model => [model.id, model.name || model.id]))
-        : select('Workload', 'operation', [['sha256', 'SHA-256 checksum'], ['statistics', 'Summary statistics']]),
-      node('label', {}, inference ? 'Prompt' : 'Input', node('textarea', { name: 'prompt', rows: 4, required: true, maxlength: inference ? 1600 : 850 }))
-    ], 'Run paid workload', async data => {
-      const result = await api('/commerce/orders/' + order.id + '/use', { body: {
-        prompt: data.get('prompt'), ...(inference ? { model: data.get('model') } : { operation: data.get('operation') })
-      } })
-      onMotion({ from: order.service, to: 'home', role: 'inference' })
-      modal(inference ? result.model : 'Common OS result', node('div', { class: 'form' },
-        node('p', { class: 'desk-result' }, result.text),
-        result.computer && node('small', {}, 'Runtime ' + result.computer),
-        actions(button('Return to your orders', () => open('buying')), button('Close', close))))
-      return { keepOpen: true }
-    })
-  }
-
-  function marketCards(items) {
-    return items.map(item => card(item.name, price(item.listPrice) + ' list price per ' + item.unit,
-      actions(button('Bargain with my agent', () => newMandate(item.id), 'primary'))))
-  }
-
-  return { open, products, marketCards }
+  return { open, close, sync }
 }

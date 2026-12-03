@@ -116,7 +116,8 @@ const communitySchema = new Schema({
   title: String, about: String, area: String, rules: String, owner: String, moderators: [String],
   visibility: { type: String, enum: ['public', 'private'] },
   joinPolicy: { type: String, enum: ['open', 'approval', 'invite'] },
-  organizations: { type: Boolean, default: true }, market: String, rulesVersion: { type: Number, default: 1 },
+  organizations: { type: Boolean, default: true }, agentReads: { type: Boolean, default: true },
+  market: String, rulesVersion: { type: Number, default: 1 },
   createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'communities' })
 communitySchema.index({ group: 1, market: 1 }, { unique: true, partialFilterExpression: { market: { $type: 'string' } } })
@@ -126,11 +127,27 @@ const membershipSchema = new Schema({
   _id: { type: String, required: true }, communityId: { type: String, required: true }, wallet: String,
   kind: { type: String, enum: ['person', 'organization'] },
   status: { type: String, enum: ['active', 'pending', 'declined', 'removed', 'left'] },
-  name: String, note: String, benefit: String, rulesVersion: Number,
+  name: String, note: String, benefit: String, rulesVersion: Number, organization: String,
+  storefrontOptIn: Boolean, storefrontKey: String, storefrontGate: String, storefrontArea: String,
   createdAt: { type: Date, default: Date.now }, updatedAt: Date
 }, { versionKey: false, collection: 'community_memberships' })
 membershipSchema.index({ communityId: 1, status: 1 })
 membershipSchema.index({ wallet: 1, status: 1 })
+membershipSchema.index({ storefrontKey: 1 }, { unique: true, sparse: true })
+membershipSchema.index({ organization: 1, status: 1 })
+
+const organizationSchema = new Schema({
+  _id: String, group: String, name: String, about: String, owners: [String],
+  services: [{ _id: false, id: String, name: String, about: String, terms: String, published: Boolean }],
+  createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'organizations' })
+organizationSchema.index({ group: 1, owners: 1 })
+organizationSchema.index({ group: 1, 'services.published': 1 })
+
+const organizationInviteSchema = new Schema({
+  _id: String, group: String, organization: String, issuer: String, claimedBy: String,
+  expires: { type: Date, expires: 0 }
+}, { versionKey: false, collection: 'organization_invites' })
 
 const communityInviteSchema = new Schema({
   _id: { type: String, required: true }, communityId: String, issuedBy: String, audience: String, wallet: String,
@@ -141,17 +158,19 @@ communityInviteSchema.index({ communityId: 1, createdAt: -1 })
 
 const conversationSchema = new Schema({
   communityId: String, channel: String, wallet: String, name: String, role: String,
-  text: String, bucket: Number, createdAt: { type: Date, default: Date.now }
+  text: String, bucket: Number, offerTopic: String, organization: String,
+  createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'community_messages' })
 conversationSchema.index({ communityId: 1, channel: 1, _id: -1 })
 conversationSchema.index({ communityId: 1, wallet: 1, _id: -1 })
 conversationSchema.index({ communityId: 1, wallet: 1, bucket: 1 }, { unique: true })
+conversationSchema.index({ communityId: 1, offerTopic: 1, createdAt: -1 })
 
 const commerceMandateSchema = new Schema({
   _id: String, group: String, owner: String, product: String, agent: String, name: String, link: String,
   walletId: String, payer: String, grant: String, runtime: String, quantity: Number, ceiling: Number,
   instruction: String, automatic: Boolean, status: String, round: String, expires: Date, createdAt: Date,
-  external: Boolean, externalDecision: Boolean
+  external: Boolean, externalDecision: Boolean, sourceTurn: String
 }, { versionKey: false, collection: 'commerce_mandates' })
 commerceMandateSchema.index({ group: 1, product: 1, status: 1, expires: 1, createdAt: 1 })
 commerceMandateSchema.index({ group: 1, owner: 1, product: 1 }, { unique: true, partialFilterExpression: { status: 'open' } })
@@ -166,7 +185,7 @@ commerceRoundSchema.index({ group: 1, updatedAt: -1 })
 const commerceOrderSchema = new Schema({
   _id: String, group: String, owner: String, product: String, mandate: String, round: String,
   quantity: Number, price: Number, amount: Number, payTo: String, payer: String, state: String,
-  expires: Date, paidAt: Date, transaction: String, authorizationId: String, paymentNonce: String, paymentBlock: String,
+  expires: Date, paidAt: Date, transaction: String, authorizationId: String, paymentNonce: String, paymentBlock: String, settlementTransaction: String,
   delivery: String, redeemed: Number, result: Schema.Types.Mixed, createdAt: Date, external: Boolean,
   queuedWork: Schema.Types.Mixed
 }, { versionKey: false, collection: 'commerce_orders' })
@@ -177,9 +196,15 @@ commerceOrderSchema.index({ group: 1, 'queuedWork.state': 1, createdAt: 1 })
 
 const agentDeskSchema = new Schema({
   _id: String, group: String, owner: String, agent: String, session: String,
-  preferredKnowledge: String, messages: [Schema.Types.Mixed], pending: Schema.Types.Mixed
+  conversation: String, title: String, updatedAt: Date, archived: Boolean,
+  preferredKnowledge: String, readScope: String, readWallet: String, readProof: String,
+  offerTopics: [String], alerts: [Schema.Types.Mixed], alertsCheckedAt: Date,
+  location: String, messages: [Schema.Types.Mixed], pending: Schema.Types.Mixed,
+  attachments: [{ _id: false, fileId: String, name: String }]
 }, { versionKey: false, collection: 'agent_desks' })
 agentDeskSchema.index({ group: 1, 'pending.state': 1, 'pending.retryAt': 1 })
+agentDeskSchema.index({ group: 1, owner: 1, agent: 1, updatedAt: -1 })
+agentDeskSchema.index({ group: 1, readScope: 1, alertsCheckedAt: 1 })
 
 const externalPermitSchema = new Schema({
   _id: String, group: String, owner: String, name: String, wallet: String,
@@ -214,6 +239,8 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const commonsLinks = connection.model('CommonsAccountSession', commonsLinkSchema)
     const communities = connection.model('Community', communitySchema)
     const memberships = connection.model('CommunityMembership', membershipSchema)
+    const organizations = connection.model('Organization', organizationSchema)
+    const organizationInvites = connection.model('OrganizationInvite', organizationInviteSchema)
     const communityInvites = connection.model('CommunityInvite', communityInviteSchema)
     const messages = connection.model('CommunityMessage', conversationSchema)
     const commerceMandates = connection.model('CommerceMandate', commerceMandateSchema)
@@ -225,12 +252,12 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     await Promise.all([
       markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
       presences.init(), homes.init(), recommendations.init(), transactions.init(), sessions.init(), commonsLinks.init(),
-      communities.init(), memberships.init(), communityInvites.init(), messages.init(),
+      communities.init(), memberships.init(), communityInvites.init(), messages.init(), organizations.init(), organizationInvites.init(),
       commerceMandates.init(), commerceRounds.init(), commerceOrders.init(), agentDesks.init(), externalPermits.init(), commerceBudgets.init()
     ])
     return {
       markets, reports, signerLocks, usage, profiles, presences, homes, recommendations, transactions,
-      sessions, commonsLinks, communities, memberships, communityInvites, messages,
+      sessions, commonsLinks, communities, memberships, communityInvites, messages, organizations, organizationInvites,
       commerceMandates, commerceRounds, commerceOrders, agentDesks, externalPermits, commerceBudgets,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()

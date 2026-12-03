@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import { createAgentDesk } from '../src/agent-desk.mjs'
+import { purchaseDraft } from '../src/market-agent-tools.mjs'
 import { connectStore } from '../src/store.mjs'
 
 test('an admitted chat waits for model capacity and completes once under the linked account', async () => {
@@ -21,26 +22,37 @@ test('an admitted chat waits for model capacity and completes once under the lin
       personal: {
         client: () => ({}),
         selectAgent: async () => ({ id: agent, name: 'Buyer' }),
-        async run(auth, requestedAgent) {
+        async stream(auth, requestedAgent, messages, options, onEvent) {
           assert.equal(auth, authorization)
           assert.equal(requestedAgent, agent)
           if (++runs === 1) throw Object.assign(new Error('Run slots in use'), {
             statusCode: 429, retryAfterMs: 15000, reason: 'concurrency'
           })
-          return {
-            text: JSON.stringify({ reply: 'I queued the paid workload.', work: { order: 'paid-order' } }),
-            session: 'run-session'
+          assert.equal(messages.at(-1).content, 'Use my purchased unit.')
+          assert.ok(options.tools.some(tool => tool.name === 'queue_paid_work'))
+          const order = 'a'.repeat(32)
+          const requestId = randomUUID()
+          const submit = async (request, result) => {
+            assert.equal(request, requestId)
+            assert.deepEqual(result, { order, status: 'queued' })
           }
+          const event = { type: 'cli_tool_request', requestId, tool: 'queue_paid_work', args: { order } }
+          await onEvent(event, submit)
+          await onEvent(event, submit)
+          const inProgress = await desk.progress(actor.id, agent, turnId)
+          assert.equal(inProgress.pending.tools[0].status, 'done')
+          assert.equal((await desk.progress('owner-two', agent, turnId)).pending, null)
+          return { text: JSON.stringify({ order, status: 'queued' }), session: 'run-session' }
         }
       },
       commerce: {
         context: async owner => {
           assert.equal(owner.id, actor.id)
-          return { products: [], mandates: [], orders: [] }
+          return { products: [], mandates: [], orders: [{ id: 'a'.repeat(32), state: 'paid', remaining: 1, amount: 40000 }] }
         },
         async queueWork(owner, proposal) {
           assert.equal(owner.id, actor.id)
-          assert.equal(proposal.order, 'paid-order')
+          assert.equal(proposal.order, 'a'.repeat(32))
           work++
           return proposal.order
         }
@@ -74,10 +86,68 @@ test('an admitted chat waits for model capacity and completes once under the lin
     const completed = await desk.resume(actor.id, agent, authorization, actor, turnId)
     assert.equal(completed.pending, null)
     assert.deepEqual(completed.messages.map(item => item.role), ['user', 'assistant'])
-    assert.equal(completed.messages[1].queued, 'paid-order')
+    assert.equal(completed.messages[1].queued, 'a'.repeat(32))
+    assert.equal(completed.messages[1].text, 'Workload queued from your paid order.')
     assert.equal((await desk.open(actor.id, agent, authorization)).messages.length, 2)
     assert.equal(runs, 2)
     assert.equal(work, 1)
+  } finally {
+    await store.close()
+    await mongo.stop()
+  }
+})
+
+const router = { id: 'inference', name: 'CommonRouter', unit: 'model credit', listPrice: 40000, maxQuantity: 12 }
+
+test('delegated quantity uses live limits and never exceeds a decimal USDC budget', () => {
+  assert.deepEqual(purchaseDraft(router, 22000, { budget: '2' }), {
+    service: 'inference', supplier: 'CommonRouter', unit: 'model credit', quantity: 12, ceiling: 40000,
+    budget: 2000000, assumedBudget: false, instruction: ''
+  })
+  assert.equal(purchaseDraft(router, 22000, {}).quantity, 2)
+  assert.equal(purchaseDraft(router, 22000, { budget: '0.075', quantity: 3 }).ceiling, 25000)
+  assert.equal(purchaseDraft(router, 22000, { budget: '0.051' }).quantity, 1)
+  assert.match(purchaseDraft(router, 22000, { budget: '2', quantity: 50 }).error, /between 1 and 12/)
+  assert.match(purchaseDraft(router, 22000, { budget: '0.011' }).error, /price range/)
+})
+
+test('chat persists a real destination and a reviewable draft with a stable reference', async () => {
+  const mongo = await MongoMemoryServer.create({ binary: { version: '8.0.14' } })
+  const store = await connectStore({ uri: mongo.getUri(), dbName: 'agent_desk_actions_test' })
+  try {
+    const responses = [
+      { tool: 'visit_place', args: { place: 'market' } },
+      { tool: 'draft_mandate', args: { service: 'inference', budget: '2' } },
+      { tool: 'review_purchase', args: { kind: 'proposal' } },
+      { tool: 'visit_place', args: { place: '__proto__' } }
+    ]
+    const desk = createAgentDesk({ store, group: 'market-test',
+      fail: (message, statusCode) => { throw Object.assign(new Error(message), { statusCode }) },
+      personal: { client: () => ({}), selectAgent: async () => ({ id: 'agent', name: 'Scout' }),
+        run: async () => ({ text: JSON.stringify({ reply: 'Doing that now.', actions: [responses.shift()] }) }) },
+      commerce: { context: async () => ({ products: [router], mandates: [], orders: [] }), purchaseFloor: () => 22000 }
+    })
+    const send = text => desk.chat('owner', 'agent', 'test-key', { text }, null)
+    const walked = await send('Walk to the supplier quater')
+    assert.equal(walked.location, 'market')
+    assert.deepEqual(walked.messages[1].tools[0].scene, { kind: 'walk', from: 'home', to: 'market' })
+    const drafted = await send('Pick the right amount of CommonRouter credits for 2 USDC')
+    assert.equal(drafted.messages[1].proposal.quantity, 12)
+    assert.equal(drafted.messages[1].proposal.ceiling, 40000)
+    assert.match(drafted.messages[1].text, /0\.48 USDC/)
+    const review = await send('Show it to me')
+    assert.deepEqual(review.messages[1].tools[0].refs, [{ kind: 'proposal', id: drafted.messages[1].turn, label: 'Review proposal' }])
+    const unknown = await send('Walk to an unavailable landmark')
+    assert.equal(unknown.messages[1].tools[0].status, 'failed')
+    assert.equal((await desk.open('owner', 'agent', 'test-key')).location, 'market')
+    const newChat = await desk.newConversation('owner', 'agent', 'test-key')
+    assert.notEqual(newChat.id, 'default')
+    assert.deepEqual((await desk.open('owner', 'agent', 'test-key', newChat.id)).messages, [])
+    assert.equal((await desk.open('owner', 'agent', 'test-key', newChat.id)).location, 'market')
+    assert.equal((await desk.conversations('owner', 'agent', 'test-key')).length, 2)
+    assert.equal((await desk.editConversation('owner', 'agent', 'test-key', newChat.id, { title: 'Research first' })).title, 'Research first')
+    assert.equal((await desk.editConversation('owner', 'agent', 'test-key', newChat.id, { archived: true })).archived, true)
+    await assert.rejects(desk.open('owner-two', 'agent', 'test-key', newChat.id), { statusCode: 404 })
   } finally {
     await store.close()
     await mongo.stop()

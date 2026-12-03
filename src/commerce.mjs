@@ -7,6 +7,7 @@ import { baseSepoliaUSDC, createCheckout } from './checkout.mjs'
 const key = () => randomBytes(16).toString('hex')
 const limit = 6
 const grantHours = 12
+const maxMandateQuantity = 12
 const same = (a, b) => a?.toLowerCase() === b?.toLowerCase()
 const units = (value, low, high) => Number.isSafeInteger(value) && value >= low && value <= high
 const productCatalog = [
@@ -18,6 +19,16 @@ function parseDecision(text) {
   const first = text.indexOf('{')
   const last = text.lastIndexOf('}')
   try { return JSON.parse(text.slice(first, last + 1)) ?? {} } catch { return {} }
+}
+
+function quotedPrice(decision, minimum, maximum, tiers) {
+  const value = decision.price
+  let amount = typeof value === 'string' && /^\d{1,15}$/.test(value) ? Number(value) : value
+  if ((!Number.isInteger(amount) || amount < 1) && /^0\.\d{1,6}$/.test(String(value))) {
+    amount = Number(String(value).split('.')[1].padEnd(6, '0'))
+  }
+  if (units(amount, minimum, maximum)) return amount
+  return typeof decision.tier === 'string' && Object.hasOwn(tiers, decision.tier) ? tiers[decision.tier] : null
 }
 
 export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver,
@@ -33,14 +44,17 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       && (product.id === 'compute' ? env.COMMONS_COMPUTE_AGENT_ID : env.COMMON_ROUTER_URL)
       ? [{ ...product, payTo, supplierAgent }] : []
   })
-  const catalog = () => suppliers.map(({ id, name, unit, listPrice, payTo }) => ({ id, name, unit, listPrice, payTo }))
+  const catalog = () => suppliers.map(({ id, name, unit, listPrice, payTo }) => ({
+    id, name, unit, listPrice, maxQuantity: maxMandateQuantity, payTo
+  }))
   const operator = 'Bearer ' + env.AGENT_COMMONS_API_KEY
   const balance = readBalance ?? (address => fundsClient.readContract({
     address: baseSepoliaUSDC.asset, abi: erc20Abi, functionName: 'balanceOf', args: [address]
   }))
   const walletPath = agent => '/v1/wallets/agent/' + agent
   const viewMandate = row => ({ id: row._id, service: row.product, quantity: row.quantity, ceiling: row.ceiling, agent: row.name,
-    instruction: row.instruction, automatic: row.automatic, status: row.status, round: row.round, expires: row.expires, external: row.external })
+    instruction: row.instruction, automatic: row.automatic, status: row.status, round: row.round, expires: row.expires, external: row.external,
+    sourceTurn: row.sourceTurn })
   const viewOrder = row => ({ ...checkout.receipt(row), price: row.price, round: row.round, state: row.state,
     expires: row.expires, remaining: row.state === 'paid' ? row.quantity - (row.redeemed ?? 0) : 0,
     delivery: row.delivery, result: row.result, external: row.external,
@@ -82,20 +96,25 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const external = input.external === true && await store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
     if (input.external === true && !external) fail('Connect an external agent wallet first.', 409)
     if (!actor.agent && !external) fail('Choose a buying agent first.', 409)
-    if (!units(input.quantity, 1, 12) || !units(input.ceiling, product.floor, product.listPrice)
+    if (!units(input.quantity, 1, maxMandateQuantity) || !units(input.ceiling, product.floor, product.listPrice)
       || typeof input.automatic !== 'boolean') fail('Choose a quantity and a valid per-unit USDC cap.', 400)
     const wallet = external ? { address: external.wallet } : (await wallets(actor)).find(item => item.id === input.wallet)
     if (!wallet) fail('Choose a Base Sepolia wallet controlled by this agent.', 400)
     const expires = new Date(Date.now() + grantHours * 3600000)
     const id = key()
+    const sourceTurn = typeof input.sourceTurn === 'string' && /^[0-9a-f-]{36}$/i.test(input.sourceTurn) ? input.sourceTurn : null
     const row = {
       _id: id, group, owner: actor.id, agent: external ? null : actor.agent, name: external ? external.name : actor.name || 'Member agent', link: actor.link,
       product: product.id, quantity: input.quantity, ceiling: input.ceiling, walletId: wallet.id, payer: wallet.address,
       runtime: 'common-market:' + id, external: Boolean(external), automatic: input.automatic && !external,
       instruction: typeof input.instruction === 'string' ? input.instruction.trim().slice(0, 600) : '',
-      expires, status: 'open', createdAt: new Date()
+      expires, status: 'open', createdAt: new Date(), ...(sourceTurn && { sourceTurn })
     }
     return withMarketLock(store, 'mandate:' + group + ':' + actor.id + ':' + product.id, 'Your buying mandate is being updated.', async () => {
+      if (sourceTurn) {
+        const prior = await store.commerceMandates.findOne({ group, owner: actor.id, product: product.id, sourceTurn }).lean()
+        if (prior) return viewMandate(prior)
+      }
       await store.commerceMandates.updateMany({ group, owner: actor.id, product: product.id, status: 'open', expires: { $lte: new Date() } },
         { $set: { status: 'expired' } })
       if (await store.commerceMandates.exists({ group, owner: actor.id, product: product.id,
@@ -256,6 +275,15 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     return parseDecision(result.text)
   }
 
+  async function priceDecision(agent, instruction, information, minimum, maximum, fallback) {
+    const tiers = { lower: minimum, middle: Math.round((minimum + maximum) / 2), upper: maximum }
+    const decision = await decide(agent, operator, instruction + ' Select one of the permitted tiers and return {"tier":"lower"|"middle"|"upper"}.',
+      { ...information, tiers })
+    const chosen = quotedPrice(decision, minimum, maximum, tiers)
+    return { value: chosen ?? tiers[fallback], fromPolicy: chosen === null }
+  }
+  const pricingNote = quote => quote.fromPolicy ? ' · Authorized pricing rule' : ''
+
   async function start(product) {
     const available = await store.commerceMandates.find({ group, product: product.id, status: 'open',
       expires: { $gt: new Date(Date.now() + 240000) } }).sort({ createdAt: 1 }).limit(30).lean()
@@ -303,31 +331,32 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         await event(round, { step: 'quote', quantity: demand.totalQuantity }, { role: 'personal', title: 'Buying agents pooled demand',
           text: demand.buyerCount + ' buyers requested ' + demand.totalQuantity + ' ' + product.unit + ' units.', from: 'market', to: 'forum' })
       } else if (round.step === 'quote') {
-        const decision = await decide(product.supplierAgent, operator,
-          'Make an opening quote. Return {"price": integer}. Stay within your authorized price band.',
-          { ...demand, minimum: Math.max(product.floor, Math.ceil(product.listPrice * 0.82)), maximum: product.listPrice })
         const minimum = Math.max(product.floor, Math.ceil(product.listPrice * 0.82))
-        if (!units(decision.price, minimum, product.listPrice)) fail('The supplier agent did not quote within its authorized band.', 409)
-        await event(round, { step: 'counter', initialPrice: decision.price }, { role: 'supplier', title: product.name + ' submitted an opening offer',
-          text: usd(decision.price) + ' per ' + product.unit, from: product.id, to: 'forum' })
+        const quote = await priceDecision(product.supplierAgent, 'Make an opening quote.', demand, minimum, product.listPrice, 'upper')
+        await event(round, { step: 'counter', initialPrice: quote.value }, { role: 'supplier', title: product.name + ' submitted an opening offer',
+          text: usd(quote.value) + ' per ' + product.unit + pricingNote(quote), from: product.id, to: 'forum' })
       } else if (round.step === 'counter') {
         const maximum = Math.min(Math.floor(round.initialPrice * .95), ...active.map(item => item.ceiling))
-        const counter = await decide(env.COMMONS_BARGAINING_AGENT_ID, operator,
-          'Counter with a lower price between the minimum and maximum values. Return {"price": integer}.',
-          { ...demand, openingPrice: round.initialPrice, minimum: product.floor, maximum })
-        if (!units(counter.price, product.floor, maximum)) fail('The bargaining agent did not return a usable counteroffer.', 409)
-        await event(round, { step: 'response', counter: counter.price }, { role: 'bargaining', title: 'Bargaining agent countered',
-          text: usd(counter.price) + ' per ' + product.unit, from: 'forum', to: product.id })
+        if (maximum < product.floor) {
+          await finish(round, 'No qualifying counteroffer', 'The buyer caps and supplier price range did not overlap.')
+          return { service: product.id, state: 'no-deal' }
+        }
+        const counter = await priceDecision(env.COMMONS_BARGAINING_AGENT_ID, 'Counter with a lower price.',
+          { ...demand, openingPrice: round.initialPrice }, product.floor, maximum, 'lower')
+        await event(round, { step: 'response', counter: counter.value }, { role: 'bargaining', title: 'Bargaining agent countered',
+          text: usd(counter.value) + ' per ' + product.unit + pricingNote(counter), from: 'forum', to: product.id })
       } else if (round.step === 'response') {
         const volumeFloor = Math.max(product.floor, Math.ceil(product.listPrice * (demand.totalQuantity >= 6 ? 0.62 : 0.72)))
         const lower = Math.max(round.counter, volumeFloor)
         const maximum = Math.floor(round.initialPrice * .95)
-        const quote = await decide(product.supplierAgent, operator,
-          'Respond with the best final price in the permitted range. Return {"price": integer}.',
-          { ...demand, counter: round.counter, minimum: lower, maximum })
-        if (!units(quote.price, lower, maximum)) fail('The supplier did not return an eligible final price.', 409)
-        await event(round, { step: 'decide', cursor: 0, price: quote.price }, { role: 'supplier', title: product.name + ' offered a volume discount',
-          text: usd(quote.price) + ' per ' + product.unit + ' · ' + usd(round.initialPrice - quote.price) + ' below the opening offer',
+        if (lower > maximum) {
+          await finish(round, 'No qualifying supplier offer', 'The group did not qualify for a permitted discount.')
+          return { service: product.id, state: 'no-deal' }
+        }
+        const quote = await priceDecision(product.supplierAgent, 'Respond with the best final price in the permitted range.',
+          { ...demand, counter: round.counter }, lower, maximum, 'upper')
+        await event(round, { step: 'decide', cursor: 0, price: quote.value }, { role: 'supplier', title: product.name + ' offered a volume discount',
+          text: usd(quote.value) + ' per ' + product.unit + ' · ' + usd(round.initialPrice - quote.value) + ' below the opening offer' + pricingNote(quote),
           from: product.id, to: 'forum' })
       } else if (round.step === 'decide') {
         const row = active.find(item => !round.decisions.some(decision => decision.id === item._id))
@@ -382,7 +411,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   async function payOrder(row, order) {
     if (!order) fail('The agent’s order is unavailable.', 409)
     return withMarketLock(store, 'commerce-pay:' + order._id, 'This payment is in progress.', async () => {
-      const current = await store.commerceMandates.findOne({ _id: row._id, group, status: 'ordered', expires: { $gt: new Date() } }).lean()
+      const current = await store.commerceMandates.findOne({ _id: row._id, group,
+        status: { $in: ['ordered', 'payment-review'] }, expires: { $gt: new Date() } }).lean()
       if (!current || !current.grant) fail('This buying mandate is no longer authorized.', 409)
       order = await store.commerceOrders.findById(order._id).lean()
       if (order.state === 'waiting' && order.expires > new Date()) {
@@ -412,16 +442,19 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
 
   async function approve(actor, id) {
     const order = await store.commerceOrders.findOne({ _id: id, owner: actor.id, group }).lean()
-    if (!order || order.expires <= new Date()) fail('This order is no longer available.', 409)
+    if (!order) fail('This order is no longer available.', 409)
     if (order.state === 'paid') return viewOrder(order)
-    const row = await store.commerceMandates.findOne({ _id: order.mandate, status: 'ordered', expires: { $gt: new Date() } }).lean()
+    if (['settling', 'uncertain'].includes(order.state)) return viewOrder(await checkout.reconcile(order))
+    if (order.expires <= new Date()) fail('This order is no longer available.', 409)
+    const row = await store.commerceMandates.findOne({ _id: order.mandate,
+      status: { $in: ['ordered', 'payment-review'] }, expires: { $gt: new Date() } }).lean()
     if (!row) fail('This buying mandate is no longer active.', 409)
     if (row.external) fail('Pay this order using the connected external agent wallet.', 409)
     await withMarketLock(store, 'commerce-approve:' + id, 'This approval is already in progress.', async () => {
       const current = await store.commerceMandates.findById(row._id).lean()
-      if (!current.grant && current.status === 'ordered') {
+      if (!current.grant && ['ordered', 'payment-review'].includes(current.status)) {
         const grant = await grantFor(current, productFor(current.product), order.amount)
-        await store.commerceMandates.updateOne({ _id: current._id, status: 'ordered' }, { $set: { grant } })
+        await store.commerceMandates.updateOne({ _id: current._id, status: current.status }, { $set: { grant } })
       }
     })
     return payOrder(row, order)
@@ -484,7 +517,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     }
   }
 
-  return { catalog, context, state, mandate, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
+  return { catalog, purchaseFloor: id => productFor(id).floor, context, state, mandate, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
     externalKey, externalActor, externalState, respondExternal, disableExternal, queueWork,
     async tick({ scheduled = false } = {}) {
       const work = await runQueuedWork()

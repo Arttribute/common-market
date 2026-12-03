@@ -56,6 +56,13 @@ export const storefrontPlots = [
   { x: 530, y: 1204, road: lower, width: 51, depth: 24, height: 54, size: .83, gate: 'storefrontSouth', kind: 'kiosk' }
 ]
 
+export function storefrontsFor(area) {
+  const sites = [...storefrontPlots, ...supplierPlots.slice(0, 2)]
+  if (area === 'east') return sites.filter(plot => plot.x > 900)
+  if (area === 'west') return storefrontPlots.filter(plot => plot.x < 900)
+  return sites
+}
+
 const roofStyles = ['cottage', 'tilehouse', 'stonehouse', 'glasshouse', 'cottage']
 const roofs = ['#dcb965', '#5f6f7e', '#ccae69', '#a06d46', '#b8733f']
 const blocks = [170, 290, 410, 530, 650, 1150, 1270, 1390, 1510, 1630]

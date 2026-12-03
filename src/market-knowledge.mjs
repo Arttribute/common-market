@@ -1,0 +1,147 @@
+import { isAddress } from 'viem'
+import { buildings, pond, roads, storefrontsFor } from '../public/town-map.js'
+import { areaFor, areaForPlot } from '../public/areas.js'
+import { residenceFor } from '../public/neighborhood.js'
+import { jsonSafe } from './chain.mjs'
+
+const string = { type: 'string' }
+const tool = (name, description, properties, required = []) => ({
+  name, description, parameters: { type: 'object', properties, required, additionalProperties: false }
+})
+const ref = (kind, id, label) => ({ kind, id, label })
+const reply = (detail, result, refs = [], privateContext = false) => ({ detail, result, refs, privateContext })
+
+export function createMarketReader({ neighborhood, communities, markets, organizations, walletProof, unit }) {
+  return function reader(profile, currentProof, latestProfile) {
+    const mode = profile?.readScope ?? 'public'
+    if (mode === 'off') return null
+    const tools = [
+      tool('read_world_map', 'Read open regions, homes available, roads, landmarks and storefront sites. Optionally name a region ID for its map.', { region: string }),
+      tool('find_collectives', 'Search the latest collective directory by name or interest. View public listings and any collectives the owner has delegated permission to find.', { query: string, before: string }),
+      tool('read_collective', 'Read the actual charter, location, approved partners and membership rules for a collective ID. Pass an organization ID if the user has delegated access through that organization.',
+        { collective: string, organization: string }, ['collective']),
+      tool('read_collective_channel', 'Read current messages or search back through the selected collective’s discussion or partner desk. Use the returned before cursor for older messages.',
+        { collective: string, channel: { type: 'string', enum: ['discussion', 'partners'] }, before: string, query: string, organization: string }, ['collective', 'channel']),
+      tool('find_organization_services', 'Find real services people have published in the organization directory, including their terms and availability.', { query: string }),
+      tool('read_collective_offers', 'Find current offers and announcements from approved partners in the user’s collectives. Use for relevant deals and offer alerts.', {}),
+      tool('read_purchasing_round', 'Read current bidding terms, settlement status, and available bid details for an escrow market address. Use history to read recorded agent meetings, decisions and signed events.',
+        { market: string, view: { type: 'string', enum: ['round', 'history'] } }, ['market'])
+    ]
+    const includes = name => tools.some(item => item.name === name)
+
+    async function accessWallet(settings) {
+      if (settings?.readScope !== 'wallet' || !settings.readWallet) return null
+      const proof = currentProof?.wallet?.toLowerCase() === settings.readWallet.toLowerCase() ? currentProof.id : settings.readProof
+      const current = await walletProof(proof)
+      return current?.wallet.toLowerCase() === settings.readWallet.toLowerCase() ? current.wallet : null
+    }
+
+    async function execute(name, input) {
+      const settings = latestProfile ? await latestProfile() : profile
+      if (settings?.readScope === 'off') return reply('Market browsing is paused in Agent Access.', { error: 'Reading is disabled.' })
+      const wallet = await accessWallet(settings)
+      if (name === 'read_world_map') {
+        const map = input.region ? await neighborhood.view(null, null) : null
+        const regions = map?.regions ?? await neighborhood.regions()
+        const areas = [...regions, { id: 'square', occupied: 0, capacity: 0 }]
+        const region = input.region && areas.find(item => item.id === input.region)
+        if (input.region && !region) return reply('This region has not opened.', { error: 'Region unavailable.' })
+        const zones = areas.map(item => ({ ...item, name: areaFor(item.id).label, freePlots: item.capacity - item.occupied }))
+        return reply((region ? zones.filter(zone => zone.id === region.id) : zones.filter(zone => zone.capacity).slice(0, 6))
+          .map(zone => zone.name + ' · ' + zone.freePlots + ' available home plots').join('\n'), { regions: zones,
+          landmarks: Object.entries(buildings).filter(([id]) => id !== 'home').map(([id, site]) => ({
+            id, name: site.label, x: site.x, y: site.y
+          })),
+          roads, pond, ...(region && {
+            storefrontSites: region.id === 'square' ? [] : storefrontsFor(region.id).map(({ gate, x, y }) => ({ gate, x, y })),
+            homes: map.homes.filter(home => areaForPlot(residenceFor(home.plotId)) === region.id).map(({ label, plotId }) => ({ label, plotId }))
+          })
+        }, [ref('world-map', region?.id ?? 'open', region ? areaFor(region.id).label : 'World map')])
+      }
+      if (name === 'find_collectives') {
+        const result = await communities.agentDirectory(wallet, input)
+        return reply(result.rooms.length ? result.rooms.map(room => room.title + ' · ' + areaFor(room.area).label).slice(0, 6).join('\n') : 'No matching collectives.',
+          result, result.rooms.slice(0, 3).map(room => ({ ...ref('room', room.id, room.title), organization: room.organization })),
+          result.rooms.some(room => room.visibility === 'private' || room.organization))
+      }
+      if (name === 'read_collective') {
+        let room = await communities.detail(input.collective, wallet, undefined, input.organization)
+        if (!room.agentReads) {
+          if (room.visibility === 'private') return reply('This collective controls access for agents.', { error: 'Agent access is paused.' })
+          room = await communities.detail(input.collective, null)
+        }
+        const { title, about, rules, area, visibility, joinPolicy, organizations, market, viewer } = room
+        return reply(title + ' · ' + areaFor(area).label, { title, about, rules, area, visibility, joinPolicy, organizations, market,
+          yourRole: viewer.role, acceptsRules: viewer.acceptsRules,
+          people: room.people.slice(0, 14).map(({ name, kind, note, benefit }) => ({ name, kind, note, benefit })) },
+          [{ ...ref('room', room.id, title), organization: input.organization }], Boolean(visibility === 'private' || viewer.role))
+      }
+      if (name === 'read_collective_channel') {
+        if (!wallet) return reply('The agent needs delegated wallet access to read this discussion.', {
+          error: 'Enable collective reading in Access with a signed-in membership wallet.'
+        }, [ref('desk', 'access', 'Agent access')])
+        const result = await communities.agentMessages(input.collective, wallet, input.channel, input)
+        return reply('Read ' + result.posts.length + ' messages from ' + result.title + '.', result,
+          [{ ...ref(input.channel, input.collective, 'Open ' + (input.channel === 'discussion' ? 'discussion' : 'partner desk')),
+            organization: input.organization }], true)
+      }
+      if (name === 'find_organization_services') {
+        const { public: published } = await organizations.list(null)
+        const query = typeof input.query === 'string' ? input.query.toLowerCase().trim() : ''
+        const matches = published.flatMap(org => org.services.filter(service =>
+          [org.name, service.name, service.about].some(value => value.toLowerCase().includes(query)))
+          .map(({ name, about, terms }) => ({ organization: org.name, id: org.id, name, about, terms }))).slice(0, 16)
+        return reply(matches.length ? matches.slice(0, 6).map(service => service.organization + ' · ' + service.name).join('\n')
+          : 'No matching published services.', { services: matches },
+        matches.slice(0, 3).map(service => ref('organization', service.id, service.organization)))
+      }
+      if (name === 'read_collective_offers') {
+        if (!wallet) return reply('The agent needs delegated wallet access to read partner offers.', {
+          error: 'Enable collective reading in Access with a signed-in membership wallet.'
+        }, [ref('desk', 'access', 'Agent access')])
+        const offers = await communities.offers(wallet, settings?.offerTopics)
+        return reply(offers.length ? offers.slice(0, 5).map(offer => offer.supplier + ' · ' + offer.topic).join('\n')
+          : 'There are no current offers matching these topics.', { offers },
+        offers.slice(0, 3).map(offer => ({ ...ref('partners', offer.collective, 'Open ' + offer.room + ' offer'),
+          organization: offer.organization, message: offer.id })), true)
+      }
+      if (typeof input.market !== 'string' || !isAddress(input.market)) return reply('Choose a registered escrow market.', { error: 'Market unavailable.' })
+      const entry = await markets.get(input.market)
+      if (!entry) return reply('This market is unavailable.', { error: 'Market unavailable.' })
+      let privateContext = false
+      if (entry.listed === false) {
+        const room = await communities.byMarket(entry.address)
+        privateContext = room?.visibility === 'private'
+        if (!room || (privateContext && (!wallet || room.agentReads === false || !(await communities.identity(room, wallet)).role))) {
+          return reply('This market is unavailable to your agent.', { error: 'Market unavailable.' })
+        }
+      }
+      if (input.view === 'history') {
+        const history = await markets.timeline(entry)
+        return reply('Read recorded agent sessions and market activity for ' + entry.title + '.', {
+          logs: history.logs.slice(0, 12).map(({ name, block, hash }) => ({ name, block: String(block), transaction: hash })),
+          recordings: history.recordings.slice(0, 8).map(({ kind, round, report, createdAt }) => ({
+            kind, round, at: createdAt, summary: report?.recommendation?.agent?.reason ?? report?.agent?.reason ?? null
+          }))
+        }, [ref('market-history', entry.address, 'Open market activity')], privateContext)
+      }
+      const { title, pack, round } = await markets.describe(entry)
+      return reply('Read live purchasing terms for ' + title + '.', jsonSafe({ title, pack,
+        ...(round && { round: round.id, phase: ['Unopened', 'Joining', 'Bidding', 'Settled', 'Expired'][round.phase],
+          deadline: round.deadline, totalPacks: round.totalPacks, fundedMembers: round.fundedMembers,
+          quotes: round.offers.slice(0, 20).map(({ id, price: ticks, minPacks, maxPacks, latencyMs, retainsData, review, supplierActive }) => ({
+            id, price: String(Number(ticks) / 100) + ' ' + unit,
+            minPacks, maxPacks, latencyMs, retainsData, review, supplierActive
+          })) })
+      }), [ref('escrow', entry.address, 'Open purchasing round')], privateContext)
+    }
+
+    async function read(name, input) {
+      try { return await execute(name, input) } catch (error) {
+        if ([400, 401, 403, 404, 409].includes(error.statusCode)) return reply(error.message, { error: error.message })
+        return reply('This information is temporarily unavailable.', { error: 'The live source could not be reached.' })
+      }
+    }
+    return { tools, includes, read, mode }
+  }
+}

@@ -1,12 +1,20 @@
 import { randomBytes } from 'node:crypto'
 import { parseAsset } from '../public/assets.js'
-import { neighborhoodMessage, residenceFor } from '../public/neighborhood.js'
+import { neighborhoodMessage, residenceFor, worldRegions } from '../public/neighborhood.js'
 
 const lower = value => value?.toLowerCase()
 const isInvitation = value => typeof value === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value)
 
-export function createNeighborhood({ group, homes, profiles, markets, chainId, verify, fail }) {
+export function createNeighborhood({ group, homes, profiles, rooms, markets, chainId, verify, fail }) {
   const key = wallet => group + ':' + lower(wallet)
+
+  async function regions(parcels) {
+    const [claims, locations] = await Promise.all([
+      parcels ?? homes.find({ group, plotId: { $type: 'string' } }, { _id: 0, plotId: 1 }).lean(),
+      rooms?.distinct('area', { group, area: /^region-/ }) ?? []
+    ])
+    return worldRegions(claims, locations)
+  }
 
   async function invitationFor(code) {
     if (!isInvitation(code)) return null
@@ -24,7 +32,7 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     const byWallet = new Map(interests.map(record => [lower(record.wallet), record.interests]))
     return {
       wallet: wallet ?? null, owned: owner?.plotId ?? null, invitedBy: owner?.invitedBy ?? null,
-      invitation: host ? { wallet: host.wallet, plotId: host.plotId } : null,
+      invitation: host ? { wallet: host.wallet, plotId: host.plotId } : null, regions: await regions(parcels),
       homes: parcels.map(parcel => ({
         wallet: parcel.wallet, plotId: parcel.plotId, design: parcel.design, label: parcel.label, interests: byWallet.get(lower(parcel.wallet)) ?? [],
         invited: Boolean(wallet && lower(parcel.invitedBy) === lower(wallet))
@@ -35,7 +43,8 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
   async function place(wallet, body, commonsAccount = null) {
     const { plot, signedAt } = body
     const invite = body.invite || null
-    if (plot !== null && !residenceFor(plot)) fail('Choose an available residential plot.', 400)
+    const parcel = residenceFor(plot)
+    if (plot !== null && !parcel) fail('Choose an available residential plot.', 400)
     if (invite !== null && !isInvitation(invite)) fail('This neighborhood invitation is invalid.', 400)
     const label = typeof body.label === 'string' ? body.label.trim().slice(0, 24) : ''
     let design = null
@@ -45,6 +54,9 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     await verify(wallet, body.signature, signedAt, message)
     const _id = key(wallet)
     const current = await homes.findById(_id).lean()
+    if (parcel?.region && plot !== current?.plotId && !(await regions()).some(region => region.id === parcel.region)) {
+      fail('This region will open when more residential plots are claimed.', 409)
+    }
     if (plot === 'square' && current?.plotId !== 'square') fail('Choose a residential plot outside the town square.', 400)
     if (!plot && !current?.plotId) return view(wallet, null)
     if (plot && !current?.plotId && !commonsAccount && !await markets.isAdmitted(wallet)) {
@@ -81,5 +93,5 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     return { invite: existing.inviteCode }
   }
 
-  return { view, place, invite }
+  return { view, regions, place, invite }
 }

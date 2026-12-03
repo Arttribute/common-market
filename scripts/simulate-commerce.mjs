@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import Fastify from 'fastify'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
-import { createWalletClient, http, publicActions, erc20Abi } from 'viem'
+import { createWalletClient, http, publicActions, erc20Abi, decodeEventLog, isAddressEqual } from 'viem'
 import { generatePrivateKey, mnemonicToAccount, privateKeyToAccount } from 'viem/accounts'
 import { baseSepolia } from 'viem/chains'
 import { x402Client, x402HTTPClient } from '@x402/core/client'
@@ -36,8 +36,8 @@ const byWallet = new Map(payerAccounts.map(account => [account.address.toLowerCa
 const participants = [env.COMMONS_PERSONAL_AGENT_ID, env.COMMONS_TREASURER_AGENT_ID]
 const signer = mnemonicToAccount(mnemonic)
 env.ROUTER_MARKET_SECRET = randomBytes(40).toString('base64url')
-env.ROUTER_PAY_TO = privateKeyToAccount(generatePrivateKey()).address
-env.COMPUTE_PAY_TO = privateKeyToAccount(generatePrivateKey()).address
+env.ROUTER_PAY_TO = live && env.ROUTER_PAY_TO ? env.ROUTER_PAY_TO : privateKeyToAccount(generatePrivateKey()).address
+env.COMPUTE_PAY_TO = live && env.COMPUTE_PAY_TO ? env.COMPUTE_PAY_TO : privateKeyToAccount(generatePrivateKey()).address
 env.ROUTER_INFERENCE_AGENT_ID ||= env.COMMONS_INFERENCE_AGENT_ID
 env.ROUTER_MODELS = 'gpt-5.4-mini,gemini-3.5-flash-lite'
 env.MARKET_X402_FACILITATOR ||= 'https://facilitator.payai.network'
@@ -108,6 +108,7 @@ async function pay(row, order, checkout) {
   const replay = await fetch(endpoint, { headers, signal: AbortSignal.timeout(8000) })
   assert.equal(replay.status, 200)
   assert.equal((await replay.json()).transaction, body.transaction)
+  assert.equal(httpClient.getPaymentSettleResponse(header => replay.headers.get(header)).transaction, body.transaction)
 }
 
 try {
@@ -138,6 +139,7 @@ try {
   resources.push(() => market.close())
   const marks = engine.catalog().filter(item => !productToRun || item.id === productToRun)
   assert.ok(marks.length > 0)
+  const startingBalances = new Map(await Promise.all(marks.map(async product => [product.id, await balance(client, product.payTo)])))
   const records = []
   for (let number = firstRound; number <= rounds; number++) {
     const externalKey = number === 2 ? await engine.externalKey({ id: 'simulation-buyer-1' }, payerAccounts[1].address, 'External simulation agent') : null
@@ -146,6 +148,11 @@ try {
       for (let index = 0; index < participants.length; index++) {
         const id = randomBytes(16).toString('hex')
         const externalBuyer = Boolean(external && index === 1)
+        if (externalBuyer) {
+          await engine.mandate({ id: 'simulation-buyer-' + index }, { service: product.id, quantity: number + 1,
+            ceiling: product.listPrice, automatic: false, external: true, instruction: 'Accept when the service is within the stated cap.' })
+          continue
+        }
         await store.commerceMandates.create({ _id: id, group, owner: 'simulation-buyer-' + index, product: product.id,
           agent: participants[index], name: 'Simulation buyer ' + (index + 1), link: 'simulation-only',
           payer: payerAccounts[index].address, grant: externalBuyer ? undefined : 'simulation-wallet-signer', quantity: number + 1,
@@ -156,7 +163,7 @@ try {
     let completed = false
     let throttles = 0
     for (let step = 0; step < 28; step++) {
-      const results = await engine.tick()
+      const results = await engine.tick({ scheduled: true })
       for (const result of results) {
         if (result.error) console.error('Simulation tick', result.service, result.error)
       }
@@ -169,9 +176,18 @@ try {
       if (external) {
         const state = await engine.externalState(external)
         for (const offer of state.decisions) {
-          const result = await personal.run(operator, participants[1], [{ role: 'user', content:
-            'Act as the external buyer. Accept a group offer only when its unit price is within the owner cap. Answer only ACCEPT or DECLINE. '
-            + JSON.stringify(offer) }])
+          let result
+          for (let attempt = 0; attempt < 5; attempt++) {
+            try {
+              result = await personal.run(operator, participants[1], [{ role: 'user', content:
+                'Act as the external buyer. Accept a group offer only when its unit price is within the owner cap. Answer only ACCEPT or DECLINE. '
+                + JSON.stringify(offer) }], { withoutComputer: true })
+              break
+            } catch (error) {
+              if (error.statusCode !== 429 || attempt === 4) throw error
+              await wait(Math.max(error.retryAfterMs ?? 5000, 5000 * (attempt + 1)))
+            }
+          }
           const accept = /^ACCEPT[.!]?$/i.test(result.text.trim())
           await engine.respondExternal(external, { mandate: offer.mandate, round: offer.round, accept })
         }
@@ -192,12 +208,19 @@ try {
       for (const order of orders) {
         const receipt = await client.waitForTransactionReceipt({ hash: order.transaction })
         assert.equal(receipt.status, 'success')
+        assert.ok(receipt.logs.some(log => {
+          if (!isAddressEqual(log.address, baseSepoliaUSDC.asset)) return false
+          try {
+            const { args } = decodeEventLog({ abi: erc20Abi, eventName: 'Transfer', topics: log.topics, data: log.data })
+            return isAddressEqual(args.from, order.payer) && isAddressEqual(args.to, order.payTo) && args.value === BigInt(order.amount)
+          } catch { return false }
+        }), 'Receipt must show the exact authorized transfer.')
       }
       const order = orders[0]
       const owner = { id: order.owner }
       let service
       try {
-        const input = round.product === 'inference' ? { model: number === 1 ? 'gpt-5.4-mini' : 'gemini-3.5-flash-lite',
+        const input = round.product === 'inference' ? { model: process.env.COMMERCE_SIM_MODEL || 'gpt-5.4-mini',
           prompt: 'In a single sentence, explain why two verified buyers can negotiate a volume discount.' }
           : { operation: 'statistics', prompt: [number, 7, 31, 19].join(',') }
         for (let attempt = 0; attempt < 4; attempt++) {
@@ -218,12 +241,14 @@ try {
       console.log(JSON.stringify(record))
     }
   }
-  for (const product of marks) {
+  for (const product of live ? [] : marks) {
     const received = records.filter(item => item.product === product.id).flatMap(item => item.ordered)
       .reduce((sum, order) => sum + BigInt(order.amount), 0n)
-    assert.equal(await balance(client, product.payTo), received)
+    assert.equal(await balance(client, product.payTo) - startingBalances.get(product.id), received)
   }
-  console.log(JSON.stringify({ verified: records.length, payments: records.flatMap(record => record.ordered).length,
+  const transfers = records.flatMap(record => record.ordered)
+  assert.equal(new Set(transfers.map(item => item.transaction)).size, transfers.length)
+  console.log(JSON.stringify({ verified: records.length, payments: transfers.length,
     rail: live ? 'Base Sepolia Circle USDC' : 'isolated Anvil EIP-3009 with a test token' }))
 } finally {
   for (const cleanup of resources.reverse()) await cleanup()

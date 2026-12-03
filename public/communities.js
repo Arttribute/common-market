@@ -1,4 +1,5 @@
-import { areas } from './areas.js'
+import { areaFor } from './areas.js'
+import { interestOptions } from './interests.js'
 
 const labels = { open: 'Open to join', approval: 'Approval required', invite: 'Invite only',
   owner: 'Owner', moderator: 'Moderator', member: 'Member', organization: 'Organization' }
@@ -6,12 +7,13 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
 export function createCommunityWorkspace(ui, initial) {
   const { node, title, section, card, row, actions, button, badge, field, choice, formDialog, empty,
     api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
-    draftOrganizationOffer } = ui
-  const state = { id: initial.id, access: initial.access, directory: null, room: null, channel: 'discussion',
+    draftOrganizationOffer, regionOptions } = ui
+  const state = { id: initial.id, access: initial.access, organization: initial.organization, directory: null, room: null, channel: 'discussion',
     pane: 'overview', posts: [], error: null, loading: false, draft: '', session: null }
   let directoryRequest
   let roomRequest
   const path = () => '/communities/' + encodeURIComponent(state.id)
+  const scoped = url => state.organization ? url + (url.includes('?') ? '&' : '?') + 'organization=' + encodeURIComponent(state.organization) : url
 
   function route() {
     const url = new URL(location.href)
@@ -19,6 +21,8 @@ export function createCommunityWorkspace(ui, initial) {
     else url.searchParams.delete('room')
     if (state.access) url.searchParams.set('access', state.access)
     else url.searchParams.delete('access')
+    if (state.organization) url.searchParams.set('organization', state.organization)
+    else url.searchParams.delete('organization')
     history.replaceState(null, '', url)
   }
 
@@ -34,7 +38,7 @@ export function createCommunityWorkspace(ui, initial) {
 
   function load() {
     if (!state.id) return loadDirectory()
-    const uri = path() + (state.access ? '?access=' + encodeURIComponent(state.access) : '')
+    const uri = scoped(path() + (state.access ? '?access=' + encodeURIComponent(state.access) : ''))
     const key = [uri, state.pane, state.channel].join('/')
     if (roomRequest?.key === key) return roomRequest.promise
     const request = { key }
@@ -45,7 +49,7 @@ export function createCommunityWorkspace(ui, initial) {
         if (roomRequest !== request) return
         const channel = room.viewer.role === 'organization' ? 'partners' : state.channel
         const { posts } = room.viewer.role && state.pane === 'conversation'
-          ? await api(path() + '/conversations/' + channel) : { posts: [] }
+          ? await api(scoped(path() + '/conversations/' + channel)) : { posts: [] }
         if (roomRequest !== request) return
         const changed = JSON.stringify([room, posts]) !== JSON.stringify([state.room, state.posts]) || state.error
         Object.assign(state, { room, posts, channel, error: null, loading: false })
@@ -61,9 +65,9 @@ export function createCommunityWorkspace(ui, initial) {
     return request.promise
   }
 
-  async function open(id, access = null) {
+  async function open(id, access = null, organization = null) {
     roomRequest = null
-    Object.assign(state, { id, access, room: null, posts: [], loading: Boolean(id), error: null,
+    Object.assign(state, { id, access, organization, room: null, posts: [], loading: Boolean(id), error: null,
       pane: 'overview', channel: 'discussion', draft: '' })
     route()
     activate()
@@ -78,7 +82,7 @@ export function createCommunityWorkspace(ui, initial) {
   }
 
   async function update(url, body) {
-    const result = await api(url, { body })
+    const result = await api(scoped(url), { body })
     roomRequest = null
     await Promise.all([load(), loadDirectory()])
     return result
@@ -86,6 +90,9 @@ export function createCommunityWorkspace(ui, initial) {
 
   function settings(room) {
     const toggle = field('Accept organization applications', 'organizations', { type: 'checkbox', checked: room?.organizations ?? true })
+    const sharing = field('Allow members to delegate discussion reading to their agents', 'agentReads', {
+      type: 'checkbox', checked: room?.agentReads ?? true
+    })
     const visibility = choice('Visibility', 'visibility', [['public', 'Public'], ['private', 'Private']], room?.visibility ?? 'public')
     if (room) visibility.querySelector('select').disabled = true
     const enrollment = choice('Joining rule', 'joinPolicy', [['open', 'Open to join'], ['approval', 'Moderator approval'],
@@ -93,13 +100,15 @@ export function createCommunityWorkspace(ui, initial) {
     formDialog(room ? 'Edit collective' : 'Create a collective', [
       field('Collective name', 'title', { required: true, minlength: 3, maxlength: 64, value: room?.title ?? '' }),
       field('Description', 'about', { maxlength: 500, value: room?.about ?? '' }), visibility, enrollment,
-      choice('District', 'area', [areas.west, areas.east].map(area => [area.id, area.label]),
-        room?.area ?? (district() === 'west' ? 'west' : 'east')),
+      choice('District', 'area', regionOptions().map(area => [area.id, areaFor(area.id).label]),
+        room?.area ?? (district() === 'square' ? 'east' : district())),
       node('label', {}, 'Charter', node('textarea', { name: 'rules', rows: 4, minlength: 12, maxlength: 3000, required: true }, room?.rules ?? '')),
       toggle,
+      sharing,
       node('small', {}, 'Private collectives require a link to preview the charter. Membership is required to read conversations.')
     ], room ? 'Save rules' : 'Create collective', async data => {
-      const body = { ...Object.fromEntries(data), visibility: room?.visibility ?? data.get('visibility'), organizations: data.has('organizations') }
+      const body = { ...Object.fromEntries(data), visibility: room?.visibility ?? data.get('visibility'),
+        organizations: data.has('organizations'), agentReads: data.has('agentReads') }
       if (room) { await update(path() + '/settings', body); notify('Collective rules saved.'); return }
       const created = await api('/communities', { body })
       await loadDirectory()
@@ -119,15 +128,17 @@ export function createCommunityWorkspace(ui, initial) {
   function join(room, kind) {
     const organization = kind === 'organization'
     const review = organization || room.joinPolicy === 'approval'
+    const profile = organization && (room.viewer.organization ?? state.directory?.joined.find(item => item.organization)?.organization)
     formDialog(organization ? 'Apply as an organization' : review ? 'Request membership' : 'Join collective', [
-      field(organization ? 'Organization name' : 'Display name', 'name', { required: true, maxlength: organization ? 64 : 40 }),
+      field(organization ? 'Organization name' : 'Display name', 'name', { required: true, maxlength: organization ? 64 : 40,
+        value: profile?.name, readonly: Boolean(room.viewer.organization) }),
       node('label', {}, organization ? 'Services you can provide' : 'An optional note for moderators',
-        node('textarea', { name: 'note', rows: 2, required: organization, minlength: organization ? 12 : undefined, maxlength: organization ? 450 : 300 })),
+        node('textarea', { name: 'note', rows: 2, required: organization, minlength: organization ? 12 : undefined, maxlength: organization ? 450 : 300 }, (profile?.services ?? profile?.about)?.slice(0, 450))),
       organization && node('label', {}, 'Benefit for this collective', node('textarea', { name: 'benefit', rows: 3, required: true, minlength: 12, maxlength: 450 })),
       field('I accept the collective charter', 'accepted', { type: 'checkbox', required: true })
     ], review ? 'Send application' : 'Join collective', async data => {
       await update(path() + (organization ? '/organizations' : '/join'), {
-        ...Object.fromEntries(data), rulesVersion: room.rulesVersion, invite: state.access
+        ...Object.fromEntries(data), rulesVersion: room.rulesVersion, invite: state.access, organization: state.organization
       })
       notify(review ? 'Your request is with the moderators.' : 'You joined ' + room.title + '.')
     })
@@ -161,7 +172,7 @@ export function createCommunityWorkspace(ui, initial) {
   }
 
   function decision(member, action) {
-    return update(path() + '/members/' + member.wallet, { decision: action })
+    return update(path() + '/members/' + member.wallet, { decision: action, organization: member.organization })
   }
 
   function conversations(room) {
@@ -171,12 +182,15 @@ export function createCommunityWorkspace(ui, initial) {
     field.addEventListener('input', () => { state.draft = field.value })
     const submit = node('button', { type: 'submit', class: 'button primary' }, 'Post message')
     const feedback = node('small', { role: 'status' })
-    const form = node('form', { class: 'form community-compose' }, field, submit, feedback)
+    const format = organization && choice('Post as', 'topic', [
+      ['', 'Message'], ...interestOptions.map(topic => [topic.toLowerCase(), 'Offer · ' + topic])
+    ])
+    const form = node('form', { class: 'form community-compose' }, format, field, submit, feedback)
     form.addEventListener('submit', async event => {
       event.preventDefault()
       submit.disabled = true
       try {
-        await api(path() + '/conversations/' + state.channel, { body: { text: state.draft } })
+        await api(scoped(path() + '/conversations/' + state.channel), { body: { text: state.draft, offerTopic: form.elements.topic?.value || undefined } })
         state.draft = ''
         await load()
       } catch (error) { feedback.textContent = error.message }
@@ -185,15 +199,17 @@ export function createCommunityWorkspace(ui, initial) {
     return [actions(!organization && button('Discussion', () => switchTo('discussion'), state.channel === 'discussion' ? 'primary' : ''),
       button('Partner desk', () => switchTo('partners'), state.channel === 'partners' ? 'primary' : '')),
     section(state.channel === 'partners' ? 'Partner desk' : 'Discussion'),
-    organization && room.viewer.acceptsRules && draftOrganizationOffer && button('Draft offer with my agent', () => draftOrganizationOffer(room, load)),
-    state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message' },
+    organization && room.viewer.acceptsRules && draftOrganizationOffer && draftOrganizationOffer(room, load),
+    state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message',
+      'data-message-id': post._id, tabindex: '-1' },
       node('header', {}, node('strong', {}, post.name), badge(labels[post.role] || 'Member'),
+        post.offerTopic && badge('Offer · ' + post.offerTopic, 'green'),
         node('time', { datetime: post.createdAt }, new Date(post.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
       node('p', {}, post.text), (room.viewer.staff || state.session?.toLowerCase() === post.wallet)
         && button('Remove message', () => update(path() + '/conversations/messages/' + post._id + '/remove', {}), 'source-link'))))
       : empty(state.channel === 'partners' ? 'Share a question or offer with the collective’s approved partners.' : 'Start a conversation with the collective.'),
     room.viewer.acceptsRules ? form : button('Accept the updated charter', () => update(path() + (organization ? '/organizations' : '/join'),
-      { rulesVersion: room.rulesVersion }), 'primary')]
+      { rulesVersion: room.rulesVersion, organization: state.organization }), 'primary')]
   }
 
   function members(room) {
@@ -224,21 +240,27 @@ export function createCommunityWorkspace(ui, initial) {
     const viewer = room.viewer
     const pane = (id, label) => button(label, () => { state.pane = id; render(); return load() }, state.pane === id ? 'primary' : '')
     const header = [button('‹ All collectives', () => open(null), 'source-link'), title(room.title, room.about),
+      viewer.organization && node('small', {}, 'Representing ' + viewer.organization.name),
       actions(badge(room.visibility === 'private' ? 'Private' : 'Public'), badge(labels[room.joinPolicy]), viewer.role && badge(labels[viewer.role], 'green'))]
     if (viewer.role) header.push(actions(pane('overview', 'Charter'), pane('conversation', 'Conversation'), pane('members', 'Members'),
       viewer.staff && pane('moderation', 'Moderation')))
     if (viewer.role && state.pane === 'conversation') return [...header, ...conversations(room)]
     if (viewer.role && state.pane === 'members') return [...header, ...members(room)]
     if (viewer.staff && state.pane === 'moderation') return [...header, ...moderation(room)]
-    return [...header, section('Charter', areas[room.area].label), node('p', { class: 'community-charter' }, room.rules),
-      button('Visit ' + areas[room.area].label, () => visit(room.area), 'source-link'),
+    return [...header, section('Charter', areaFor(room.area).label), node('p', { class: 'community-charter' }, room.rules),
+      button('Visit ' + areaFor(room.area).label, () => visit(room.area), 'source-link'),
+      viewer.role === 'organization' && room.visibility === 'public' && viewer.acceptsRules &&
+        card('Public storefront', viewer.storefront ? 'Your storefront is visible in ' + areaFor(room.area).label + '.'
+          : 'Publish a storefront on an available plot in this collective’s district.',
+        button(viewer.storefront ? 'Remove storefront from map' : 'Publish storefront',
+          () => update(path() + '/storefront', { publish: !viewer.storefront }), viewer.storefront ? '' : 'primary')),
       room.market && button('Open purchasing round', () => viewEscrow(room.market), 'primary wide'),
       viewer.role === 'owner' && !room.market && button('Set up escrow', () => escrow(room), 'wide'),
       viewer.staff && actions(button('Invite to collective', () => issue(room)), viewer.role === 'owner' && button('Edit rules', () => settings(room))),
       (viewer.role && viewer.role !== 'owner' || viewer.status === 'pending') && button(viewer.role ? 'Leave collective' : 'Withdraw application', () =>
         formDialog(viewer.role ? 'Leave this collective' : 'Withdraw this application',
           [node('p', {}, 'A new invitation or approval may be required to return.')], viewer.role ? 'Leave collective' : 'Withdraw application',
-          async () => { await api(path() + '/leave', { body: {} }); await open(null) }), 'source-link'),
+          async () => { await api(scoped(path() + '/leave'), { body: {} }); await open(null) }), 'source-link'),
       viewer.status === 'pending' && empty('Your application is awaiting a moderator’s decision.'),
       ['declined', 'removed'].includes(viewer.status) && empty('A moderator has closed access for this wallet.'),
       viewer.canJoin && button(room.joinPolicy === 'approval' ? 'Request membership' : 'Join collective', async () => {
@@ -261,7 +283,7 @@ export function createCommunityWorkspace(ui, initial) {
         button('Browse collectives', () => open(null))]
     }
     const directoryRows = rooms => rooms.length ? node('div', { class: 'rows' }, rooms.map(room =>
-      row(room.title, [areas[room.area].label, room.membership === 'pending' ? 'Pending' : labels[room.joinPolicy]].join(' · '),
+      row(room.title, [areaFor(room.area).label, room.membership === 'pending' ? 'Pending' : labels[room.joinPolicy]].join(' · '),
         room.visibility === 'private' ? 'Private' : '↗', () => open(room.id)))) : empty('Your collectives will appear here.')
     const directory = state.directory ?? { public: [], joined: [] }
     return [title('Collectives', 'Join a collective to discuss terms, invite neighbors and work with suppliers.'),
@@ -278,5 +300,14 @@ export function createCommunityWorkspace(ui, initial) {
     void Promise.allSettled([load(), loadDirectory()])
   }
 
-  return { state, view, open, load, loadDirectory, sessionChanged }
+  async function openConversation(id, channel = 'partners', organization = null) {
+    await open(id, null, organization)
+    if (state.room?.viewer.role) {
+      Object.assign(state, { pane: 'conversation', channel: state.room.viewer.role === 'organization' ? 'partners' : channel })
+      render()
+      await load()
+    }
+  }
+
+  return { state, view, open, openPartnerDesk: openConversation, openConversation, load, loadDirectory, sessionChanged }
 }
