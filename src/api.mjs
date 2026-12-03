@@ -141,7 +141,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     unit: connection.chain.nativeCurrency.symbol })
   const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, walletProof: sessions.walletProof, fail })
   const escrowAutomation = createEscrowAutomation({ markets, readRound: delegateRound, signer: managedDelegate, store,
-    unit: connection.chain.nativeCurrency.symbol, shareTransaction })
+    unit: connection.chain.nativeCurrency.symbol, shareTransaction, communities })
   const agentAutomation = createAgentAutomation({ store, group, personal: personalAgents, authorize: commonsAccount.authorizationFor,
     walletProof: sessions.walletProof, communities, organizations, commerce, escrow: escrowAutomation, fail, origin: env.COMMON_MARKET_ORIGIN })
   const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, platformActions, agentAutomation, fail,

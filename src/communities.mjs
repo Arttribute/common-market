@@ -420,8 +420,20 @@ export function createCommunities({ group, store, connection, markets, organizat
     ] }, { communityId: 1, organization: 1, kind: 1 }).lean()
     const rooms = await store.communities.find({ group, agentReads: { $ne: false }, $or: [
       { owner: actor }, { _id: { $in: memberships.map(item => item.communityId) } }
-    ] }, { title: 1, owner: 1, rulesVersion: 1 }).lean()
+    ] }, { title: 1, owner: 1, rulesVersion: 1, market: 1, visibility: 1 }).lean()
     return { rooms, memberships, actor }
+  }
+
+  async function agentEscrows(wallet) {
+    const [published, member] = await Promise.all([
+      store.communities.find({ group, visibility: 'public', market: { $type: 'string' } },
+        { title: 1, market: 1, visibility: 1 }).lean(),
+      wallet ? readableRooms(wallet) : null
+    ])
+    if (!member) return published
+    const joined = new Set(member.memberships.filter(item => !item.organization).map(item => item.communityId))
+    return published.concat(member.rooms.filter(room => room.visibility === 'private' && room.market
+      && (room.owner === member.actor || joined.has(room._id))))
   }
 
   async function recentPosts(wallet, query, after) {
@@ -535,5 +547,5 @@ export function createCommunities({ group, store, connection, markets, organizat
   }
 
   return { seedMarket, directory, recentPublic, create, get, byMarket, detail, settings, join, issue, revokeInvite, decide, leave,
-    conversation, agentDirectory, agentMessages, recentPosts, offers, post, removePost, deployment, attach, identity, storefront }
+    conversation, agentDirectory, agentMessages, agentEscrows, recentPosts, offers, post, removePost, deployment, attach, identity, storefront }
 }

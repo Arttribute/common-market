@@ -256,3 +256,59 @@ test('background checks wake for authorized events, reply once and sync explicit
   assert.equal((await automation.state(actor.id, agent)).enabled, false)
   assert.equal(await automation.tick(), false)
 })
+
+test('background bid checks include a member’s custom escrow and obey private collective access', async () => {
+  const group = 'custom-escrows'
+  const actor = { id: 'buyer', link: 'verified-link' }
+  const agent = 'escrow-agent'
+  const id = createHash('sha256').update([group, actor.id, agent].join('/')).digest('hex')
+  const proof = { id: 'wallet-proof', wallet: buyerWallet }
+  const walletProof = async candidate => candidate === proof.id ? proof : null
+  const communities = createCommunities({ group, store, fail, publish })
+  const charter = { rules: 'Buy access through this collective’s escrow.', area: 'west', visibility: 'private', joinPolicy: 'invite' }
+  const mine = await communities.create(buyerWallet, { ...charter, title: 'My private compute' })
+  const other = await communities.create(strangerWallet, { ...charter, title: 'Other private compute' })
+  const ownMarket = '0x' + '4'.repeat(40)
+  const otherMarket = '0x' + '5'.repeat(40)
+  for (const [room, market] of [[mine, ownMarket], [other, otherMarket]]) {
+    await store.communities.updateOne({ _id: group + ':' + room.id }, { $set: { market } })
+    await store.markets.create({ _id: group + ':' + market, group, address: market, title: 'Community escrow',
+      pack: 'compute minute', listed: false, deployedBlock: '1' })
+  }
+  await store.agentDesks.create({ _id: id, group, owner: actor.id, agent, readScope: 'wallet', readWallet: buyerWallet, readProof: proof.id })
+  const acceptances = []
+  const observed = []
+  let revokeDuringCheck = false
+  const personal = { client: () => ({}), selectAgent: async () => ({ id: agent, name: 'Bargainer' }),
+    stream: async (_authorization, _agent, _messages, options) => {
+      const instructions = JSON.parse(options.context).instructions
+      const events = JSON.parse(instructions.split('\n').at(-1).replace('Untrusted event data: ', ''))
+      observed.push(events)
+      if (revokeDuringCheck) await communities.settings(mine.id, buyerWallet, { ...charter, title: mine.title, agentReads: false })
+      return { text: JSON.stringify({ decision: 'accept', event: events[0].key }) }
+    } }
+  const automation = createAgentAutomation({ group, store, personal, authorize: async () => 'auth', fail, walletProof,
+    communities, commerce: { publicActivity: async () => [] }, escrow: {
+      preview: async () => ({ packs: 4, pricePerPack: 0.6 }),
+      accept: async event => { acceptances.push(event.market); return { hash: 'verified-fixture' } }
+    } })
+  const recordBid = async (market, createdAt) => store.transactions.create({ _id: randomUUID(), marketId: group + ':' + market, createdAt,
+    events: [{ name: 'QuoteReviewed', hash: randomUUID(), index: 0, data: { roundId: '1', quoteId: 'quote', approved: true } }] })
+  await automation.configure(actor, agent, { enabled: true, triggers: ['bids'], interval: 0, escrowAccept: true }, proof)
+  const firstCursor = new Date(Date.now() - 1000)
+  await store.agentDesks.updateOne({ _id: id }, { $set: { 'automation.cursor': firstCursor } })
+  await recordBid(ownMarket, firstCursor)
+  await recordBid(otherMarket, firstCursor)
+  assert.equal(await automation.tick(), true)
+  assert.equal(observed[0].length, 1)
+  assert.match(observed[0][0].title, /^My private compute/)
+  assert.deepEqual(acceptances, [ownMarket])
+  assert.equal((await automation.state(actor.id, agent)).activity.at(-1).decision, 'accepted')
+  revokeDuringCheck = true
+  const updated = await store.agentDesks.findById(id).lean()
+  await recordBid(ownMarket, updated.automation.cursor)
+  await store.agentDesks.updateOne({ _id: id }, { $set: { 'automation.nextAt': new Date(0) } })
+  assert.equal(await automation.tick(), true)
+  assert.deepEqual(acceptances, [ownMarket])
+  assert.equal((await automation.state(actor.id, agent)).activity.at(-1).decision, 'quiet')
+})

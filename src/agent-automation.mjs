@@ -147,22 +147,30 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     })
   }
 
-  async function chainBids(after) {
-    const markets = await store.markets.find({ group, listed: { $ne: false } }, { title: 1, address: 1, pack: 1 }).limit(40).lean()
-    const registry = new Map(markets.map(item => [item._id, item]))
-    const records = await store.transactions.find({ marketId: { $in: [...registry.keys()] }, createdAt: { $gt: after },
+  async function chainBids(after, now, wallet) {
+    const rooms = new Map((await communities.agentEscrows(wallet)).map(room => [group + ':' + room.market, room]))
+    if (!rooms.size) return []
+    const records = await store.transactions.find({ marketId: { $in: [...rooms.keys()] }, createdAt: { $gte: after, $lt: now },
       'events.name': { $in: ['QuoteSubmitted', 'QuoteReviewed'] } }).sort({ createdAt: -1 }).limit(16).lean()
-    return records.flatMap(record => record.events.filter(event => event.name === 'QuoteSubmitted' || (event.name === 'QuoteReviewed' && event.data.approved)).map(event => {
+    if (!records.length) return []
+    const markets = await store.markets.find({ _id: { $in: [...new Set(records.map(record => record.marketId))] } }, { address: 1, pack: 1 }).lean()
+    const registry = new Map(markets.map(item => [item._id, item]))
+    return records.flatMap(record => {
       const market = registry.get(record.marketId)
-      const cleared = event.name === 'QuoteReviewed'
-      const round = String(event.data.roundId)
-      const quote = event.data.quoteId
-      return { kind: 'bid', key: String(event.hash) + '/' + event.index,
-        title: market.title + (cleared ? ' cleared an escrow bid' : ' received an escrow bid'),
-        text: 'A quote for ' + market.pack + ' in round ' + round + ' was ' + (cleared ? 'cleared by the treasurer.' : 'submitted by a supplier.'),
-        at: record.createdAt, ...(cleared && { chain: { market: market.address, round, quote } }),
-        ref: { kind: 'escrow', id: market.address, round, quote, label: 'Open escrow bid' } }
-    }))
+      if (!market) return []
+      const room = rooms.get(record.marketId)
+      return record.events.filter(event => event.name === 'QuoteSubmitted' || (event.name === 'QuoteReviewed' && event.data.approved)).map(event => {
+        const cleared = event.name === 'QuoteReviewed'
+        const round = String(event.data.roundId)
+        const quote = event.data.quoteId
+        return { kind: 'bid', key: String(event.hash) + '/' + event.index,
+          title: room.title + (cleared ? ' cleared an escrow bid' : ' received an escrow bid'),
+          text: 'A quote for ' + market.pack + ' in round ' + round + ' was ' + (cleared ? 'cleared by the treasurer.' : 'submitted by a supplier.'),
+          at: record.createdAt, ...(room.visibility === 'private' && { privateMarket: room.market }),
+          ...(cleared && { chain: { market: market.address, round, quote } }),
+          ref: { kind: 'escrow', id: market.address, round, quote, label: 'Open escrow bid' } }
+      })
+    })
   }
 
   async function candidates(settings, wallet, now) {
@@ -173,7 +181,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
       wallet && triggers.includes('discussions') ? communities.recentPosts(wallet, null, after) : [],
       triggers.includes('organizations') ? organizations.recentListings(after) : [],
       triggers.includes('bids') ? commerce.publicActivity() : [],
-      triggers.includes('bids') ? chainBids(after) : []
+      triggers.includes('bids') ? chainBids(after, now, wallet) : []
     ])
     const events = [
       ...posts.map(post => ({ kind: 'discussion', key: post.id, title: post.title + ' · ' + post.name, text: post.text, at: post.at,
@@ -250,8 +258,13 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         if (latest?.automation?.revision !== configuration.revision || !latest.automation.enabled) return true
         const associated = due.find(item => item.key === parsed.event) ?? (!parsed.event && due.length === 1 && parsed.decision !== 'accept' ? due[0] : null)
         const text = plain(parsed.text, 600)
-        const memberScope = !due.some(item => item.post) || (latest.readScope === 'wallet'
+        const privateMarkets = due.filter(item => item.privateMarket).map(item => item.privateMarket)
+        let memberScope = !due.some(item => item.post || item.privateMarket) || (latest.readScope === 'wallet'
           && sameWallet((await walletProof(latest.readProof))?.wallet, wallet))
+        if (memberScope && privateMarkets.length) {
+          const accessible = new Set((await communities.agentEscrows(wallet)).map(room => room.market))
+          memberScope = privateMarkets.every(market => accessible.has(market))
+        }
         if (parsed.decision === 'reply' && readWrite && associated?.post && text) {
           const stillAllowed = latest.actionModes?.participation === 'allow' && latest.readScope === 'wallet'
             && sameWallet((await walletProof(latest.actionProof))?.wallet, wallet)
@@ -263,7 +276,8 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
             entry = { decision: 'replied', text, ref: associated.ref }
           }
         }
-        if (parsed.decision === 'accept' && associated?.chain && eligible.get(associated.key) && latest.automation.escrowAccept
+        if (parsed.decision === 'accept' && associated?.chain && (!associated.privateMarket || memberScope)
+          && eligible.get(associated.key) && latest.automation.escrowAccept
           && sameWallet((await walletProof(latest.automation.escrowProof))?.wallet, escrowWallet)) {
           const receipt = await escrow.accept(associated.chain, escrowWallet)
           if (receipt) entry = { decision: 'accepted', text: 'Accepted the approved bid within your funded escrow mandate.',

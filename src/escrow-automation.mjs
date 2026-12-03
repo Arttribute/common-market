@@ -3,19 +3,22 @@ import { withSigner } from './automation.mjs'
 import { delegatedBids } from './agent-protocol.mjs'
 import { jsonSafe } from './chain.mjs'
 
-export function createEscrowAutomation({ markets, readRound, signer, store, unit, shareTransaction }) {
+export function createEscrowAutomation({ markets, readRound, signer, store, unit, shareTransaction, communities }) {
   if (!signer) return null
 
   async function opportunity(event, owner) {
     const entry = await markets.get(event.market)
-    if (!entry || entry.listed === false) return null
+    if (!entry) return null
+    const room = await communities?.byMarket(entry.address)
+    if (room?.agentWrites === false || (entry.listed === false && !room)) return null
+    if (room?.visibility === 'private' && (room.agentReads === false || !(await communities.identity(room, owner)).role)) return null
     const round = await readRound(entry)
     if (round?.id.toString() !== event.round) return null
     const eligible = delegatedBids(round, owner, signer.address)
     const member = eligible && round.members.find(item => isAddressEqual(item.owner, owner))
     if (!member || !/^0x0{64}$/i.test(member.acceptedQuote)) return null
     const quote = eligible.offers.find(item => item.id === event.quote && !item.accepted)
-    return quote ? { entry, round, quote, mandate: eligible.mandate } : null
+    return quote ? { entry: { ...entry, liveAllowed: room?.visibility !== 'private' }, round, quote, mandate: eligible.mandate } : null
   }
 
   return {
@@ -31,7 +34,7 @@ export function createEscrowAutomation({ markets, readRound, signer, store, unit
         const result = await opportunity(event, owner)
         if (!result) return null
         const receipt = await signer.send(result.entry.address, 'acceptQuote', [result.round.id, result.quote.id, owner])
-        await shareTransaction({ ...result.entry, liveAllowed: true }, receipt)
+        await shareTransaction(result.entry, receipt)
         return receipt
       })
     }
