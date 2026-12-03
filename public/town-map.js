@@ -57,7 +57,7 @@ export const storefrontPlots = [
 ]
 
 const roofStyles = ['cottage', 'tilehouse', 'stonehouse', 'glasshouse', 'cottage']
-const roofs = ['#bf8c59', '#6a7e91', '#d7b968', '#8e9a89', '#b87c54']
+const roofs = ['#dcb965', '#5f6f7e', '#ccae69', '#a06d46', '#b8733f']
 const blocks = [170, 290, 410, 530, 650, 1150, 1270, 1390, 1510, 1630]
 const houses = [lane, main].flatMap((road, row) => blocks.map((x, i) => {
   const style = (i * 3 + row) % roofStyles.length
@@ -69,16 +69,15 @@ export const homePlots = [650, 1150].map((x, i) => ({
   ...houses.find(house => house.road === main && house.x === x), gate: i ? 'homeEast' : 'homeWest'
 }))
 
-export const townBuildings = [
-  ...houses.filter(house => !homePlots.some(plot => house.x === plot.x && house.y === plot.y)),
-  { x: 1067, y: 603, width: 42, depth: 28, height: 120, size: .74, kind: 'clock' },
-  { x: 469, y: 268, road: upper, width: 148, depth: 37, height: 148, size: 1.01, kind: 'tilehouse' },
-  { x: 420, y: 884, road: forum, width: 146, depth: 38, height: 85, size: .95, kind: 'glasshouse', awning: true },
-  { x: 1355, y: 1204, road: lower, width: 148, depth: 36, height: 132, size: 1, kind: 'tilehouse' },
-  { x: 1540, y: 1204, road: lower, width: 152, depth: 36, height: 130, size: 1.02, kind: 'stonehouse' }
+export const residences = [
+  { ...buildings.home, plotId: 'square' },
+  ...houses.filter(house => !homePlots.some(plot => house.x === plot.x && house.y === plot.y))
+    .map((plot, i) => ({
+      ...plot, plotId: 'residence-' + (i + 1), gate: 'residence-' + (i + 1), size: .9
+    }))
 ]
 
-const allLots = [...Object.values(buildings), ...districts.slice(1), ...supplierPlots, ...homePlots, ...storefrontPlots, ...townBuildings]
+const allLots = [...Object.values(buildings), ...districts.slice(1), ...supplierPlots, ...homePlots, ...storefrontPlots, ...residences.slice(1)]
 
 const footprint = ({ x, y, width, depth }) => ({
   left: x - width / 2, right: x + width / 2, top: y - depth, bottom: y + 5

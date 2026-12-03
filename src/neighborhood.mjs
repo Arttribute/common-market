@@ -1,0 +1,81 @@
+import { randomBytes } from 'node:crypto'
+import { parseAsset } from '../public/assets.js'
+import { neighborhoodMessage, residenceFor } from '../public/neighborhood.js'
+
+const lower = value => value?.toLowerCase()
+const isInvitation = value => typeof value === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value)
+
+export function createNeighborhood({ group, homes, profiles, markets, chainId, verify, fail }) {
+  const key = wallet => group + ':' + lower(wallet)
+
+  async function invitationFor(code) {
+    if (!isInvitation(code)) return null
+    return homes.findOne({ group, inviteCode: code, plotId: { $type: 'string' } }).lean()
+  }
+
+  async function view(wallet, invitation) {
+    const [parcels, host] = await Promise.all([
+      homes.find({ group, plotId: { $type: 'string' } }, { _id: 0, wallet: 1, plotId: 1, invitedBy: 1, design: 1, label: 1 }).lean(),
+      invitationFor(invitation)
+    ])
+    const owner = parcels.find(record => lower(record.wallet) === lower(wallet))
+    const interests = parcels.length ? await profiles.find({ group, wallet: { $in: parcels.map(record => record.wallet) } },
+      { _id: 0, wallet: 1, interests: 1 }).lean() : []
+    const byWallet = new Map(interests.map(record => [lower(record.wallet), record.interests]))
+    return {
+      wallet: wallet ?? null, owned: owner?.plotId ?? null, invitedBy: owner?.invitedBy ?? null,
+      invitation: host ? { wallet: host.wallet, plotId: host.plotId } : null,
+      homes: parcels.map(parcel => ({
+        wallet: parcel.wallet, plotId: parcel.plotId, design: parcel.design, label: parcel.label, interests: byWallet.get(lower(parcel.wallet)) ?? [],
+        invited: Boolean(wallet && lower(parcel.invitedBy) === lower(wallet))
+      }))
+    }
+  }
+
+  async function place(wallet, body) {
+    const { plot, signedAt } = body
+    const invite = body.invite || null
+    if (plot !== null && !residenceFor(plot)) fail('Choose an available residential plot.', 400)
+    if (invite !== null && !isInvitation(invite)) fail('This neighborhood invitation is invalid.', 400)
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 24) : ''
+    let design = null
+    try { if (plot && body.design) design = parseAsset(body.design, 'building') }
+    catch (error) { fail(error.message, 400) }
+    const message = neighborhoodMessage({ action: 'place', chain: chainId, wallet, signedAt, plot, invite, design, label })
+    await verify(wallet, body.signature, signedAt, message)
+    const _id = key(wallet)
+    const current = await homes.findById(_id).lean()
+    if (!plot && !current?.plotId) return view(wallet, null)
+    if (plot && !current?.plotId && !await markets.isAdmitted(wallet)) {
+      fail('An admitted collective wallet can claim a public plot. You can preview any open plot now.', 403)
+    }
+    const host = plot && invite ? await invitationFor(invite) : null
+    if (plot && invite && !host) fail('This invitation no longer points to an occupied plot.', 409)
+    const invitedBy = current?.invitedBy ?? (host && lower(host.wallet) !== lower(wallet) ? host.wallet : null)
+    try {
+      const update = { $set: { group, wallet, plotId: plot, invitedBy, signedAt, label: plot ? label : '', design }, ...(plot ? {} : { $unset: { inviteCode: 1 } }) }
+      await homes.updateOne({ _id, signedAt: { $lt: signedAt } }, update, { upsert: true })
+    } catch (error) {
+      if (error.code === 11000) {
+        if (error.keyPattern?.plotId) fail('Another neighbor claimed that plot. Choose another one.', 409)
+        fail('A newer change to your home is already saved.', 409)
+      }
+      throw error
+    }
+    return view(wallet, null)
+  }
+
+  async function invite(wallet, { signedAt, signature }) {
+    const message = neighborhoodMessage({ action: 'invite', chain: chainId, wallet, signedAt })
+    await verify(wallet, signature, signedAt, message)
+    const _id = key(wallet)
+    const existing = await homes.findOneAndUpdate(
+      { _id, plotId: { $type: 'string' }, inviteCode: { $exists: false } },
+      { $set: { inviteCode: randomBytes(16).toString('base64url') } }, { returnDocument: 'after' }
+    ).lean() ?? await homes.findOne({ _id, plotId: { $type: 'string' } }).lean()
+    if (!existing?.inviteCode) fail('Claim a home plot to invite someone nearby.', 409)
+    return { invite: existing.inviteCode }
+  }
+
+  return { view, place, invite }
+}

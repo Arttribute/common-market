@@ -1,5 +1,6 @@
 import { buildings, districts, homePlots, storefrontPlots, supplierPlots } from './town-map.js'
 import { collectiveInterests } from './interests.js'
+import { rankNeighbors, rankPlots, residenceFor } from './neighborhood.js'
 
 const phases = ['Awaiting a round', 'Accepting commitments', 'Bidding', 'Settled', 'Expired']
 
@@ -34,7 +35,8 @@ function flag(key) {
   return flags[value % flags.length]
 }
 
-export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [], interests = [] }) {
+export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [],
+  interests = [], peopleFollowed = [], land = {}, previewPlot }) {
   const current = address(selected)
   const viewer = address(wallet)
   const selectedMarket = current && address(market?.address) === current ? market : null
@@ -73,34 +75,48 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
   const rank = { funded: 0, settled: 1, following: 2, related: 3 }
   const neighborhood = collectives.filter(item => item.standing)
     .sort((a, b) => rank[a.standing] - rank[b.standing] || b.topics.length - a.topics.length)
-  const neighbors = neighborhood.slice(0, homePlots.length).map((item, index) => ({ ...homePlots[index], ...item, kind: index ? 'stonehouse' : 'tilehouse', sign: 'wood' }))
-  const nearbyKeys = new Set(neighbors.map(item => item.key))
-  const activeCollectives = place(collectives.filter(item => !nearbyKeys.has(item.key)), districts, current).map((item, index) => ({
-    ...item, kind: index === 0 ? 'tower' : index % 2 ? 'tilehouse' : 'tower'
+  const people = rankNeighbors(land.homes ?? [], {
+    wallet, interests, follows: peopleFollowed, invitedBy: land.invitedBy ?? land.invitation?.wallet,
+    members: memberships.has(current) ? (round?.members ?? []).filter(member =>
+      Number(member.deposit) > 0 || Number(member.allocatedPacks) > 0).map(member => member.owner) : []
+  })
+  const regionHalls = place(collectives, districts, current).filter(item => item.standing)
+  const plotOptions = rankPlots(land.homes ?? [], people, { home: land.owned, invitation: land.invitation, landmarks: regionHalls })
+  const publicHome = (land.homes ?? []).find(record => address(record.wallet) === viewer)
+  const home = plotOptions.find(plot => plot.plotId === previewPlot)
+    ?? residenceFor(land.owned) ?? plotOptions[0]
+  const distanceToHome = plot => home ? Math.hypot(plot.x - home.x, plot.y - home.y) : 0
+  const nearestHalls = [...homePlots].sort((a, b) => distanceToHome(a) - distanceToHome(b))
+  const neighbors = neighborhood.slice(0, nearestHalls.length).map((item, index) => ({
+    ...nearestHalls[index], ...item, kind: index ? 'stonehouse' : 'tilehouse', sign: 'wood'
   }))
+  const nearbyKeys = new Set(neighbors.map(item => item.key))
+  const activeCollectives = place(collectives.filter(item => !nearbyKeys.has(item.key) && (item.standing || item.selected)), districts, current)
+    .map((item, index) => ({ ...item, kind: index === 0 ? 'tower' : index % 2 ? 'tilehouse' : 'tower' }))
   const hall = [...neighbors, ...activeCollectives].find(item => item.key === current) ?? buildings.market
   const storefronts = storefrontsFor(selectedMarket, round, hall)
-  const occupied = new Set(storefronts.map(item => item.gate))
-  const hiddenCollectives = collectives.length - activeCollectives.length - neighbors.length
+  const namedPeople = people.slice(0, 6).map(person => ({
+    ...person.plot, key: 'neighbor/' + person.wallet.toLowerCase(), tab: 'neighbor', person,
+    label: person.label || person.wallet.slice(0, 6) + '…' + person.wallet.slice(-4), status: person.reason,
+    design: person.design
+  }))
   return {
-    context: [current, round?.id, viewer].join('/'),
-    neighborhood,
+    context: [current, round?.id, viewer, home?.gate].join('/'),
+    neighborhood, people, home, plotOptions,
     delegated: collectives.some(item => memberships.get(item.key)?.delegated),
     landmarks: [
-      { ...buildings.home, key: 'home', tab: 'home', label: homeLabel || buildings.home.label, color: neighbors[0]?.color },
+      ...(home ? [{ ...home, key: 'home', tab: 'home', label: homeLabel || publicHome?.label || buildings.home.label, design: publicHome?.design, color: neighbors[0]?.color }] : []),
       { ...buildings.vault, key: 'vault', tab: 'collectives' },
       { ...buildings.forum, key: 'forum', tab: 'forum' },
       { ...buildings.market, key: 'market', tab: 'market' },
       ...neighbors,
       ...activeCollectives,
-      ...storefronts
+      ...storefronts,
+      ...namedPeople
     ],
-    neighboringBuildings: homePlots.slice(neighbors.length),
-    emptyPlots: [...districts.slice(activeCollectives.length), ...supplierPlots.filter(plot => !occupied.has(plot.gate))],
     caption: suspended ? 'Renewal payments to the incumbent are suspended.'
-      : hiddenCollectives ? 'Open Collectives or Market to see every listing.'
-      : neighbors.length ? 'Your collectives and interests shape this neighborhood.'
-      : selectedMarket?.title && round ? 'Storefronts appear near a collective when its members approve them.'
-      : 'Choose a collective to see its supplier plots.'
+      : land.invitation && !land.owned ? 'An open plot near your inviter is ready to preview.'
+      : neighbors.length || people.length ? 'Your relationships and interests shape this neighborhood.'
+      : 'Visit a collective or choose interests to explore your neighborhood.'
   }
 }

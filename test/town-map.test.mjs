@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  buildings, districts, homePlots, supplierPlots, storefrontPlots, townBuildings, roads, pond,
+  buildings, districts, homePlots, supplierPlots, storefrontPlots, residences, roads, pond,
   canPlaceBuilding, canPlant, gatePoint, positionAlong, routeBetween
 } from '../public/town-map.js'
 
-const lots = [...new Set([...Object.values(buildings), ...districts, ...homePlots, ...supplierPlots, ...storefrontPlots, ...townBuildings])]
+const lots = [...new Set([...Object.values(buildings), ...districts, ...homePlots, ...supplierPlots, ...storefrontPlots, ...residences.slice(1)])]
 const gates = lots.filter(place => place.gate)
 
 test('landmarks connect in both directions and journeys stay on the same paved streets', () => {

@@ -3,12 +3,15 @@ import { readFile } from 'node:fs/promises'
 import Fastify from 'fastify'
 import { getAddress, isAddressEqual, keccak256, toHex } from 'viem'
 import { createMarketSigner, withSigner } from './automation.mjs'
+import { acceptanceMessage, agentProtocol, delegatedBids } from './agent-protocol.mjs'
 import { createAgents, describeDecision } from './agents.mjs'
 import { prepareAction } from './actions.mjs'
 import { connectChain, jsonSafe, phase } from './chain.mjs'
 import { createDirectory } from './directory.mjs'
 import { interestSignature, normalizeInterests } from '../public/interests.js'
 import { presenceMessage } from '../public/presence.js'
+import { createNeighborhood } from './neighborhood.mjs'
+import { createPersonalAgents } from './personal-agents.mjs'
 import { createPresences } from './presence.mjs'
 import { redeemPack } from './fulfillment.mjs'
 import { createMarkets, validAddress } from './markets.mjs'
@@ -21,9 +24,11 @@ const publicFiles = {
   '/market.js': ['market.js', 'text/javascript; charset=utf-8'],
   '/world.js': ['world.js', 'text/javascript; charset=utf-8'],
   '/presence.js': ['presence.js', 'text/javascript; charset=utf-8'],
+  '/neighborhood.js': ['neighborhood.js', 'text/javascript; charset=utf-8'],
   '/interests.js': ['interests.js', 'text/javascript; charset=utf-8'],
   '/world-view.js': ['world-view.js', 'text/javascript; charset=utf-8'],
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
+  '/buildings.js': ['buildings.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/market-atlas.webp': ['market-atlas.webp', 'image/webp']
@@ -70,6 +75,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   const group = env.MARKET_GROUP || 'hedera-testnet'
   const store = await connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
   const markets = createMarkets({ store, connection, group })
+  const personalAgents = createPersonalAgents({ env, chainId, store })
   async function verifyWalletMessage(wallet, signature, signedAt, message) {
     if (!Number.isSafeInteger(signedAt) || Math.abs(Date.now() - signedAt) > 120000
       || typeof signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(signature)) {
@@ -85,6 +91,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       round: expected, signedAt, terms })
     await verifyWalletMessage(wallet, signature, signedAt, message)
   } })
+  const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, markets, chainId, verify: verifyWalletMessage, fail })
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
 
   try {
@@ -150,6 +157,76 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       },
       collectiveApi: await markets.list()
     }
+  })
+
+  app.get('/api/world/neighborhood', request =>
+    neighborhood.view(request.query.wallet ? address(request.query.wallet) : null, request.query.invite))
+
+  app.post('/api/world/neighborhood/home', request => {
+    const body = request.body || {}
+    return neighborhood.place(address(body.wallet), body)
+  })
+
+  app.post('/api/world/neighborhood/invite', request => {
+    const body = request.body || {}
+    return neighborhood.invite(address(body.wallet), body)
+  })
+
+  app.get('/api/agent-protocol', async (_, reply) => {
+    reply.header('Cache-Control', 'public, max-age=0, s-maxage=60')
+    return agentProtocol({ id: chainId, network: connection.chain.name, unit: connection.chain.nativeCurrency.symbol,
+      rpcUrl: chainId === 296 ? 'https://testnet.hashio.io/api' : rpcUrl })
+  })
+
+  async function delegateRound(entry) {
+    const market = markets.binding(entry)
+    const latest = await market.read('latestRound')
+    return latest ? market.snapshot(latest) : null
+  }
+
+  app.get('/api/markets/:address/delegate-jobs', async request => {
+    const owner = address(request.query.owner)
+    const delegate = address(request.query.delegate)
+    const entry = await entryFor(request)
+    const round = await delegateRound(entry)
+    return { collective: entry.address, round: round?.id.toString() ?? null,
+      jobs: delegatedBids(round, owner, delegate) }
+  })
+
+  app.post('/api/markets/:address/delegate-accept', async request => {
+    const entry = await entryFor(request)
+    const { signedAt, signature, quote } = request.body || {}
+    const owner = address(request.body?.owner)
+    const delegate = address(request.body?.delegate)
+    const id = roundId(request.body?.round)
+    if (typeof quote !== 'string' || !/^0x[0-9a-f]{64}$/.test(quote)) fail('Use the exact quote ID from delegate jobs.', 400)
+    const message = acceptanceMessage({ chainId, market: entry.address, round: id, owner, delegate, quote, signedAt })
+    await verifyWalletMessage(delegate, signature, signedAt, message)
+    const round = await delegateRound(entry)
+    if (round?.id !== id) fail('The round has changed.', 409)
+    const opportunity = delegatedBids(round, owner, delegate)?.offers.find(offer => offer.id === quote)
+    if (!opportunity || opportunity.accepted) fail('This delegate has no matching, pending acceptance for that bid.', 409)
+    const transaction = await prepareAction({ client: connection.client, abi: connection.artifact.abi, market: entry.address,
+      wallet: delegate, action: 'acceptQuote', input: { owner, quote }, round: id })
+    return { chainId, transaction }
+  })
+
+  app.get('/api/personal-agents', async request => ({
+    agents: await personalAgents.list(request.headers.authorization)
+  }))
+
+  app.get('/api/personal-agents/:id', async request =>
+    personalAgents.inspect(request.headers.authorization, request.params.id))
+
+  app.post('/api/markets/:address/agent-brief', async request => {
+    const entry = await entryFor(request)
+    return personalAgents.brief(request.headers.authorization, request.body?.agentId, () => markets.describe(entry),
+      connection.chain.nativeCurrency.symbol, request.body)
+  })
+
+  app.post('/api/markets/:address/agent-schedule', async request => {
+    const entry = await entryFor(request)
+    return personalAgents.schedule(request.headers.authorization, request.body?.agentId, entry, request.body)
   })
 
   app.get('/api/world/affiliations', async (request, reply) => {

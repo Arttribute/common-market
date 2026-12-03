@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { homePlots } from '../public/town-map.js'
 import { collectiveInterests, normalizeInterests } from '../public/interests.js'
 import { projectWorld } from '../public/world-view.js'
 
@@ -15,7 +14,8 @@ const defaults = { entries, selected: ai }
 test('membership, followed collectives and interests build distinct neighborhoods from the same public registry', () => {
   const publicMap = projectWorld(defaults)
   assert.deepEqual(publicMap.neighborhood, [])
-  assert.deepEqual(publicMap.neighboringBuildings, homePlots)
+  assert.equal(publicMap.landmarks.length, 5)
+  assert.equal(publicMap.home.plotId, 'square')
   assert.equal(publicMap.landmarks.find(item => item.key === ai).gate, 'collective')
   const tailored = projectWorld({
     ...defaults, wallet, interests: ['energy', 'compute'], follows: [compute],
@@ -24,11 +24,13 @@ test('membership, followed collectives and interests build distinct neighborhood
   assert.deepEqual(tailored.neighborhood.map(item => [item.key, item.standing]), [
     [hardware, 'funded'], [compute, 'following'], [ai, 'related'], [energy, 'related']
   ])
-  assert.equal(tailored.landmarks.find(item => item.key === hardware).gate, 'homeWest')
-  assert.equal(tailored.landmarks.find(item => item.key === compute).gate, 'homeEast')
+  const halls = tailored.landmarks.filter(item => [hardware, compute].includes(item.key))
+  assert.ok(halls.every(hall => ['homeWest', 'homeEast'].includes(hall.gate)))
+  assert.equal(new Set(halls.map(hall => hall.gate)).size, 2)
+  assert.notEqual(projectWorld({ ...defaults, interests: ['energy'] }).home.plotId, publicMap.home.plotId)
   assert.ok(tailored.landmarks.find(item => item.key === 'home').color)
   assert.equal(tailored.delegated, true)
-  assert.equal(projectWorld({ ...defaults, interests: ['energy'] }).landmarks.find(item => item.key === energy).gate, 'homeWest')
+  assert.ok(projectWorld({ ...defaults, interests: ['energy'] }).landmarks.find(item => item.key === energy).standing === 'related')
 })
 
 test('approved storefronts appear next to their chosen hall and unapproved bidders have no plot', () => {
@@ -37,7 +39,7 @@ test('approved storefronts appear next to their chosen hall and unapproved bidde
     storefronts: [{ supplier: bidder, bid: 'first', status: 'approved', name: 'Model provider' },
       { supplier: incumbent, bid: 'other', status: 'suspended', name: 'Incumbent' }] }
   const map = projectWorld({ ...defaults, market, interests: ['ai'] })
-  assert.equal(map.landmarks.find(item => item.key === bidder).gate, 'storefrontWest')
+  assert.ok(map.landmarks.find(item => item.key === bidder).gate.startsWith('storefront'))
   assert.equal(map.landmarks.some(item => item.key === incumbent), false)
   assert.equal(projectWorld({ ...defaults, market, selected: energy }).landmarks.some(item => item.key === bidder), false)
   assert.equal(projectWorld({ ...defaults, market: { ...market, storefronts: [] } }).landmarks.some(item => item.key === bidder), false)

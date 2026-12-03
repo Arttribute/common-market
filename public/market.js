@@ -1,7 +1,9 @@
 import { createWorld } from './world.js'
+import { neighborhoodMessage } from './neighborhood.js'
 import { projectWorld } from './world-view.js'
 import { interestOptions, interestSignature, normalizeInterests } from './interests.js'
 import { presenceMessage } from './presence.js'
+import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
 const $ = selector => document.querySelector(selector)
@@ -18,6 +20,8 @@ const state = {
   market: null,
   wallet: null,
   affiliations: null,
+  land: {},
+  invitation: new URL(location.href).searchParams.get('invite'),
   tab: tabs.includes(initialTab) ? initialTab : 'home',
   history: null,
   busy: false
@@ -26,7 +30,21 @@ let toastTimer
 let refreshGeneration = 0
 let readingMarket = false
 let affiliationGeneration = 0
+let landGeneration = 0
 let playback = 0
+let personalAgent = null
+let currentView
+let externalAgent = null
+try {
+  const saved = JSON.parse(localStorage.getItem('common-market-external-agent') || 'null')
+  if (saved && /^0x[0-9a-f]{40}$/i.test(saved.wallet)) externalAgent = saved
+} catch { /* An external agent can be configured later. */ }
+const commonsSite = 'https://www.agentcommons.io'
+const guide = { hidden: false, visited: false, briefed: false }
+try {
+  const saved = JSON.parse(localStorage.getItem('common-market-guide') || '{}')
+  for (const key of Object.keys(guide)) guide[key] = saved[key] === true
+} catch { /* A new visitor can start without storage. */ }
 const catalog = $('#catalog')
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 })
 const price = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -145,6 +163,7 @@ async function selectTab(tab) {
 }
 
 async function selectMarket(address) {
+  if (!guide.visited) saveGuide({ visited: true })
   if (!same(address, state.selected)) {
     state.selected = address
     state.market = null
@@ -159,6 +178,7 @@ const world = createWorld({
   stage: $('#stage'), canvas: $('#terrain'), layer: $('#landmarks'),
   async select(place) {
     await task(async () => {
+      if (place.tab === 'neighbor') { showNeighbor(place.person); return }
       if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
       else await selectTab(place.tab)
       if (place.tab === 'market' && place.key.startsWith('0x')) {
@@ -179,9 +199,12 @@ function neighborhoodPreferences() {
     const follows = Array.isArray(saved.follows)
       ? saved.follows.filter(value => /^0x[0-9a-f]{40}$/.test(value)).slice(0, 20)
       : []
-    return { follows, interests: normalizeInterests(saved.interests ?? []) }
+    const peopleFollowed = Array.isArray(saved.peopleFollowed)
+      ? saved.peopleFollowed.filter(value => /^0x[0-9a-f]{40}$/.test(value)).slice(0, 32) : []
+    return { follows, peopleFollowed, interests: normalizeInterests(saved.interests ?? []),
+      previewPlot: typeof saved.previewPlot === 'string' ? saved.previewPlot : null }
   } catch {
-    return { interests: [], follows: [] }
+    return { interests: [], follows: [], peopleFollowed: [], previewPlot: null }
   }
 }
 
@@ -198,14 +221,295 @@ function followCollective(address) {
   saveNeighborhood(preferences)
 }
 
+function toggleNeighbor(wallet) {
+  const preferences = neighborhoodPreferences()
+  const address = wallet.toLowerCase()
+  const known = preferences.peopleFollowed
+  preferences.peopleFollowed = known.includes(address) ? known.filter(item => item !== address) : [...known, address]
+  saveNeighborhood(preferences)
+}
+
+function showNeighbor(person) {
+  const following = neighborhoodPreferences().peopleFollowed.includes(person.wallet.toLowerCase())
+  modal(person.label || 'Neighbor ' + short(person.wallet), node('div', { class: 'form' },
+    list([['Wallet', person.wallet], ['Connection', person.reason || 'Shared interests']]),
+    person.topics?.length && node('p', {}, 'Shared interests · ' + person.topics.join(', ')),
+    button(following ? 'Unfollow neighbor' : 'Follow neighbor', () => {
+      toggleNeighbor(person.wallet)
+      showNeighbor(person)
+    }, following ? '' : 'primary')
+  ))
+}
+
+function plotLabel(plot) {
+  if (plot.plotId === 'square') return 'Town square'
+  const area = plot.x < 900 ? 'West' : 'East'
+  return area + (plot.y < 520 ? ' lane' : ' market road') + ' · Plot ' + plot.plotId.split('-').at(-1)
+}
+
+function choosePlot() {
+  const options = currentView?.plotOptions ?? []
+  if (!options.length) throw new Error('All open plots have been claimed.')
+  const field = choice('Available plot', 'plot', options.map(plot => [plot.plotId, plotLabel(plot)]), options[0].plotId)
+  const selected = () => field.querySelector('select').value
+  const description = state.land.invitation
+    ? 'The first plot is closest to your inviter by road.'
+    : 'The first plot is closest to the people and collectives you’re connected to.'
+  modal('Choose a home plot', node('div', { class: 'form' }, node('p', {}, description), field,
+    actions(button('Preview plot', () => {
+      saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: selected() })
+      dialog.close()
+    }, 'primary'), button(state.land.owned ? 'Move and publish home' : 'Claim a public plot', async () => {
+      const plot = selected()
+      if (!state.wallet) await connectWallet()
+      if (state.wallet) await publishHome(plot)
+    }))
+  ))
+}
+
+async function publishHome(plot) {
+  const wallet = state.wallet
+  if (!wallet) throw new Error('Connect your wallet to publish a home.')
+  const signedAt = Date.now()
+  const currentHome = currentView?.landmarks.find(place => place.key === 'home')
+  const label = plot ? appearance.name.trim().slice(0, 24) : ''
+  const selectedDesign = assetDesigns.building ?? currentHome?.design
+  const design = plot && selectedDesign ? parseAsset(selectedDesign, 'building') : null
+  const invite = plot && state.land.invitation ? state.invitation : null
+  const request = { wallet, signedAt, plot, invite, label, design }
+  const message = neighborhoodMessage({ ...request, action: 'place', chain: state.config.chain.id })
+  const signature = await signMessage(wallet, message)
+  const saved = await api('/world/neighborhood/home', { body: { ...request, signature } })
+  if (!same(wallet, state.wallet)) { notify('Home updated for ' + short(wallet) + '.'); return }
+  landGeneration++
+  state.land = saved
+  if (invite) {
+    state.invitation = null
+    const url = new URL(location.href)
+    url.searchParams.delete('invite')
+    history.replaceState(null, '', url)
+  }
+  saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: null })
+  dialog.close()
+  notify(plot ? 'Public home saved.' : 'Your plot is available to other neighbors.')
+}
+
+async function inviteNeighbor() {
+  const wallet = state.wallet
+  const signedAt = Date.now()
+  const message = neighborhoodMessage({ action: 'invite', chain: state.config.chain.id, wallet, signedAt })
+  const signature = await signMessage(wallet, message)
+  const { invite } = await api('/world/neighborhood/invite', { body: { wallet, signedAt, signature } })
+  const url = new URL(location.origin)
+  url.searchParams.set('invite', invite)
+  modal('Invite a neighbor', node('div', { class: 'form' },
+    node('p', {}, 'This link recommends an open plot close to your home.'),
+    field('Invitation link', 'invitation', { value: url.href, readonly: true }),
+    button('Copy invitation link', async () => {
+      await navigator.clipboard.writeText(url.href)
+      notify('Invitation link copied.')
+    }, 'primary')))
+}
+
+function landControls() {
+  const owned = state.land.owned
+  return [
+    section('Your plot'),
+    state.land.invitation && !owned && node('small', {}, 'An invitation from ' + short(state.land.invitation.wallet) + ' put your preview near their home.'),
+    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), owned && button('Invite a neighbor', inviteNeighbor)),
+    owned && actions(button('Publish home updates', () => publishHome(owned)), button('Release plot', () => confirm(
+      'Release your home plot', 'This makes the land available for another neighbor to claim.',
+      () => publishHome(null), 'Release plot'
+    )))
+  ]
+}
+
+function saveGuide(update) {
+  Object.assign(guide, update)
+  try { localStorage.setItem('common-market-guide', JSON.stringify(guide)) } catch { /* The guide still works in this tab. */ }
+}
+
+function gettingStarted(map) {
+  const { interests, follows } = neighborhoodPreferences()
+  const first = map.neighborhood[0]?.key ?? state.config.collectiveApi[0]?.address
+  const steps = [
+    { complete: interests.length || follows.length, label: 'Choose interests', action: editInterests,
+      help: 'Choose something you buy regularly. Matching collectives move closer to home.' },
+    { complete: guide.visited, label: 'Visit a collective', action: first ? () => selectMarket(first) : () => selectTab('collectives'),
+      help: 'Meet people pooling demand and see the terms they’re looking for.' },
+    { complete: guide.briefed, label: personalAgent ? 'Ask for a briefing' : 'Meet your agent',
+      action: personalAgent ? () => requestBrief() : personalAgentSetup,
+      help: 'Bring an Agent Commons agent and ask it to explain the market to you.' }
+  ]
+  const next = steps.findIndex(step => !step.complete)
+  if (next < 0) return null
+  if (guide.hidden) return button('Getting started', () => { saveGuide({ hidden: false }); render() }, 'guide-reopen')
+  return node('section', { class: 'guide card' }, node('h2', {}, 'Getting started'),
+    node('ol', { 'aria-label': 'Getting started steps' }, steps.map((step, i) => node('li', {
+      'aria-current': i === next ? 'step' : undefined, class: step.complete ? 'complete' : ''
+    }, node('span', { 'aria-hidden': 'true' }, step.complete ? '✓' : String(i + 1)), step.label,
+    step.complete && node('span', { class: 'sr-only' }, ' Complete')))),
+    node('p', {}, steps[next].help),
+    actions(button(steps[next].label, steps[next].action, 'primary'),
+      button('Skip for now', () => { saveGuide({ hidden: true }); render() }, 'guide-skip')))
+}
+
+function commonsLink(label, path) {
+  return node('a', { class: 'button', href: commonsSite + path, target: '_blank', rel: 'noopener noreferrer' }, label)
+}
+
+function agentPage(id, options) {
+  return '/studio/agents/' + encodeURIComponent(id) + (options ? '?' + new URLSearchParams(options) : '')
+}
+
+function choosePersonalAgent(token, agents) {
+  formDialog('Choose your agent', [
+    choice('Agent Commons agent', 'agentId', agents.map(agent => [agent.id, agent.name]), agents[0].id)
+  ], 'Use this agent', async data => {
+    const details = await api('/personal-agents/' + encodeURIComponent(data.get('agentId')), { token })
+    personalAgent = { token, catalog: agents, ...details }
+    render()
+    personalAgentSetup()
+    return { keepOpen: true }
+  })
+}
+
+function connectPersonalAgent() {
+  formDialog('Connect an Agent Commons agent', [
+    node('p', {}, 'Use a project key with permission to read and run agents. The key is held for this tab until you reload or disconnect.'),
+    commonsLink('Open Agent Commons developer settings', '/developers'),
+    field('Agent Commons project key', 'key', { type: 'password', autocomplete: 'off', required: true, maxlength: 124 })
+  ], 'Find my agents', async data => {
+    const token = data.get('key').trim()
+    const { agents } = await api('/personal-agents', { token })
+    if (!agents.length) throw new Error('Create an agent in Agent Commons, then try again.')
+    choosePersonalAgent(token, agents)
+    return { keepOpen: true }
+  })
+}
+
+function configureExternalAgent() {
+  formDialog('Bring an external agent', [
+    node('p', {}, 'Give your agent the protocol link so it can discover the market and check the bids its wallet may accept.'),
+    node('a', { class: 'button', href: '/api/agent-protocol', target: '_blank', rel: 'noopener noreferrer' }, 'Open agent protocol'),
+    field('Agent name', 'name', { maxlength: 36, value: externalAgent?.name ?? '', placeholder: 'My buyer agent' }),
+    addressField('Agent wallet', 'wallet')
+  ], 'Save agent wallet', data => {
+    externalAgent = { name: data.get('name').trim() || 'External agent', wallet: data.get('wallet') }
+    try { localStorage.setItem('common-market-external-agent', JSON.stringify(externalAgent)) } catch { /* The agent still works in this tab. */ }
+    render()
+    notify('Choose this wallet as your delegate when you fund a mandate.')
+  }, form => {
+    if (externalAgent) form.elements.wallet.value = externalAgent.wallet
+  })
+}
+
+function personalAgentSetup() {
+  if (!personalAgent) {
+    modal('Your personal agent', node('div', { class: 'form' },
+      node('p', {}, 'Your agent researches collectives and reviews bids. You set what it can access and what it can approve.'),
+      actions(commonsLink('Create an agent', '/studio/agents/create'), button('Connect an existing agent', connectPersonalAgent, 'primary')),
+      card('Tools and knowledge', 'Connect apps such as Google Drive, then choose which tools and knowledge spaces your agent can access.',
+        actions(commonsLink('Connected apps', '/studio/customize/apps'), commonsLink('Knowledge spaces', '/knowledge'))),
+      card('Bring your own agent', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet)
+        : 'Use any agent that can call the market API and sign with an EVM wallet.',
+        actions(button('External agent setup', configureExternalAgent))),
+      card('Wallet permissions', 'Choose a purchasing limit when you join a collective. You can approve each offer yourself or appoint a delegate wallet.')
+    ))
+    return
+  }
+  const { agent, tools, apps, knowledge, wallet, tasks, token, catalog } = personalAgent
+  modal(agent.name, node('div', { class: 'form' },
+    actions(button('Ask for a briefing', () => requestBrief(), 'primary'), button('Schedule check-in', scheduleCheckIn)),
+    card('Tools and connected apps',
+      tools === null ? 'Check tool access in Agent Commons.' : tools.length + ' enabled agent tools'
+        + (apps?.length ? ' · Your connected apps ' + [...new Set(apps)].join(', ') : ''),
+      actions(commonsLink('Manage agent tools', agentPage(agent.id, { section: 'tools' })),
+        commonsLink('Connect Google Drive or other apps', '/studio/customize/apps'))),
+    card('Knowledge and spending', 'Choose a knowledge space for each briefing. For buying, set wallet permissions on your funded mandate.',
+      actions(commonsLink('Knowledge permissions', '/knowledge'), commonsLink('Agent wallet', agentPage(agent.id, { section: 'wallet' })))),
+    wallet && node('small', {}, state.config.chain.name + ' delegate wallet ' + short(wallet)),
+    card('Scheduled check-ins', tasks.length ? null : 'Schedule a recurring review of the selected collective.',
+      node('div', { class: 'form' }, tasks.map(item => node('div', {}, node('strong', {}, item.title),
+        item.nextRunAt && node('p', {}, 'Next run ' + new Date(item.nextRunAt).toLocaleString()),
+        item.session && commonsLink('Open check-in results', agentPage(agent.id, { session: item.session }))
+      )), commonsLink('Manage schedules', agentPage(agent.id, { section: 'tasks' })))),
+    actions(button('External agent setup', configureExternalAgent), catalog.length > 1 && button('Switch agent', () => choosePersonalAgent(token, catalog)),
+      button('Refresh access', async () => {
+        personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
+        render()
+        personalAgentSetup()
+      }), button('Disconnect', () => { personalAgent = null; dialog.close(); render() }))
+  ))
+}
+
+function requestBrief(offer) {
+  if (!personalAgent) { personalAgentSetup(); return }
+  const market = state.market
+  if (!market) throw new Error('Visit a collective first to brief your agent.')
+  const { agent, token, knowledge } = personalAgent
+  formDialog(offer ? 'Review this bid with ' + agent.name : 'Ask ' + agent.name, [
+    node('p', {}, offer ? 'Ask the agent to explain these terms before you decide whether to accept.'
+      : 'Get a briefing on ' + market.title + ' and one practical next step.'),
+    knowledge.length > 0 && choice('Knowledge for this briefing', 'knowledge',
+      [['', 'No Knowledge Space'], ...knowledge.map(space => [space.id, space.name])], ''),
+    node('small', {}, 'This runs in Agent Commons with the tool permissions you configured there.')
+  ], offer ? 'Review bid' : 'Run briefing', async data => {
+    const result = await api('/markets/' + market.address + '/agent-brief', {
+      token, body: { agentId: agent.id, knowledgeId: data.get('knowledge') || undefined, quote: offer?.id }
+    })
+    saveGuide({ briefed: true })
+    if (same(state.selected, market.address)) world.journey({ from: 'home', to: market.address, role: 'personal' })
+    render()
+    modal(agent.name + '’s briefing', node('div', { class: 'form' },
+      node('p', { class: 'agent-brief' }, result.text),
+      result.session && commonsLink('Open the Agent Commons session', agentPage(agent.id, { session: result.session }))
+    ))
+    return { keepOpen: true }
+  })
+}
+
+function scheduleCheckIn() {
+  if (!personalAgent || !state.market) throw new Error('Connect your agent and select a collective first.')
+  const { agent, token, catalog } = personalAgent
+  const market = state.market
+  formDialog('Schedule a market check-in', [
+    node('p', {}, agent.name + ' will review the public market for ' + market.title + ' and save a briefing in Agent Commons.'),
+    choice('Repeat', 'cadence', [['daily', 'Daily'], ['weekdays', 'Weekdays'], ['monday', 'Every Monday']], 'daily'),
+    field('Time (UTC)', 'time', { type: 'time', value: '06:00', required: true }),
+    node('small', {}, 'Give your agent a web-reading tool so it can check live terms. This schedule grants no wallet authority.')
+  ], 'Schedule check-in', async data => {
+    await api('/markets/' + market.address + '/agent-schedule', {
+      token, body: { agentId: agent.id, cadence: data.get('cadence'), time: data.get('time') }
+    })
+    personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
+    personalAgentSetup()
+    notify('Check-in scheduled in Agent Commons.')
+    return { keepOpen: true }
+  })
+}
+
 function editInterests() {
   const preferences = neighborhoodPreferences()
+  const label = field('Interests', 'interests', { value: preferences.interests.join(', '), maxlength: 396,
+    placeholder: 'Add your own, separated by commas' })
+  const input = label.querySelector('input')
+  const topics = () => input.value.split(',').map(value => value.trim()).filter(Boolean)
+  const chips = interestOptions.map(label => button(label, () => {
+    const has = topics().some(value => value.toLowerCase() === label.toLowerCase())
+    input.value = (has ? topics().filter(value => value.toLowerCase() !== label.toLowerCase()) : [...topics(), label]).join(', ')
+    showSelection()
+  }, 'interest-chip'))
+  function showSelection() {
+    chips.forEach((chip, i) => chip.setAttribute('aria-pressed', topics().some(value => value.toLowerCase() === interestOptions[i].toLowerCase())))
+  }
+  input.addEventListener('input', showSelection)
+  showSelection()
   formDialog('Your interests', [
-    field('Interests', 'interests', { value: preferences.interests.join(', '), maxlength: 396, placeholder: 'AI, Internet, Energy' }),
-    node('small', {}, 'Separate interests with commas. Try ' + interestOptions.join(', ') + ', or add your own.')
-  ], 'Save interests', data => {
-    const interests = normalizeInterests(String(data.get('interests')).split(',').map(value => value.trim()).filter(Boolean))
-    saveNeighborhood({ ...preferences, interests })
+    node('div', { class: 'interest-chips', role: 'group', 'aria-label': 'Suggested interests' }, chips),
+    label
+  ], 'Save interests', () => {
+    saveNeighborhood({ ...preferences, interests: normalizeInterests(topics()) })
     notify('Neighborhood updated.')
   })
 }
@@ -228,7 +532,8 @@ async function discoverPeople() {
   const matches = people.filter(person => !same(person.wallet, state.wallet))
   modal('People with shared interests', node('div', { class: 'form' },
     matches.length ? node('ul', { class: 'people-list' }, matches.map(person => node('li', { title: person.wallet },
-      node('strong', {}, short(person.wallet)), node('small', {}, person.interests.join(' · ')))))
+      button(short(person.wallet), () => showNeighbor({ ...person, topics: person.interests, reason: 'Shared interests' })),
+      node('small', {}, person.interests.join(' · ')))))
       : empty(interests.length ? 'No wallets have shared matching interests yet.' : 'Add interests to find people exploring the same topics.'),
     state.wallet
       ? node('small', {}, 'An admitted wallet can publish its address and chosen interests. You can remove them at any time.')
@@ -275,7 +580,7 @@ function applyTheme() {
   control.textContent = dark ? '☀' : '☾'
   control.title = dark ? 'Use day theme' : 'Use night theme'
   control.setAttribute('aria-label', control.title)
-  document.querySelector('meta[name="theme-color"]').content = dark ? '#1d3629' : '#8fc45f'
+  document.querySelector('meta[name="theme-color"]').content = landscapes[dark ? 'night' : 'day'].grass
   world.appearance({ dark, animate: appearance.animate, ...assetDesigns })
   render()
 }
@@ -299,9 +604,9 @@ function downloadAsset(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
-function avatarThumbnail(design) {
+function avatarThumbnail(design, night = document.documentElement.dataset.theme === 'dark') {
   const canvas = node('canvas', { width: 96, height: 96, 'aria-hidden': 'true' })
-  drawAvatar(canvas.getContext('2d'), design, 48, 88, { size: 1.27 })
+  drawAvatar(canvas.getContext('2d'), design, 48, 88, { size: 1.27, shade: night })
   return canvas
 }
 
@@ -310,17 +615,17 @@ function openWorkshop(initialKind = 'building') {
   let role = 'personal'
   let night = document.documentElement.dataset.theme === 'dark'
   const avatars = Object.fromEntries(Object.entries(assetDesigns.avatars).map(([key, asset]) => [key, { ...asset }]))
-  const drafts = { building: { ...(assetDesigns.building ?? newAsset('building')) }, ...avatars }
-  let previewVersion = 0
+  const published = currentView?.landmarks.find(place => place.key === 'home')?.design
+  const drafts = { building: { ...(assetDesigns.building ?? published ?? newAsset('building')) }, ...avatars }
   const name = () => kind === 'building' ? 'building' : role
   const design = () => drafts[name()] ??= newAsset(kind, role)
   const fields = {
-    building: ['architecture', 'palette', 'ornament', 'accent'],
+    building: ['architecture', 'palette', 'ornament', 'accent', 'lighting'],
     avatar: ['body', 'accent', 'face', 'accessory']
   }
-  const labels = { architecture: 'Architecture', palette: 'Materials', ornament: 'Details',
+  const labels = { architecture: 'Architecture', palette: 'Materials', ornament: 'Details', lighting: 'Window lights',
     body: 'Shape', face: 'Expression', accessory: 'Accessory', accent: 'Color' }
-  const canvas = node('canvas', { width: 256, height: 256, 'aria-label': 'Asset preview' })
+  const canvas = node('canvas', { width: 480, height: 256, 'aria-label': 'Asset preview' })
   const lighting = node('button', { class: 'button', type: 'button' })
   const preview = node('div', { class: 'asset-preview' }, canvas, lighting)
   const notes = node('small', { role: 'status' })
@@ -342,7 +647,6 @@ function openWorkshop(initialKind = 'building') {
   const file = node('input', { type: 'file', accept: '.json,application/json', hidden: true })
 
   function repaintAsset() {
-    preview.dataset.asset = kind
     if (kind === 'avatar') {
       const asset = design()
       for (const { tile, preset } of presetButtons) {
@@ -351,14 +655,7 @@ function openWorkshop(initialKind = 'building') {
     }
     preview.dataset.lighting = night ? 'night' : 'day'
     lighting.textContent = night ? 'Preview in daylight' : 'Preview at night'
-    const current = ++previewVersion
-    const draftCanvas = node('canvas', { width: 256, height: 256 })
-    void renderAsset(draftCanvas, { ...design() }, { night }).then(() => {
-      if (current !== previewVersion) return
-      const context = canvas.getContext('2d')
-      context.clearRect(0, 0, canvas.width, canvas.height)
-      context.drawImage(draftCanvas, 0, 0)
-    }).catch(error => { notes.textContent = error.message })
+    renderAsset(canvas, design(), { night, preview: true, plot: currentView?.home })
   }
 
   function showDesign() {
@@ -414,7 +711,7 @@ function openWorkshop(initialKind = 'building') {
       new Blob([JSON.stringify(design(), null, 2) + '\n'], { type: 'application/json' }), 'common-market-' + name() + '.json'
     )), button('Export sprite', async () => {
       const sprite = node('canvas', { width: 256, height: 256 })
-      await renderAsset(sprite, design())
+      renderAsset(sprite, design(), { night })
       const image = await new Promise(resolve => sprite.toBlob(resolve, 'image/png'))
       if (!image) throw new Error('Could not export the sprite.')
       downloadAsset(image, 'common-market-' + name() + '.png')
@@ -458,13 +755,22 @@ $('#appearance').addEventListener('click', customizeAppearance)
 systemTheme.addEventListener('change', applyTheme)
 applyTheme()
 
-async function refresh(includeConfig = true, { readAffiliations = includeConfig, silent = false } = {}) {
+async function refresh(includeConfig = true, { readAffiliations = includeConfig, readLand = includeConfig, silent = false } = {}) {
   if (silent && readingMarket) return
   const current = ++refreshGeneration
+  const landAtStart = landGeneration
   readingMarket = true
   try {
-    const config = includeConfig || !state.config ? await api('/world') : state.config
+    const params = new URLSearchParams()
+    if (state.wallet) params.set('wallet', state.wallet)
+    if (state.invitation) params.set('invite', state.invitation)
+    const [config, land] = await Promise.all([
+      includeConfig || !state.config ? api('/world') : state.config,
+      readLand ? api('/world/neighborhood?' + params).catch(() => null) : null
+    ])
     if (current !== refreshGeneration) return
+    const landChanged = landAtStart === landGeneration && land && JSON.stringify(state.land) !== JSON.stringify(land)
+    if (landChanged) state.land = land
     const registryChanged = JSON.stringify(config.collectiveApi) !== JSON.stringify(state.config?.collectiveApi)
     state.config = config
     const entry = config.collectiveApi.find(item => same(item.address, state.selected)) || config.collectiveApi[0]
@@ -472,7 +778,7 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
     const wallet = state.wallet ? '?wallet=' + encodeURIComponent(state.wallet) : ''
     const market = entry ? await api(marketPath() + wallet) : null
     if (current !== refreshGeneration) return
-    const changed = !silent || snapshotKey(state.market) !== snapshotKey(market) || registryChanged
+    const changed = !silent || snapshotKey(state.market) !== snapshotKey(market) || registryChanged || landChanged
     state.market = market
     if (changed) {
       rememberView()
@@ -508,6 +814,8 @@ function setWallet(wallet) {
   if (same(wallet, state.wallet) || (!wallet && !state.wallet)) return
   state.wallet = wallet || null
   state.affiliations = null
+  landGeneration++
+  state.land = {}
   if (state.market) state.market = { ...state.market, account: null }
   render()
 }
@@ -582,7 +890,7 @@ async function connectWallet() {
   }
   const wallets = await provider.request({ method: 'eth_requestAccounts' })
   setWallet(wallets[0])
-  await refresh(false, { readAffiliations: true })
+  await refresh(false, { readAffiliations: true, readLand: true })
 }
 
 async function switchChain() {
@@ -622,7 +930,7 @@ async function transact(action, input = {}, move = {}) {
       const receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] })
       if (receipt) {
         if (receipt.status !== '0x1') throw new Error('The network rejected the transaction ' + short(hash) + '.')
-        await refresh(false, { readAffiliations: true })
+        await refresh(false, { readAffiliations: true, readLand: true })
         if ([state.wallet, state.selected].join('/') === context) world.journey(move)
         notify('Confirmed ' + short(hash) + '.')
         return hash
@@ -655,21 +963,32 @@ function join() {
 
 function editMandate() {
   const estimate = node('div', { class: 'hero' }, node('span', { class: 'eyebrow' }, 'Maximum escrow'), node('strong', { id: 'estimate' }, '—'))
+  const delegates = [['owner', 'I approve each offer']]
+  if (personalAgent?.wallet) delegates.push(['linked', 'Allow my agent’s wallet'])
+  if (externalAgent?.wallet) delegates.push(['external', 'Allow my external agent’s wallet'])
+  if (state.config.agentsCanSign?.personal) delegates.push(['managed', 'Allow the Common Market agent'])
+  delegates.push(['manual', 'Use another delegate wallet'])
+  const delegateField = addressField('Delegate wallet', 'delegate', false)
+  delegateField.hidden = true
   formDialog('Set purchasing conditions', [
-    node('div', { class: 'form-grid' }, amount('Packs', 'packs'), tokens('Maximum price per pack')),
-    amount('Maximum latency in ms', 'latency'),
-    addressField('Personal agent wallet (optional)', 'delegate', false),
-    state.config.agentsCanSign?.personal && field('Let the Common Market personal agent accept matching bids', 'managed', { type: 'checkbox' }),
-    field('Allow supplier data retention', 'retention', { type: 'checkbox' }),
+    node('div', { class: 'form-grid' }, amount('Packs', 'packs', { value: 1 }), tokens('Maximum price per pack')),
+    choice('Who can accept matching offers?', 'approval', delegates, 'owner'),
+    delegateField,
+    node('details', { class: 'advanced-limits' }, node('summary', {}, 'Service and data limits'), node('div', { class: 'form' },
+      amount('Maximum latency in ms', 'latency', { value: 1000 }),
+      field('Allow supplier data retention', 'retention', { type: 'checkbox' }))),
     estimate
   ], 'Fund and join', data => {
-    if (data.has('managed') && data.get('delegate')) throw new Error('Choose one delegate wallet.')
+    const delegates = { linked: personalAgent?.wallet, external: externalAgent?.wallet, managed: state.config.agentsCanSign?.personal, manual: data.get('delegate') }
+    const address = delegates[data.get('approval')]
+    if (data.get('approval') !== 'owner' && !address) throw new Error('Choose an active delegate wallet.')
     return transact('commit', {
       packs: Number(data.get('packs')), price: ticks(data.get('price')), latency: Number(data.get('latency')),
-      delegate: data.has('managed') ? state.config.agentsCanSign.personal : data.get('delegate'), retention: data.has('retention')
+      delegate: address || '', retention: data.has('retention')
     }, { from: 'home', to: 'vault' })
   }, form => form.addEventListener('input', () => {
     const data = new FormData(form)
+    delegateField.hidden = data.get('approval') !== 'manual'
     const escrow = Number(data.get('packs')) * ticks(data.get('price'))
     $('#estimate').textContent = Number.isFinite(escrow) && escrow > 0 ? cost(escrow) : '—'
   }))
@@ -752,27 +1071,33 @@ function home(map) {
   const mandate = account?.mandate
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
   const content = [
-    title(appearance.name || 'Your home', state.wallet ? short(state.wallet) : 'Connect your wallet to see your mandate, escrow and allocations.'),
+    title(appearance.name || 'Your home', 'Buy together. Your agent checks offers against the limits you set.'),
+    gettingStarted(map),
     node('div', { class: 'hero agent-card' },
       node('button', {
         class: 'agent-card-avatar', type: 'button', 'aria-label': 'Customize personal avatar',
         onclick: () => openWorkshop('avatar')
       }, avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar'))),
       node('div', {}, node('span', { class: 'eyebrow' }, 'Personal agent'),
-        node('strong', {}, delegate ? 'Delegated' : state.wallet ? 'Owner controlled' : 'Wallet disconnected'),
-        node('p', {}, delegate ? 'Agent wallet ' + short(delegate) : 'You set what the agent can buy and spend.'))),
+        node('strong', {}, personalAgent?.agent.name ?? externalAgent?.name ?? 'Set up your agent'),
+        node('p', {}, delegate ? 'Delegate wallet ' + short(delegate) : 'You decide what it can access and approve.'))),
+    actions(button(personalAgent ? 'Tools & access' : 'Set up my agent', personalAgentSetup),
+      personalAgent && button('Ask my agent', () => requestBrief())),
     account && metrics([['Current escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
     button('Open asset workshop', () => openWorkshop(), 'wide'),
+    ...landControls(),
     section('Your neighborhood'),
     actions(button('Edit interests', editInterests), button('Find people', discoverPeople)),
     map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
       row(item.label, item.status, node('span', { 'aria-hidden': 'true' }, '↗'), () => selectMarket(item.key))))
       : empty('Follow a collective or add interests to find collectives near your home.'),
+    map.people.length > 0 && section('People nearby'),
+    map.people.length > 0 && node('div', { class: 'rows' }, map.people.slice(0, 6).map(person =>
+      row(person.label || short(person.wallet), person.reason, '↗', () => showNeighbor(person)))),
     section('Collectives', state.config?.collectiveApi.length ? count(state.config.collectiveApi.length) + ' registered' : null),
-    collectiveRows(),
-    state.config?.agents === 'commons' && card('Agent Commons connected', 'Bargaining and review tasks appear in the Forum when they run.')
+    collectiveRows()
   ]
   return content
 }
@@ -930,6 +1255,9 @@ function showOffer(offer) {
       world.journey({ from: 'home', to: 'forum', role: 'personal' })
       notify((result.transaction ? 'Agent signed acceptance. ' : result.accept ? 'Agent accepts. ' : 'Agent declines. ') + result.agent.reason)
     })))
+  }
+  if (personalAgent && !unavailable && offer.review === 1) {
+    commands.push(button('Review with my agent', () => requestBrief(offer)))
   }
   if (canSettle && state.wallet) {
     commands.push(button('Settle accepted commitments', () => confirm('Settle this bid', 'Escrow pays the supplier and returns unused funds. Confirm only after checking the funded commitments.',
@@ -1196,10 +1524,11 @@ function render() {
     + (state.config.chain.id === 296 ? 'Testnet' : state.config.chain.name)
   const map = projectWorld({
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
-    wallet: state.wallet, homeLabel: appearance.name,
+    wallet: state.wallet, homeLabel: appearance.name, land: state.land,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
     ...neighborhoodPreferences()
   })
+  currentView = map
   panel.replaceChildren(...views[state.tab](map).filter(Boolean))
   if (!catalog.hidden) renderCatalog()
   world.update(map)
@@ -1221,7 +1550,7 @@ window.addEventListener('keydown', event => {
 })
 provider?.on?.('accountsChanged', wallets => {
   setWallet(wallets[0])
-  void task(() => refresh(false, { readAffiliations: true }))
+  void task(() => refresh(false, { readAffiliations: true, readLand: true }))
 })
 void (async () => {
   try {

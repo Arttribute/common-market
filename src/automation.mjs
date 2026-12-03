@@ -20,26 +20,26 @@ export function createMarketSigner(key, connection) {
   }
 }
 
-export async function withSigner(store, signer, task) {
-  const lock = await store.signerLocks.findOneAndUpdate({
-    _id: signer.address,
-    expires: { $lt: new Date() }
-  }, {
-    $set: { expires: new Date(Date.now() + 65000) }
-  }, { returnDocument: 'after' }).lean()
+export function withSigner(store, signer, task) {
+  return withMarketLock(store, signer.address, 'That agent wallet has another action in progress.', task)
+}
+
+export async function withMarketLock(store, id, message, task) {
+  const now = new Date()
+  const expires = new Date(now.getTime() + 65000)
+  const lock = await store.signerLocks.findOneAndUpdate({ _id: id, expires: { $lt: now } },
+    { $set: { expires } }, { returnDocument: 'after' }).lean()
   if (!lock) {
     try {
-      await store.signerLocks.create({ _id: signer.address, expires: new Date(Date.now() + 65000) })
+      await store.signerLocks.create({ _id: id, expires })
     } catch (error) {
-      if (error.code === 11000) {
-        throw Object.assign(new Error('That agent wallet has another action in progress.'), { statusCode: 409 })
-      }
+      if (error.code === 11000) throw Object.assign(new Error(message), { statusCode: 409 })
       throw error
     }
   }
   try {
     return await task()
   } finally {
-    await store.signerLocks.deleteOne({ _id: signer.address })
+    await store.signerLocks.deleteOne({ _id: id, expires })
   }
 }

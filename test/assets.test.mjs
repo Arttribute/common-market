@@ -27,3 +27,12 @@ test('legacy pixel avatars import as editable mascots and retain their color', (
   })
   assert.throws(() => parseAsset({ ...legacy, hair: 'unknown' }, 'avatar'), /unsupported/)
 })
+
+test('saved buildings gain controllable lighting and retain their original design choices', () => {
+  const existing = {
+    schema: 'common-market.asset', version: 1, type: 'building',
+    architecture: 'bazaar', palette: 'moss', ornament: 'lanterns', accent: 'coral'
+  }
+  assert.deepEqual(parseAsset(existing, 'building'), { ...existing, version: 2, lighting: 'amber' })
+  assert.throws(() => parseAsset({ ...newAsset('building'), lighting: 'url(example)' }, 'building'), /lighting/)
+})

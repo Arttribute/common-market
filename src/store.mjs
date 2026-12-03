@@ -61,6 +61,20 @@ const presenceSchema = new Schema({
   createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'storefront_applications' })
 
+const homeSchema = new Schema({
+  _id: { type: String, required: true },
+  group: { type: String, required: true },
+  wallet: { type: String, required: true },
+  plotId: { type: String, default: null },
+  invitedBy: { type: String, default: null },
+  inviteCode: String,
+  label: String,
+  design: Schema.Types.Mixed,
+  signedAt: { type: Number, required: true }
+}, { versionKey: false, collection: 'home_plots' })
+homeSchema.index({ group: 1, plotId: 1 }, { unique: true, partialFilterExpression: { plotId: { $type: 'string' } } })
+homeSchema.index({ group: 1, inviteCode: 1 })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -77,9 +91,10 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const usage = connection.model('InferenceUsage', usageSchema)
     const profiles = connection.model('InterestProfile', profileSchema)
     const presences = connection.model('StorefrontApplication', presenceSchema)
-    await Promise.all([markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(), presences.init()])
+    const homes = connection.model('HomePlot', homeSchema)
+    await Promise.all([markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(), presences.init(), homes.init()])
     return {
-      markets, reports, signerLocks, usage, profiles, presences,
+      markets, reports, signerLocks, usage, profiles, presences, homes,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

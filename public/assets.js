@@ -1,8 +1,13 @@
+import { drawBuilding, illustration, landscapes } from './buildings.js'
+import { buildings } from './town-map.js'
+
 export const styles = {
-  architecture: { cottage: 'Victorian cottage', tower: 'Art deco tower', forum: 'Jade roof hall', bazaar: 'Domed bazaar', vault: 'Classical hall' },
+  architecture: { cottage: 'Victorian cottage', tower: 'Art deco tower', forum: 'Jade roof hall', bazaar: 'Domed bazaar',
+    vault: 'Classical hall', stonehouse: 'Carved sandstone', glasshouse: 'Glass storefront' },
   palette: { original: 'Original', rosewood: 'Rosewood', dusk: 'Indigo', moss: 'Moss', sandstone: 'Sandstone' },
   accent: { brass: 'Honey', jade: 'Jade', berry: 'Berry', blue: 'River blue', ink: 'Charcoal', coral: 'Coral', lilac: 'Lilac' },
-  ornament: { garden: 'Window garden', lanterns: 'Lanterns', banner: 'Banner', plain: 'Plain stone' },
+  ornament: { garden: 'Window garden', lanterns: 'Lanterns', banner: 'Banner', plain: 'Standard trim' },
+  lighting: { amber: 'Warm amber', honey: 'Candlelight', pearl: 'Soft white' },
   body: { pebble: 'Pebble', bell: 'Bell', capsule: 'Capsule', seed: 'Seed', acorn: 'Acorn', petal: 'Petal' },
   face: { bright: 'Bright eyes', calm: 'Calm', curious: 'Curious', visor: 'Visor' },
   accessory: { none: 'None', glasses: 'Glasses', cap: 'Cap', antenna: 'Antenna', leaf: 'Leaf', scarf: 'Scarf', earmuffs: 'Earmuffs' }
@@ -12,10 +17,6 @@ export const roles = {
 }
 
 const schema = 'common-market.asset'
-const palette = { original: 0, rosewood: -25, dusk: 137, moss: 45, sandstone: 11 }
-const accent = { brass: '#e3ad64', jade: '#65a28c', berry: '#ba6a88', blue: '#739dc0', ink: '#3e5659', coral: '#d98466', lilac: '#a789c6' }
-const spriteWidths = { cottage: 148, tower: 139, vault: 156, forum: 156, bazaar: 149, tree: 78 }
-
 const presets = {
   pebble: { body: 'pebble', accent: 'berry', face: 'bright', accessory: 'scarf' },
   bell: { body: 'bell', accent: 'brass', face: 'calm', accessory: 'earmuffs' },
@@ -32,7 +33,7 @@ export const avatarPresets = Object.entries(presets).map(([name, design]) => ({
 
 export function newAsset(type, role = 'personal') {
   if (type === 'avatar') return { schema, version: 2, type, ...presets[Object.hasOwn(defaults, role) ? defaults[role] : 'pebble'] }
-  return { schema, version: 1, type, architecture: 'cottage', palette: 'original', ornament: 'plain', accent: 'brass' }
+  return { schema, version: 2, type, architecture: 'cottage', palette: 'original', ornament: 'plain', accent: 'brass', lighting: 'amber' }
 }
 
 const legacyBodies = { jacket: 'pebble', apron: 'seed', cloak: 'bell', waistcoat: 'capsule' }
@@ -52,6 +53,7 @@ export function parseAsset(value, type) {
       ...asset, body: legacyBodies[value.outfit], accent: value.accent, accessory: legacyAccessories[value.hair]
     }, type)
   }
+  if (type === 'building' && value.version === 1) return parseAsset({ ...value, version: 2, lighting: 'amber' }, type)
   if (value.version !== asset.version) throw new Error('This asset format version is unsupported.')
   for (const key of Object.keys(asset).slice(3)) {
     if (typeof value[key] !== 'string' || !Object.hasOwn(styles[key], value[key])) throw new Error('The design has an unsupported ' + key + '.')
@@ -60,133 +62,50 @@ export function parseAsset(value, type) {
   return asset
 }
 
+const buildingPalettes = {
+  cottage: ['original', 'rosewood', 'sandstone'],
+  tower: ['original', 'dusk', 'moss'],
+  forum: ['original', 'moss', 'dusk'],
+  bazaar: ['original', 'moss', 'sandstone'],
+  vault: ['original', 'sandstone', 'dusk'],
+  stonehouse: ['original', 'sandstone', 'rosewood'],
+  glasshouse: ['original', 'dusk', 'rosewood']
+}
+
 export function generateAsset(type, role) {
   const asset = newAsset(type, role)
-  const random = crypto.getRandomValues(new Uint16Array(4))
-  Object.keys(asset).slice(3).forEach((key, index) => {
-    const collection = Object.keys(styles[key])
+  const keys = Object.keys(asset).slice(3)
+  const random = crypto.getRandomValues(new Uint16Array(keys.length))
+  keys.forEach((key, index) => {
+    const collection = key === 'palette' ? buildingPalettes[asset.architecture] : Object.keys(styles[key])
     asset[key] = collection[random[index] % collection.length]
   })
   return asset
 }
 
-let atlasPromise
-export function loadAtlas() {
-  atlasPromise ??= new Promise((resolve, reject) => {
-    const image = new Image()
-    image.addEventListener('error', () => reject(new Error('The town sprite atlas could not load.')), { once: true })
-    image.addEventListener('load', () => {
-      const canvas = document.createElement('canvas')
-      canvas.width = image.naturalWidth
-      canvas.height = image.naturalHeight
-      const pixels = canvas.getContext('2d', { willReadFrequently: true })
-      pixels.drawImage(image, 0, 0)
-      const names = ['cottage', 'tower', 'vault', 'forum', 'bazaar', 'tree']
-      const atlas = Object.fromEntries(names.map((name, index) => {
-        const width = Math.floor(canvas.width / 3)
-        const height = Math.floor(canvas.height / 2)
-        const x = index % 3 * width
-        const y = Math.floor(index / 3) * height
-        const { data } = pixels.getImageData(x, y, width, height)
-        let left = width
-        let right = 0
-        let top = height
-        let bottom = 0
-        for (let row = 0; row < height; row++) {
-          for (let column = 0; column < width; column++) {
-            if (data[(row * width + column) * 4 + 3] < 32) continue
-            left = Math.min(left, column)
-            right = Math.max(right, column)
-            top = Math.min(top, row)
-            bottom = Math.max(bottom, row)
-          }
-        }
-        return [name, { image, x: x + left, y: y + top, width: right - left + 1, height: bottom - top + 1 }]
-      }))
-      resolve(atlas)
-    }, { once: true })
-    image.src = '/market-atlas.webp'
-  })
-  return atlasPromise
-}
-
-export function drawSprite(ctx, atlas, kind, x, y, size = 1) {
-  const frame = atlas?.[kind]
-  if (!frame || frame.width < 1 || frame.height < 1) return false
-  const width = spriteWidths[kind] * size
-  const height = width * frame.height / frame.width
-  ctx.drawImage(frame.image, frame.x, frame.y, frame.width, frame.height,
-    Math.round(x - width / 2), Math.round(y - height), width, height)
-  return true
-}
-
-function pixel(ctx, x, y, width, height, color) {
-  ctx.fillStyle = color
-  ctx.fillRect(Math.round(x), Math.round(y), width, height)
-}
-
-export function drawBuilding(ctx, atlas, asset, x, y, { night = false, size = 1, maxWidth = Infinity, maxHeight = Infinity } = {}) {
-  const frame = atlas?.[asset.architecture]
-  if (!frame) return false
-  const width = spriteWidths[asset.architecture]
-  size = Math.min(size, maxWidth / width, maxHeight / (width * frame.height / frame.width))
-  ctx.save()
-  ctx.translate(x, y)
-  ctx.scale(size, size)
-  ctx.imageSmoothingEnabled = false
-  ctx.filter = 'hue-rotate(' + palette[asset.palette] + 'deg)' + (night ? ' brightness(.68) saturate(.87)' : '')
-  const rendered = drawSprite(ctx, atlas, asset.architecture, 0, 0, 1)
-  ctx.restore()
-  if (!rendered) return false
-
-  ctx.save()
-  ctx.translate(x, y)
-  ctx.scale(size, size)
-  const color = accent[asset.accent]
-  if (asset.ornament === 'garden') {
-    for (const dx of [-48, 42]) {
-      pixel(ctx, dx - 7, -13, 14, 7, '#486b4b')
-      pixel(ctx, dx - 5, -15, 9, 3, '#82a064')
-      pixel(ctx, dx - 2, -17, 5, 5, color)
-      pixel(ctx, dx - 8, -7, 16, 5, '#a36649')
-    }
-  }
-  if (asset.ornament === 'lanterns') {
-    for (const dx of [-47, 47]) {
-      pixel(ctx, dx, -34, 2, 7, '#463736')
-      pixel(ctx, dx - 4, -28, 10, 12, color)
-      pixel(ctx, dx - 2, -26, 6, 8, '#f9d795')
-      pixel(ctx, dx - 5, -17, 12, 2, '#53413d')
-    }
-  }
-  if (asset.ornament === 'banner') {
-    pixel(ctx, 29, -49, 23, 3, '#5e4940')
-    pixel(ctx, 34, -46, 14, 20, color)
-    pixel(ctx, 35, -46, 2, 18, '#f0d69a')
-    pixel(ctx, 42, -39, 3, 6, '#f0d69a')
-    pixel(ctx, 38, -26, 7, 3, color)
-  }
-  ctx.restore()
-  return true
-}
-
 const silhouettes = {
-  pebble: 'M-21 -31 C-21 -44 -11 -50 1 -50 C13 -50 23 -43 23 -32 C23 -20 14 -15 0 -15 C-14 -15 -22 -20 -21 -31Z',
-  bell: 'M-24 -21 C-25 -27 -19 -33 -16 -41 Q-12 -52 0 -52 Q12 -52 16 -41 C19 -33 25 -27 24 -21 Q21 -14 0 -15 Q-21 -14 -24 -21Z',
-  capsule: 'M-20 -32 C-20 -45 -12 -54 0 -54 C12 -54 20 -45 20 -32 V-28 Q20 -15 0 -15 Q-20 -15 -20 -28Z',
-  seed: 'M-21 -28 C-21 -42 -7 -50 6 -52 Q13 -54 17 -47 C24 -39 23 -25 15 -19 C2 -10 -21 -17 -21 -28Z',
-  acorn: 'M-23 -35 C-23 -44 -12 -50 0 -50 C11 -50 23 -44 23 -35 Q23 -21 5 -15 Q0 -12 -5 -15 Q-23 -21 -23 -35Z',
-  petal: 'M-20 -35 Q-23 -49 -11 -51 Q-4 -53 0 -47 Q6 -53 13 -51 Q23 -48 21 -36 C31 -29 17 -14 0 -15 C-15 -14 -29 -24 -20 -35Z'
+  pebble: ['M-24 -29 C-25 -43 -15 -52 1 -51 C16 -52 25 -44 24 -31 C24 -20 15 -14 0 -14 C-15 -14 -23 -20 -24 -29Z',
+    'M-19 -25 Q-16 -19 -9 -17 M13 -17 Q20 -21 21 -27'],
+  bell: ['M-24 -21 C-25 -27 -19 -34 -16 -42 Q-12 -54 0 -54 Q12 -54 16 -42 C19 -34 25 -27 24 -21 Q21 -13 0 -15 Q-21 -13 -24 -21Z',
+    'M-21 -21 Q0 -15 21 -21 M-14 -42 Q-11 -48 -6 -50'],
+  capsule: ['M-22 -33 C-22 -47 -12 -53 0 -53 C12 -53 22 -47 22 -33 V-26 Q22 -14 0 -14 Q-22 -14 -22 -26Z',
+    'M-18 -35 V-27 Q-18 -20 -12 -18 M17 -38 Q19 -34 19 -30'],
+  seed: ['M-23 -29 C-22 -42 -8 -50 7 -53 Q14 -55 19 -46 C27 -38 24 -26 16 -19 C4 -10 -23 -16 -23 -29Z',
+    'M3 -48 Q8 -50 12 -49 M12 -19 Q19 -24 21 -28'],
+  acorn: ['M-24 -35 C-24 -46 -13 -52 0 -52 C13 -52 24 -46 24 -35 Q24 -23 12 -17 Q3 -14 0 -12 Q-3 -14 -12 -17 Q-24 -23 -24 -35Z',
+    'M-21 -38 Q-16 -48 0 -49 Q16 -48 21 -38'],
+  petal: ['M-19 -39 Q-21 -51 -12 -52 Q-5 -55 0 -48 Q8 -55 15 -50 Q22 -46 21 -38 C31 -34 26 -25 20 -23 Q19 -14 8 -15 Q0 -11 -8 -15 Q-19 -14 -20 -23 C-28 -25 -31 -34 -19 -39Z',
+    'M-20 -29 Q-23 -32 -19 -35 M16 -18 Q20 -20 20 -25']
 }
 
 const materials = {
-  brass: ['#fff2b2', '#f2bf5c', '#ca813d'],
-  jade: ['#e0f7b3', '#84c58f', '#428278'],
-  berry: ['#ffdeef', '#db88ab', '#a04e7d'],
-  blue: ['#d6eeff', '#7faee8', '#506cab'],
-  ink: ['#ccd6e1', '#8e9dac', '#4f5d75'],
-  coral: ['#ffdfb8', '#ee9d78', '#b85e59'],
-  lilac: ['#f2e8ff', '#af97df', '#775fa6']
+  brass: ['#f9df99', '#dcb258', '#a76c38', '#61422c'],
+  jade: ['#c6e9aa', '#7cb08d', '#418273', '#2b5249'],
+  berry: ['#f6bacf', '#cb6794', '#9c3c74', '#612b53'],
+  blue: ['#c9e3f5', '#80afd5', '#4d77a9', '#30476e'],
+  ink: ['#cbd4dd', '#8492a4', '#515d76', '#363b53'],
+  coral: ['#f6cfad', '#d98d6e', '#a85a55', '#663f47'],
+  lilac: ['#eedafb', '#ab8fcf', '#775f9c', '#4c406f']
 }
 
 const outlines = new Map()
@@ -197,8 +116,10 @@ function pathFill(ctx, shape, fill, stroke, width = 1.4) {
     path = new Path2D(shape)
     outlines.set(shape, path)
   }
-  ctx.fillStyle = fill
-  ctx.fill(path)
+  if (fill) {
+    ctx.fillStyle = fill
+    ctx.fill(path)
+  }
   if (stroke) {
     ctx.strokeStyle = stroke
     ctx.lineWidth = width
@@ -218,16 +139,19 @@ function oval(ctx, x, y, rx, ry, color, stroke, width = 1.3) {
   }
 }
 
-function avatarFace(ctx, face) {
-  const ink = '#28263c'
+function avatarFace(ctx, face, shade) {
+  const ink = '#302a38'
   if (face === 'visor') {
     const gradient = ctx.createLinearGradient(0, -39, 0, -20)
-    gradient.addColorStop(0, '#485978')
-    gradient.addColorStop(1, '#25253b')
+    gradient.addColorStop(0, '#496174')
+    gradient.addColorStop(1, '#212b3c')
     pathFill(ctx, 'M-12 -37 Q0 -40 12 -37 Q16 -36 16 -32 V-25 Q16 -20 11 -20 Q0 -18 -11 -20 Q-16 -20 -16 -25 V-32 Q-16 -36 -12 -37Z',
       gradient, ink, 1.7)
     pathFill(ctx, 'M-12 -34 Q-5 -37 5 -35 L0 -33 Q-7 -34 -12 -31Z', '#aecadd85')
-    for (const x of [-6.4, 6.4]) oval(ctx, x, -29.3, 2.3, 2.6, '#aef6d6')
+    for (const x of [-6.4, 6.4]) {
+      if (shade) oval(ctx, x, -29.3, 3.8, 4, '#a2d3d33d')
+      oval(ctx, x, -29.3, 2.3, 2.75, '#c6f0e1')
+    }
     pathFill(ctx, 'M-2 -26 Q0 -24.5 2 -26 Q1.5 -22.4 0 -22.4 Q-1.5 -22.4 -2 -26Z', '#b7edda')
     return
   }
@@ -253,7 +177,7 @@ function avatarFace(ctx, face) {
   }
 }
 
-function avatarAccessory(ctx, accessory, colors) {
+function avatarAccessory(ctx, accessory, colors, shade) {
   const rim = '#342a3a'
   if (accessory === 'glasses') {
     const lens = ctx.createLinearGradient(0, -37, 0, -24)
@@ -268,14 +192,16 @@ function avatarAccessory(ctx, accessory, colors) {
     pathFill(ctx, 'M-20 -45 Q0 -50 20 -45 L17 -42 Q2 -38 -18 -42Z', '#f5d5a1', rim)
   } else if (accessory === 'antenna') {
     pathFill(ctx, 'M2 -50 Q4 -59 11 -61 Q14 -62 16 -60 L15 -58 Q8 -59 5 -50Z', rim)
-    oval(ctx, 15, -60, 3.8, 3.4, '#f7c66a', rim)
+    if (shade) oval(ctx, 15, -60, 6, 5.7, '#f9cf701f')
+    oval(ctx, 15, -60, 3.8, 3.4, shade ? '#ffe09a' : '#f7c66a', rim)
     oval(ctx, 13.9, -61.1, 1.25, .9, '#fff0bf')
   } else if (accessory === 'leaf') {
     pathFill(ctx, 'M-1 -49 Q-2 -60 8 -64 Q4 -54 1 -48 M0 -50 Q-12 -51 -13 -59 Q-2 -59 0 -50Z', '#a4cc83', '#37594d')
     pathFill(ctx, 'M1 -52 L6 -61 L4 -54Z M-9 -56 L-2 -52 L-6 -56Z', '#e5efae')
   } else if (accessory === 'scarf') {
     pathFill(ctx, 'M-17 -16 Q1 -10 18 -17 L18 -12 Q7 -6 -10 -10 L-18 -8 L-22 -11Z', '#f5deaa', rim)
-    pathFill(ctx, 'M-15 -11 L-10 -9 L-13 -4 L-19 -6Z', '#e6a47a', rim)
+    pathFill(ctx, 'M-15 -11 L-10 -9 L-13 -4 L-19 -6Z', '#ca825b', rim)
+    pathFill(ctx, 'M-7 -13 Q4 -9 14 -14 L13 -12 Q3 -8 -7 -11Z', '#df9b67')
     oval(ctx, -13, -13, 2.7, 2.1, '#ffd9a2', rim, 1)
   } else if (accessory === 'earmuffs') {
     pathFill(ctx, 'M-20 -30 C-26 -63 26 -63 20 -30 L17 -30 C20 -58 -20 -58 -17 -30Z', '#526680', rim)
@@ -287,57 +213,84 @@ function avatarAccessory(ctx, accessory, colors) {
 }
 
 export function drawAvatar(ctx, asset, x, y, { size = 1, step = 0, facing = 1, shade = false } = {}) {
-  const colors = materials[asset.accent]
-  const rim = shade ? '#1e2035' : '#3e2e42'
+  const [highlight, mid, shadow, edge] = materials[asset.accent]
+  const [shell, detail] = silhouettes[asset.body]
+  const rim = shade ? '#211d2c' : '#3b2c3a'
 
   ctx.save()
   ctx.translate(x, y)
   ctx.scale(size, size)
-  oval(ctx, 0, 0, 18.5, 3.4, shade ? '#101b25ac' : '#1e2e3854')
+  oval(ctx, 1, 0, 18.5, 3.3, shade ? '#0c111981' : '#27243250')
 
   ctx.save()
   ctx.scale(facing, 1)
   for (const direction of [-1, 1]) {
-    const footX = direction * 8.5 + step * 2.8
-    const footY = -4.2 - Math.max(0, step * direction) * 2.4
-    oval(ctx, footX, footY, 6, 4, colors[2], rim, 1.65)
-    oval(ctx, footX - 1.1, footY - 1.7, 2.6, 1.05, colors[1])
+    ctx.save()
+    ctx.translate(direction * 8.6 + step * 3, -Math.max(0, step * direction) * 3)
+    pathFill(ctx, 'M-6 -5 Q-6 -10 0 -10 Q5 -10 6 -5 Q9 -1 4 0 H-3 Q-8 -1 -6 -5Z', edge, rim, 1.5)
+    pathFill(ctx, 'M-4 -4 Q-2 -7 3 -6 L4 -4 Q0 -3 -4 -4Z', shadow)
+    ctx.restore()
   }
 
-  ctx.translate(0, -Math.abs(step) * 1.3)
+  ctx.translate(0, -Math.abs(step) * 1.45)
   for (const direction of [-1, 1]) {
-    oval(ctx, direction * 15.7, -15.6 + direction * step * 1.5, 5.3, 6.4, colors[2], rim)
+    const armX = direction * 16.4
+    const armY = -15.5 + direction * step * 1.7
+    oval(ctx, armX, armY, 5.1, 6.1, shadow, rim, 1.55)
+    oval(ctx, armX - .9 * facing, armY - 1.7, 2.5, 2.4, mid)
   }
-  pathFill(ctx, 'M-13 -26 C-18 -18 -15 -7 -8 -6 Q0 -4 8 -6 C15 -7 18 -18 13 -26Z', colors[2], rim, 1.65)
-  pathFill(ctx, 'M-8 -15 Q0 -20 8 -15 Q9 -9 0 -8 Q-9 -9 -8 -15Z', colors[1])
-  oval(ctx, 0, -12, 2.2, 1.5, '#f6e4b5')
+  const jacket = ctx.createLinearGradient(-11 * facing, -22, 11 * facing, -4)
+  jacket.addColorStop(0, mid)
+  jacket.addColorStop(1, edge)
+  pathFill(ctx, 'M-13 -27 Q-17 -17 -13 -9 Q-9 -4 0 -4 Q9 -4 13 -9 Q17 -17 13 -27Z', jacket, rim, 1.65)
+  pathFill(ctx, 'M-6 -15 Q0 -18 7 -15 Q8 -8 0 -7 Q-8 -8 -6 -15Z', shadow)
+  oval(ctx, 0, -11, 2.2, 1.7, shade ? '#f7cb86' : '#f4d69c', edge, .9)
 
-  const glaze = ctx.createRadialGradient(-9 * facing, -42, .5, 2 * facing, -30, 30)
-  glaze.addColorStop(0, colors[0])
-  glaze.addColorStop(.52, colors[1])
-  glaze.addColorStop(1, colors[2])
-  if (shade && size < 1) pathFill(ctx, silhouettes[asset.body], glaze, '#d2d6c49f', 3.6)
-  pathFill(ctx, silhouettes[asset.body], glaze, rim, 1.75)
+  const glaze = ctx.createRadialGradient(-10 * facing, -44, .5, 2 * facing, -30, 31)
+  glaze.addColorStop(0, highlight)
+  glaze.addColorStop(.50, mid)
+  glaze.addColorStop(.87, shadow)
+  glaze.addColorStop(1, edge)
+  if (shade && size < 1) pathFill(ctx, shell, glaze, '#d7bb8499', 3.4)
+  pathFill(ctx, shell, glaze, rim, 1.8)
+  ctx.lineCap = 'round'
+  pathFill(ctx, detail, null, edge + '90', 1.12)
   ctx.scale(facing, 1)
-  pathFill(ctx, 'M-12 -40 Q-9 -46 1 -45 Q-2 -44 -6 -40 Q-9 -37 -12 -40Z', '#fff2db88')
-  pathFill(ctx, 'M5 -17 Q13 -20 17 -24 Q15 -19 10 -17Z', shade ? '#c7d9ee65' : '#f7ccda72')
+  pathFill(ctx, 'M-13 -42 Q-9 -47 -1 -46 Q-4 -43 -9 -41 Q-12 -40 -13 -42Z', '#fff6dc74')
+  pathFill(ctx, 'M5 -16.5 Q14 -20 18 -24 Q16 -19 10 -16.5Z', shade ? '#e7c38b67' : '#f5d0ba6c')
 
-  avatarFace(ctx, asset.face)
-  avatarAccessory(ctx, asset.accessory, colors)
+  ctx.translate((facing < 0 ? -1 : 1) * Math.abs(step) * 1.1, 0)
+  avatarFace(ctx, asset.face, shade)
+  avatarAccessory(ctx, asset.accessory, [highlight, mid, shadow], shade)
   ctx.restore()
   ctx.restore()
 }
 
-export async function renderAsset(canvas, design, { night = false } = {}) {
+function previewGround(ctx, width, height, baseline, night) {
+  const colors = night ? landscapes.night : landscapes.day
+  const { box, oval } = illustration(ctx)
+  box(0, 0, width, height, 0, colors.grass)
+  oval(width * .14, baseline - 30, width * .4, 42, colors.hill)
+  oval(width * .85, baseline - 18, width * .23, 31, colors.hill)
+  box(-12, baseline + 5, width + 24, height, 12, colors.edge)
+  box(-12, baseline + 9, width + 24, height, 12, colors.road)
+  for (const [place, spread] of [[.13, 3], [.21, 6], [.68, 3], [.78, 6], [.92, 4]]) {
+    oval(width * place, baseline + 18 + spread, spread, 2.15, colors.stone)
+  }
+}
+
+export function renderAsset(canvas, design, { night = false, preview = false, plot = buildings.home } = {}) {
+  const { width, height } = canvas
   const ctx = canvas.getContext('2d')
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.clearRect(0, 0, width, height)
+  const baseline = preview ? height * .88 : height * .91
+  if (preview) previewGround(ctx, width, height, baseline, night)
   if (design.type === 'building') {
-    const atlas = await loadAtlas()
-    ctx.clearRect(0, 0, canvas.width, canvas.height)
-    drawBuilding(ctx, atlas, design, canvas.width / 2, canvas.height - 17, {
-      night, size: canvas.width / 218
+    const scale = Math.min(width / (plot.width + 36), height / (plot.height + 59))
+    drawBuilding(ctx, design, width / 2, baseline, {
+      night, size: plot.size * scale, maxWidth: plot.width * scale, maxHeight: plot.height * scale, awning: true
     })
   } else {
-    drawAvatar(ctx, design, canvas.width / 2, canvas.height - 17, { size: canvas.width / 82, shade: night })
+    drawAvatar(ctx, design, width / 2, baseline, { size: Math.min(width / 83, height / 83), shade: night })
   }
 }
