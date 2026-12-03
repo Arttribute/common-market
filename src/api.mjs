@@ -17,6 +17,7 @@ const publicFiles = {
   '/market.css': ['market.css', 'text/css; charset=utf-8'],
   '/market.js': ['market.js', 'text/javascript; charset=utf-8'],
   '/world.js': ['world.js', 'text/javascript; charset=utf-8'],
+  '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/market-atlas.webp': ['market-atlas.webp', 'image/webp']

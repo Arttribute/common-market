@@ -1,396 +1,467 @@
-import { drawAvatar, drawBuilding, drawSprite, loadAtlas, newAsset } from './assets.js'
+import { drawAvatar, drawBuilding, loadAtlas, newAsset } from './assets.js'
+import {
+  WIDTH, HEIGHT, buildings, districts, supplierPlots, roads, plaza, bridge, pond, lampSites,
+  gatePoint, routeBetween, positionAlong
+} from './town-map.js'
 
-const WIDTH = 1320
-const HEIGHT = 820
-
-const buildings = {
-  home: { x: 478, y: 360, kind: 'cottage', label: 'Your home' },
-  collectives: { x: 687, y: 367, kind: 'tower', label: 'Collective district' },
-  vault: { x: 684, y: 591, kind: 'vault', label: 'Escrow vault' },
-  forum: { x: 468, y: 596, kind: 'forum', label: 'Forum' },
-  market: { x: 1034, y: 445, kind: 'bazaar', label: 'Supplier quarter' }
-}
-const districts = [
-  { x: 687, y: 367 }, { x: 573, y: 259 }, { x: 752, y: 256 },
-  { x: 570, y: 482 }, { x: 774, y: 477 }
-]
-const supplierPlots = [
-  { x: 1017, y: 328 }, { x: 1169, y: 395 }, { x: 1160, y: 535 }, { x: 1012, y: 559 }
-]
-
-function sceneGeometry(ctx, paintTree) {
-  const rect = (x, y, w, h, color) => {
-    ctx.fillStyle = color
-    ctx.fillRect(Math.round(x), Math.round(y), w, h)
+const landscapes = {
+  day: {
+    grass: '#96c369', hill: '#7cab51', meadow: '#bfdb8d', brush: '#54833f',
+    road: '#eddaaa', edge: '#c2a269', soil: '#69794042', stone: '#b9a88c',
+    bank: '#9da978', shore: '#b8c292', water: '#67b6d9', ripple: '#d3f2f2',
+    tree: '#4b8547', leaf: '#7eb85c', shade: '#29472e52'
+  },
+  night: {
+    grass: '#263f2e', hill: '#1d352a', meadow: '#466746', brush: '#78945d',
+    road: '#7a6850', edge: '#504632', soil: '#111e175e', stone: '#6e695b',
+    bank: '#314c43', shore: '#495b44', water: '#28536a', ripple: '#84b2b9',
+    tree: '#2b6044', leaf: '#548655', shade: '#091f1890'
   }
-  const poly = (points, color) => {
+}
+
+function seeded(seed) {
+  return () => {
+    seed = (1664525 * seed + 1013904223) >>> 0
+    return seed / 2 ** 32
+  }
+}
+
+function sceneGeometry(ctx) {
+  const ink = '#46372e'
+  function box(x, y, width, height, radius, color, outline, weight = 1.4) {
     ctx.beginPath()
-    points.forEach(([x, y], index) => index ? ctx.lineTo(x, y) : ctx.moveTo(x, y))
+    ctx.roundRect(x, y, width, height, radius)
+    ctx.fillStyle = color
+    ctx.fill()
+    if (outline) {
+      ctx.lineWidth = weight
+      ctx.strokeStyle = outline
+      ctx.stroke()
+    }
+  }
+
+  function oval(x, y, radiusX, radiusY, color, outline, weight = 1) {
+    ctx.beginPath()
+    ctx.ellipse(x, y, radiusX, radiusY, 0, 0, Math.PI * 2)
+    ctx.fillStyle = color
+    ctx.fill()
+    if (outline) {
+      ctx.lineWidth = weight
+      ctx.strokeStyle = outline
+      ctx.stroke()
+    }
+  }
+
+  function polygon(points, color, outline) {
+    ctx.beginPath()
+    points.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y))
     ctx.closePath()
     ctx.fillStyle = color
     ctx.fill()
-  }
-  const road = (points, width, color) => {
-    ctx.lineCap = 'square'
-    ctx.lineJoin = 'bevel'
-    ctx.lineWidth = width
-    ctx.strokeStyle = color
-    ctx.beginPath()
-    points.forEach(([x, y], index) => index ? ctx.lineTo(x, y) : ctx.moveTo(x, y))
-    ctx.stroke()
+    if (outline) {
+      ctx.strokeStyle = outline
+      ctx.lineWidth = 2
+      ctx.lineJoin = 'round'
+      ctx.stroke()
+    }
   }
 
-  function tree(x, y, size = 1) {
-    if (paintTree?.(x, y, size)) return
+  function shape(data, color, outline, weight = 1.6) {
+    const path = new Path2D(data)
+    if (color) {
+      ctx.fillStyle = color
+      ctx.fill(path)
+    }
+    if (outline) {
+      ctx.strokeStyle = outline
+      ctx.lineWidth = weight
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.stroke(path)
+    }
+  }
+
+  function tree(x, y, scale, colors, variant) {
     ctx.save()
     ctx.translate(x, y)
-    ctx.scale(size, size)
-    poly([[-20, 1], [16, 1], [37, 12], [1, 14]], '#223b3270')
-    rect(-4, -22, 8, 28, '#7e6d4a')
-    poly([[-23, -4], [-30, -18], [-25, -39], [-14, -54], [5, -62], [25, -55], [34, -39], [30, -19], [18, -5]], '#376040')
-    poly([[-26, -21], [-20, -42], [0, -55], [20, -48], [24, -34], [2, -29], [-6, -17]], '#649452')
-    rect(-15, -43, 12, 5, '#93bb6b')
-    rect(13, -50, 8, 4, '#84ad67')
-    rect(11, -19, 12, 5, '#284d39')
+    ctx.scale(scale, scale)
+    oval(8, 1, 24, 8, colors.shade)
+    box(-4, -23, 8, 25, 3, '#896444', '#44392a')
+    oval(0, -25, 19, 18, colors.tree, '#2d4c32', 1.8)
+    oval(variant ? 12 : -8, -24, 12, 10, colors.tree, '#2d4c32')
+    oval(-4, -33, 12, 9, colors.leaf)
+    oval(-8, -37, 5, 3.1, '#e4f2bf47')
     ctx.restore()
   }
 
-  function lamp(x, y) {
-    rect(x - 2, y - 22, 4, 23, '#58704e')
-    rect(x - 7, y - 30, 14, 10, '#6d6545')
-    rect(x - 4, y - 28, 8, 6, '#f8db85')
-    rect(x - 9, y - 32, 18, 3, '#4e6a4b')
+  function lamp(x, y, night) {
+    oval(x + 3, y, 8, 3, '#1e352939')
+    box(x - 1.7, y - 25, 3.4, 25, 1.6, '#4b4b36')
+    box(x - 5, y - 1, 10, 3, 1.2, '#4b4b36')
+    polygon([[x - 6, y - 33], [x + 6, y - 33], [x + 4, y - 23], [x - 4, y - 23]], night ? '#ffe5a0' : '#f3ce78', '#504639')
+    polygon([[x - 8, y - 34], [x, y - 40], [x + 8, y - 34]], '#59503c', '#44382b')
+    oval(x, y - 41, 1.8, 2, '#b68946')
   }
 
-  function base(x, y, w, depth = 19) {
-    poly([[x - w / 2 - 12, y + 3], [x + w / 2 - 8, y + 3], [x + w / 2 + depth, y + 15], [x - w / 2 + depth, y + 15]], '#24382c61')
-    rect(x - w / 2 - 5, y - 2, w + 10, 7, '#b6a381')
-    rect(x - w / 2 - 7, y + 4, w + 14, 5, '#e7d5a8')
+  function roadPath({ curves }) {
+    const path = new Path2D()
+    path.moveTo(...curves[0][0])
+    for (const [, a, b, end] of curves) path.bezierCurveTo(...a, ...b, ...end)
+    return path
   }
 
-  function window(x, y, w, h, frame = '#627468', glass = '#a3c7bc') {
-    rect(x - 2, y - 2, w + 4, h + 4, frame)
-    rect(x, y, w, h, glass)
-    rect(x, y, w, 2, '#eff3ca')
-    rect(x + Math.floor(w / 2), y, 2, h, frame)
+  function terrain(night) {
+    const colors = night ? landscapes.night : landscapes.day
+    box(0, 0, WIDTH, HEIGHT, 0, colors.grass)
+    const random = seeded(232)
+    for (let i = 0; i < 46; i++) {
+      const x = random() * WIDTH
+      const y = random() * HEIGHT
+      oval(x, y, 35 + random() * 123, 18 + random() * 47, i % 5 === 0 ? colors.meadow : colors.hill)
+    }
+    for (let i = 0; i < 520; i++) {
+      const x = Math.round(random() * WIDTH)
+      const y = Math.round(random() * HEIGHT)
+      if (i % 8 === 0) {
+        oval(x, y, 2.5, 2.1, ['#f0d292', '#e6c7d9', '#f5edde'][i % 3], colors.brush)
+      } else {
+        shape('M' + x + ' ' + y + ' l-1.3 -3 m1.3 3 l2 -4', null, colors.brush, .8)
+      }
+    }
+
+    const water = 'M911 -50 C866 116 960 225 936 355 S922 480 906 571 S904 720 952 965'
+    for (const [width, tint] of [[133, colors.bank], [121, colors.shore], [108, colors.water]]) {
+      shape(water, null, tint, width)
+    }
+    for (const [x, y] of [[917, 110], [932, 173], [945, 286], [919, 374], [911, 540], [892, 671], [924, 802]]) {
+      shape('M' + (x - 22) + ' ' + y + ' q17 -7 34 -2 m-21 11 q13 -4 23 -2', null, colors.ripple + '79', 2)
+    }
+    oval(pond.x, pond.y + 3, pond.rx + 8, pond.ry + 6, colors.soil)
+    oval(pond.x, pond.y, pond.rx, pond.ry, colors.shore, colors.bank, 3)
+    oval(pond.x, pond.y - 2, pond.rx - 7, pond.ry - 7, colors.water)
+    shape('M320 739 q33 -19 65 -12 M348 755 q22 5 46 -4', null, colors.ripple, 2)
+
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    const paths = roads.map(road => ({ width: road.width, path: roadPath(road) }))
+    for (const { path, width } of paths) {
+      ctx.strokeStyle = colors.soil
+      ctx.lineWidth = width + 9
+      ctx.stroke(path)
+    }
+    for (const { path, width } of paths) {
+      ctx.strokeStyle = colors.edge
+      ctx.lineWidth = width + 4
+      ctx.stroke(path)
+    }
+    for (const { path, width } of paths) {
+      ctx.strokeStyle = colors.road
+      ctx.lineWidth = width
+      ctx.stroke(path)
+    }
+
+    oval(plaza.x, plaza.y + 3, plaza.rx + 5, plaza.ry + 3, colors.soil)
+    oval(plaza.x, plaza.y, plaza.rx, plaza.ry, colors.road, colors.edge, 3)
+    for (let i = 0; i < 45; i++) {
+      const angle = random() * Math.PI * 2
+      const spread = .21 + random() * .69
+      oval(plaza.x + Math.cos(angle) * plaza.rx * spread, plaza.y + Math.sin(angle) * plaza.ry * spread,
+        2.8 + random() * 5, 2 + random() * 2, colors.stone)
+    }
+    for (const [x, y, width] of [[274, 435, 16], [392, 455, 24], [472, 448, 42], [769, 461, 44],
+      [658, 333, 32], [475, 638, 30], [741, 646, 26], [1077, 463, 42], [1307, 445, 31]]) {
+      for (let i = 0; i < 6; i++) oval(x + random() * width, y + random() * 9, 2 + random() * 2, 1.7, colors.stone)
+    }
+
+    const { x, y, width } = bridge
+    const middle = x + width / 2
+    const right = x + width
+    shape('M' + x + ' ' + (y + 12) + ' Q' + middle + ' ' + (y - 12) + ' ' + right + ' ' + (y + 12)
+      + ' L' + right + ' ' + (y + 24) + ' Q' + middle + ' ' + (y + 7) + ' ' + x + ' ' + (y + 24) + 'Z',
+      '#93714e', '#5d4d3b', 2)
+    const deck = 'M' + (x - 5) + ' ' + (y - 16) + ' Q' + middle + ' ' + (y - 32) + ' ' + (right + 5) + ' ' + (y - 16)
+      + ' L' + (right + 5) + ' ' + (y + 14) + ' Q' + middle + ' ' + (y + 5) + ' ' + (x - 5) + ' ' + (y + 14) + 'Z'
+    shape(deck, night ? '#9b7955' : '#d9b884', '#6f533b', 2)
+    for (let i = 0; i <= 12; i++) {
+      const offset = 9 + i * 10
+      const bend = Math.sin(i / 12 * Math.PI) * 5
+      shape('M' + (x + offset) + ' ' + (y - 16 - bend) + ' v27', null, '#79563b9e', 1)
+    }
+    shape('M' + (x - 5) + ' ' + (y - 17) + ' Q' + middle + ' ' + (y - 33) + ' ' + (right + 5) + ' ' + (y - 17), null, '#e6c998', 3)
+    for (const post of [x, x + 42, right - 42, right]) {
+      box(post - 3, y - 22, 6, 11, 2, '#816242', '#614936')
+      box(post - 3, y + 8, 6, 11, 2, '#816242', '#614936')
+    }
+
+    const river = new Path2D(water)
+    ctx.lineWidth = 140
+    for (const [tx, ty, size] of [[386, 239, 1.04], [424, 219, .72], [472, 167, 1], [535, 116, .81],
+      [577, 179, .58], [649, 124, 1.16], [692, 148, .66], [727, 108, .91], [902, 156, .71], [996, 257, .62],
+      [1079, 154, 1], [1034, 183, .86], [1298, 186, 1.19], [1331, 204, .73], [1363, 229, .92],
+      [350, 386, .94], [384, 470, .78], [354, 597, 1.15], [319, 627, .76], [481, 719, .87],
+      [519, 753, .9], [545, 705, .68], [566, 741, .62], [612, 735, .73], [659, 723, .65],
+      [491, 487, .63], [715, 492, .81], [760, 508, .64], [853, 574, .77], [873, 534, .65],
+      [985, 523, .68], [1003, 550, .52], [1053, 533, .65], [1147, 535, .85], [1199, 516, .68],
+      [1303, 643, .74], [1352, 608, 1.16], [1356, 688, .72], [1084, 732, 1.24], [1031, 760, .83]]) {
+      if (ctx.isPointInStroke(river, tx, ty)) continue
+      tree(tx, ty, size, colors, Math.round(tx) % 2)
+    }
+    for (const [lx, ly] of lampSites) lamp(lx, ly, night)
   }
 
-  function cottage(x, y) {
-    base(x, y, 106)
-    rect(x - 51, y - 55, 102, 56, '#f1d9aa')
-    poly([[x + 51, y - 55], [x + 70, y - 68], [x + 70, y - 11], [x + 51, y]], '#c2a180')
-    rect(x - 51, y - 12, 102, 10, '#ceab7f')
-    poly([[x - 60, y - 52], [x - 4, y - 111], [x + 59, y - 52]], '#854f47')
-    poly([[x - 4, y - 111], [x + 18, y - 117], [x + 78, y - 64], [x + 59, y - 52]], '#a46155')
-    poly([[x - 44, y - 51], [x - 4, y - 94], [x + 37, y - 51]], '#efcf9a')
-    rect(x + 35, y - 101, 12, 34, '#a46c53')
-    rect(x + 32, y - 103, 18, 6, '#d1a177')
-    window(x - 12, y - 73, 15, 14)
-    window(x - 38, y - 39, 16, 18)
-    window(x + 22, y - 39, 16, 18)
-    rect(x - 12, y - 37, 24, 38, '#50634d')
-    rect(x - 9, y - 34, 17, 14, '#b9c7a0')
-    rect(x + 4, y - 14, 3, 4, '#e6b968')
-    tree(x - 67, y + 6, .48)
+  function window(x, y, width, height, night, arched = false) {
+    box(x - 2, y - 2, width + 4, height + 4, arched ? [7, 7, 2, 2] : 2, '#f5e7c1', ink)
+    box(x, y, width, height, arched ? [5, 5, 1, 1] : 1, night ? '#edbc64' : '#94bad3')
+    box(x + width / 2 - .7, y + 1, 1.4, height - 2, 0, '#f5ead5')
+    box(x + 1, y + height * .51, width - 2, 1.4, 0, '#f5ead5')
+    box(x - 3, y + height, width + 6, 3, 1, '#bd9f77', ink, 1)
   }
 
-  function tower(x, y) {
-    base(x, y, 99, 32)
-    rect(x - 48, y - 130, 96, 130, '#c9dfcc')
-    poly([[x + 48, y - 131], [x + 74, y - 147], [x + 74, y - 15], [x + 48, y]], '#5b8a82')
-    poly([[x - 48, y - 131], [x - 23, y - 147], [x + 74, y - 147], [x + 48, y - 131]], '#e5eee2')
-    for (let row = 0; row < 6; row++) {
+  function buildingFloor(width, tone) {
+    oval(8, 2, width * .57, 9.5, '#2037283e')
+    box(-width / 2 - 4, -1, width + 8, 6, 2, tone, ink)
+  }
+
+  function cottage(night, roof = '#bd8157', wall = '#edcf9a') {
+    buildingFloor(118, '#b7a17d')
+    box(-57, -60, 114, 61, 4, wall, ink, 2.3)
+    box(-56, -12, 112, 11, [0, 0, 3, 3], '#c79872')
+    box(34, -106, 14, 42, 1, '#9f5d48', ink, 2)
+    box(31, -107, 19, 7, 2, '#bc7659', ink)
+    polygon([[-67, -56], [-42, -101], [36, -101], [67, -56]], roof, ink)
+    for (let i = -3; i < 4; i++) shape('M' + (i * 11) + ' -97 L' + (i * 15) + ' -59', null, '#563b3c60', 1.4)
+    box(-65, -59, 130, 6, 2, '#f2dbad', ink)
+    polygon([[-24, -57], [0, -87], [24, -57]], '#eed7a7', ink)
+    window(-5, -71, 10, 12, night, true)
+    window(-39, -43, 17, 20, night, true)
+    window(25, -43, 17, 20, night, true)
+    box(-11, -35, 22, 36, [7, 7, 2, 2], '#9c604c', ink, 2)
+    box(-8, -31, 16, 10, [4, 4, 1, 1], night ? '#fad280' : '#afaaa1', ink)
+    oval(5, -14, 1.6, 1.6, '#f0c674')
+  }
+
+  function tower(night) {
+    buildingFloor(91, '#a2a598')
+    polygon([[43, -157], [60, -164], [60, -9], [44, 0]], '#537981', ink)
+    box(-43, -157, 87, 156, 3, '#92bcc6', ink, 2.3)
+    box(-47, -160, 94, 9, 2, '#e4dfcb', ink, 2)
+    for (let row = 0; row < 7; row++) {
       for (let col = 0; col < 4; col++) {
-        const light = (row + col) % 5 === 1
-        rect(x - 42 + 21 * col, y - 123 + 17 * row, 16, 12, light ? '#e1cd88' : '#76a9a5')
-        rect(x - 42 + 21 * col, y - 123 + 17 * row, 16, 2, '#abd0bd')
-      }
-      poly([[x + 53, y - 123 + 17 * row], [x + 68, y - 132 + 17 * row],
-        [x + 68, y - 120 + 17 * row], [x + 53, y - 111 + 17 * row]], '#3e736e')
-    }
-    rect(x - 32, y - 19, 64, 20, '#355e58')
-    rect(x - 14, y - 17, 28, 18, '#82b9ad')
-    rect(x - 1, y - 17, 2, 18, '#385f5a')
-    rect(x + 12, y - 175, 3, 28, '#42675e')
-    rect(x + 12, y - 175, 17, 8, '#e5ac6c')
-  }
-
-  function vault(x, y) {
-    base(x, y, 128)
-    rect(x - 60, y - 68, 120, 68, '#e2d4b2')
-    poly([[x + 60, y - 66], [x + 81, y - 79], [x + 81, y - 13], [x + 60, y]], '#b0a381')
-    poly([[x - 72, y - 63], [x, y - 114], [x + 73, y - 63]], '#6b7f60')
-    poly([[x - 56, y - 66], [x, y - 102], [x + 56, y - 66]], '#babe91')
-    rect(x - 68, y - 66, 136, 7, '#e9debb')
-    rect(x - 41, y - 54, 82, 50, '#ada482')
-    rect(x - 15, y - 45, 30, 43, '#5c6d58')
-    rect(x - 10, y - 40, 20, 34, '#727d60')
-    rect(x + 3, y - 25, 4, 4, '#e9bf6d')
-    for (const dx of [-53, -30, 30, 53]) {
-      rect(x + dx - 4, y - 59, 9, 58, '#f8e8bf')
-      rect(x + dx + 3, y - 59, 4, 58, '#c2af87')
-    }
-    rect(x - 9, y - 89, 18, 15, '#edcb7f')
-    rect(x - 2, y - 87, 4, 11, '#ac8245')
-    rect(x - 62, y + 3, 124, 5, '#b9ad88')
-  }
-
-  function forum(x, y) {
-    base(x, y, 115)
-    rect(x - 52, y - 59, 104, 60, '#e6be91')
-    rect(x - 52, y - 57, 104, 13, '#c88a61')
-    rect(x - 25, y - 39, 50, 40, '#8c5042')
-    rect(x - 20, y - 32, 40, 32, '#574f3d')
-    rect(x - 2, y - 32, 4, 32, '#ac7454')
-    for (const dx of [-43, 33]) window(x + dx, y - 34, 11, 18)
-    for (const offset of [0, -31]) {
-      poly([[x - 70, y - 53 + offset], [x - 53, y - 65 + offset], [x - 40, y - 78 + offset],
-        [x + 41, y - 78 + offset], [x + 53, y - 65 + offset], [x + 71, y - 53 + offset],
-        [x + 55, y - 56 + offset], [x - 55, y - 56 + offset]], '#396b62')
-      poly([[x - 55, y - 59 + offset], [x - 40, y - 77 + offset], [x + 40, y - 77 + offset], [x + 55, y - 59 + offset]], '#679984')
-      rect(x - 49, y - 60 + offset, 98, 4, '#dca46c')
-    }
-    for (const dx of [-53, 53]) {
-      rect(x + dx - 5, y - 48, 10, 13, '#b65e4e')
-      rect(x + dx - 3, y - 48, 6, 10, '#e88765')
-    }
-  }
-
-  function bazaar(x, y) {
-    base(x, y, 113)
-    rect(x - 54, y - 58, 108, 60, '#eccd9e')
-    poly([[x + 54, y - 57], [x + 73, y - 68], [x + 73, y - 12], [x + 54, y]], '#c59a72')
-    poly([[x - 33, y - 59], [x - 28, y - 82], [x - 16, y - 95], [x, y - 109],
-      [x + 16, y - 95], [x + 28, y - 82], [x + 33, y - 59]], '#548d7e')
-    poly([[x - 16, y - 59], [x - 14, y - 82], [x, y - 109], [x + 3, y - 81], [x + 12, y - 59]], '#83b49b')
-    rect(x - 2, y - 115, 4, 8, '#bd914b')
-    for (const dx of [-37, 0, 37]) {
-      poly([[x + dx - 12, y], [x + dx - 12, y - 29], [x + dx, y - 42],
-        [x + dx + 12, y - 29], [x + dx + 12, y]], '#826745')
-      poly([[x + dx - 9, y], [x + dx - 9, y - 27], [x + dx, y - 36],
-        [x + dx + 9, y - 27], [x + dx + 9, y]], '#4f5d50')
-    }
-    rect(x - 53, y - 51, 107, 7, '#7ca394')
-    for (let index = 0; index < 13; index++) rect(x - 49 + index * 8, y - 50, 4, 4, '#e6d5a8')
-  }
-
-  function terrain() {
-    rect(-1000, -1000, WIDTH + 2000, HEIGHT + 2000, '#9bb66a')
-    poly([[-100, 380], [173, 262], [340, 287], [456, 383], [415, 838], [-100, 890]], '#7fa059')
-    poly([[811, -60], [990, -60], [945, 125], [906, 268], [944, 446], [917, 571], [991, 838],
-      [864, 910], [807, 715], [829, 553], [859, 413], [826, 275], [853, 95]], '#547c63')
-    poly([[837, -100], [976, -100], [933, 130], [883, 273], [925, 443], [895, 578], [962, 877],
-      [897, 891], [835, 727], [851, 550], [883, 414], [847, 272], [868, 94]], '#3c7185')
-    poly([[853, -100], [962, -100], [919, 130], [875, 272], [913, 442], [886, 579], [948, 877],
-      [909, 879], [847, 728], [865, 553], [896, 415], [859, 270], [883, 90]], '#61a9bf')
-    for (const [x, y] of [[903, 92], [887, 181], [887, 360], [904, 469], [883, 578], [882, 714], [912, 786]]) {
-      rect(x, y, 22, 3, '#ade2dc80')
-      rect(x - 8, y + 13, 11, 2, '#d0eaddbd')
-    }
-
-    let seed = 782
-    const dice = () => {
-      seed = (1664525 * seed + 1013904223) >>> 0
-      return seed / 2 ** 32
-    }
-    for (let i = 0; i < 680; i++) {
-      const x = dice() * WIDTH
-      const y = dice() * HEIGHT
-      if (x > 817 && x < 986) continue
-      const palette = ['#527a484c', '#d6d6919a', '#81a05d', '#62864e']
-      rect(x, y, 3 + Math.floor(dice() * 10), 2 + Math.floor(dice() * 3), palette[Math.floor(dice() * 4)])
-      if (i % 12 === 0) rect(x + 5, y - 3, 3, 3, '#f7e6ad')
-    }
-
-    const routes = [
-      [[205, 430], [533, 430], [592, 445], [831, 445], [943, 445], [1057, 445], [1211, 483], [1360, 483]],
-      [[481, 22], [481, 234], [438, 310], [432, 586], [504, 665], [538, 862]],
-      [[660, 18], [660, 239], [697, 319], [697, 598], [640, 667], [504, 665]],
-      [[1064, 445], [1064, 337], [1127, 292], [1127, 134]],
-      [[1064, 445], [1025, 535], [1025, 686], [1115, 766]]
-    ]
-    for (const line of routes) {
-      road(line, 30, '#876543')
-      road(line, 24, '#d8bd87')
-      road(line, 4, '#ead4a2')
-    }
-    poly([[516, 399], [571, 387], [648, 398], [676, 437], [649, 474], [540, 479], [506, 455]], '#796447')
-    poly([[521, 404], [572, 392], [646, 402], [670, 439], [646, 468], [542, 474], [512, 454]], '#c4b285')
-    for (let y = 408; y < 466; y += 11) {
-      for (let x = 530 + (y % 2) * 6; x < 654; x += 15) {
-        if ((x > 642 && (y < 420 || y > 452)) || (x < 544 && y > 454)) continue
-        rect(x, y, 13, 9, (x + y) % 3 === 0 ? '#d9c79a' : '#d1ba8c')
+        const color = night && (row * 3 + col) % 7 < 3 ? '#f8d581' : '#80aabd'
+        box(-38 + col * 19, -145 + row * 17, 15, 13, 1, color, '#577d8f', .9)
       }
     }
-    for (let x = 373; x < 792; x += 43) {
-      rect(x, 448 + ((x % 3) * 2), 7, 4, '#876546')
-      rect(x + 8, 459, 8, 4, '#8cab64')
-    }
-    rect(846, 422, 92, 46, '#9c8059')
-    rect(846, 428, 92, 34, '#c2a474')
-    for (let x = 848; x < 940; x += 9) rect(x, 430, 2, 30, '#a5845d')
-    rect(843, 420, 98, 5, '#e9d1a4')
-    rect(843, 463, 98, 5, '#e9d1a4')
-    for (const x of [848, 930]) {
-      rect(x, 416, 7, 13, '#7d694e')
-      rect(x, 462, 7, 12, '#7d694e')
-    }
-
-    for (const [x, y, scale] of [
-      [367, 263, .8], [398, 315, .6], [292, 383, .9], [356, 565, 1], [395, 629, .8],
-      [553, 147, .66], [721, 147, .77], [792, 225, .8], [583, 578, .65], [752, 615, .76],
-      [797, 702, .86], [555, 728, .71], [427, 761, 1], [322, 695, .8], [996, 240, .72],
-      [1181, 221, .8], [1230, 281, 1], [1114, 621, .72], [1218, 601, .78], [1190, 704, .88],
-      [1297, 558, 1.1], [487, 90, .9], [944, 642, .6], [1011, 738, .88],
-      [444, 230, .75], [398, 198, 1.05], [545, 214, .62], [788, 170, .73],
-      [766, 581, .55], [406, 696, .75], [618, 769, .9], [706, 766, .96],
-      [1135, 163, .72], [1247, 205, .72], [1220, 658, .95], [1156, 756, .7]
-    ]) tree(x, y, scale)
-    for (const [x, y] of [[424, 430], [604, 445], [748, 445], [947, 447], [1119, 461], [468, 645], [677, 635], [1024, 493]]) lamp(x, y)
+    polygon([[-38, -147], [-27, -147], [26, -41], [13, -41]], '#edfbeb4d')
+    box(-48, -22, 97, 20, 3, '#dfd6ba', ink, 1.8)
+    box(-14, -19, 28, 20, [3, 3, 0, 0], '#5c8d9b', ink)
+    shape('M0 -18 v17', null, '#c3dbd9', 1.8)
+    shape('M-23 -164 V-180 Q-11 -175 -4 -181', null, '#58453a', 2.7)
   }
 
-  return { rect, poly, terrain, cottage, tower, vault, forum, bazaar }
+  function vault(night) {
+    buildingFloor(111, '#b7ad93')
+    box(-52, -57, 104, 57, 3, '#c9c3ad', ink, 2)
+    polygon([[-59, -55], [0, -101], [59, -55]], '#78848b', ink)
+    polygon([[-44, -58], [0, -91], [44, -58]], '#d2cdb8', ink)
+    oval(0, -72, 8, 8, '#d9ac5c', '#6b563e', 2)
+    shape('M0 -77 v10 m-3 -5 h6', null, '#7d6545', 1.5)
+    box(-61, -59, 122, 8, 2, '#dad1b7', ink)
+    for (const x of [-42, -25, 25, 42]) {
+      box(x - 4, -49, 9, 49, 2, '#f0e1bf', '#736650', 1)
+      box(x - 5, -51, 11, 4, 1, '#d3c7ab', ink, 1)
+    }
+    box(-12, -40, 24, 42, [11, 11, 0, 0], night ? '#ebbf65' : '#b08951', ink, 2)
+    shape('M0 -38 v36', null, '#8d6544')
+    oval(5, -17, 2, 2, '#fff0a5', '#9c7547')
+    box(-56, 0, 112, 4, 2, '#ddd0b3', ink)
+  }
+
+  function forum(night) {
+    oval(2, -15, 74, 24, '#2035236b')
+    oval(0, -24, 69, 39, '#d5c9ad', ink, 2.5)
+    for (const [rw, rh, light] of [[58, 33, '#b29f85'], [45, 26, '#c3b296'], [32, 19, '#dfd1ae']]) {
+      const arc = 'M-' + rw + ' -20 A' + rw + ' ' + rh + ' 0 0 1 ' + rw + ' -20'
+      shape(arc, null, ink, 9)
+      shape(arc, null, light, 6)
+    }
+    for (const x of [-58, 58]) {
+      box(x - 3, -64, 8, 43, 2, '#ede1c4', ink)
+      box(x - 6, -66, 14, 5, 2, '#e5d5b6', ink)
+    }
+    box(-12, -14, 24, 14, 3, night ? '#e7ae62' : '#a97551', ink)
+    box(-4, -20, 8, 5, 1, '#f1e2bc', ink, 1)
+  }
+
+  function bazaar(night) {
+    buildingFloor(117, '#ba9d7b')
+    box(-55, -55, 110, 56, 3, '#e5c395', ink, 2)
+    shape('M-36 -55 Q-34 -79 -9 -89 Q-1 -93 0 -101 Q3 -91 12 -88 Q34 -77 36 -55Z',
+      '#5e9187', ink, 2.5)
+    shape('M-14 -57 Q-11 -77 0 -97 Q14 -77 17 -57Z', '#8bb3a0', null)
+    box(-58, -58, 116, 10, 2, '#e0ab66', ink)
+    for (const dx of [-35, 0, 35]) {
+      shape('M' + (dx - 10) + ' -2 v-26 q0 -9 10 -15 q10 7 10 15 v26Z',
+        night ? '#dfab64' : '#8b7756', ink, 1.65)
+      if (dx) shape('M' + dx + ' -39 v35', null, '#ddc998', 1.5)
+    }
+    for (let i = -44; i <= 43; i += 12) oval(i, -53, 2.3, 2.2, '#668598')
+    for (const x of [-21, 21]) oval(x, -35, 3, 4.2, '#f0bc6e', '#8b653d')
+  }
+
+  function clock() {
+    buildingFloor(31, '#ab9172')
+    box(-14, -87, 28, 89, 2, '#a8654b', ink, 2)
+    box(-14, -74, 28, 22, 1, '#f0d8aa', ink)
+    oval(0, -63, 8, 8, '#fff0c8', ink, 1.5)
+    shape('M0 -68 v5 l4 2', null, '#5e4b3e', 1.2)
+    polygon([[-19, -87], [0, -112], [19, -87]], '#6d8190', ink)
+    oval(0, -111, 2.1, 2, '#c49b62', ink)
+    box(-5, -17, 10, 18, [4, 4, 1, 1], '#7e5545', ink)
+  }
+
+  return { terrain, cottage, tower, vault, forum, bazaar, clock, box }
+}
+
+const decorativeBuildings = [
+  { x: 410, y: 403, kind: 'cottage', size: .53, roof: '#9b755f', wall: '#debb91' },
+  { x: 486, y: 412, kind: 'cottage', size: .62, roof: '#788d93', wall: '#eddfab' },
+  { x: 513, y: 527, kind: 'cottage', size: .49, roof: '#b78168', wall: '#dfb48c' },
+  { x: 728, y: 420, kind: 'clock', size: .93 },
+  { x: 1053, y: 337, kind: 'cottage', size: .51, roof: '#6d8586', wall: '#e8ce9b' },
+  { x: 1232, y: 355, kind: 'cottage', size: .57, roof: '#86a095', wall: '#e3c794' },
+  { x: 1295, y: 560, kind: 'cottage', size: .51, roof: '#bb8c59', wall: '#e1d39c' },
+  { x: 504, y: 807, kind: 'cottage', size: .63, roof: '#b88462', wall: '#e8cda3' }
+]
+
+const windows = {
+  cottage: [[-31, -34], [32, -34], [0, -21]],
+  tower: [[-19, -119], [18, -103], [-18, -69], [8, -16]],
+  vault: [[0, -18]],
+  bazaar: [[-24, -28], [25, -27]],
+  forum: [[0, -5]]
 }
 
 export function createWorld({ stage, canvas, layer, select }) {
   const ctx = canvas.getContext('2d')
   const drawing = sceneGeometry(ctx)
-  const ground = document.createElement('canvas')
+  const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
   const groundCtx = ground.getContext('2d')
-  ground.width = WIDTH
-  ground.height = HEIGHT
-  let sprites
+  const groundDrawing = sceneGeometry(groundCtx)
+  let atlas
   let night = false
   let motion = true
-  let homeDesign = newAsset('building')
+  let homeDesign
   let avatarDesigns = {}
   let scene = []
   let view = { zoom: 1, x: 0, y: 0 }
   let size = { width: 1, height: 1 }
   let current
   let pointer
-  let route
+  let journey
   let frame = 0
-  let agents = []
+  let hasOwner = false
   let activity
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pins = new Map()
 
-  const spriteSizes = { cottage: 148, tower: 139, vault: 156, forum: 156, bazaar: 149, tree: 78 }
-  const lampSites = [[424, 430], [604, 445], [748, 445], [947, 447], [1119, 461], [468, 645], [677, 635], [1024, 493]]
-
-  function light(target, x, y, radius, hue = '239,188,108', strength = .66) {
+  function light(target, x, y, radius, strength) {
     const glow = target.createRadialGradient(x, y, 0, x, y, radius)
-    glow.addColorStop(0, 'rgba(' + hue + ',' + strength + ')')
-    glow.addColorStop(.55, 'rgba(' + hue + ',' + (strength * .25) + ')')
-    glow.addColorStop(1, 'rgba(' + hue + ',0)')
+    glow.addColorStop(0, 'rgba(255,192,89,' + strength + ')')
+    glow.addColorStop(.55, 'rgba(255,181,84,' + (strength * .3) + ')')
+    glow.addColorStop(1, 'rgba(255,181,84,0)')
     target.fillStyle = glow
     target.fillRect(x - radius, y - radius, radius * 2, radius * 2)
   }
 
   function paintGround() {
-    groundCtx.clearRect(0, 0, WIDTH, HEIGHT)
-    groundCtx.imageSmoothingEnabled = false
-    sceneGeometry(groundCtx, (x, y, size) => drawSprite(groundCtx, sprites, 'tree', x, y, size)).terrain()
-    if (night) {
-      groundCtx.globalCompositeOperation = 'multiply'
-      groundCtx.fillStyle = '#567c91'
-      groundCtx.fillRect(0, 0, WIDTH, HEIGHT)
-      groundCtx.globalCompositeOperation = 'source-over'
-      groundCtx.fillStyle = '#1325414a'
-      groundCtx.fillRect(0, 0, WIDTH, HEIGHT)
-      for (const [x, y] of lampSites) light(groundCtx, x, y - 12, 36, '255,182,76', .7)
-    }
+    groundDrawing.terrain(night)
+    if (night) for (const [x, y] of lampSites) light(groundCtx, x, y - 23, 40, .62)
   }
 
   function drawLandmark(place) {
-    const { x, y, kind } = place
-    ctx.save()
-    ctx.fillStyle = night ? '#11212690' : '#37472f65'
-    ctx.beginPath()
-    ctx.ellipse(x + 12, y + 2, spriteSizes[kind] * .43, 12, .08, 0, Math.PI * 2)
-    ctx.fill()
-    const customHome = place.key === 'home' && drawBuilding(ctx, sprites, homeDesign, x, y, { night })
-    if (!customHome) {
-      if (night) ctx.filter = 'brightness(.62) saturate(.86) hue-rotate(3deg)'
-      if (!drawSprite(ctx, sprites, kind, x, y)) drawing[kind](x, y)
+    const { x, y, kind, size = 1 } = place
+    const decorated = place.key === 'home' && homeDesign && drawBuilding(ctx, atlas, homeDesign, x, y, { night, size })
+    if (!decorated) {
+      ctx.save()
+      ctx.translate(x, y)
+      ctx.scale(size, size)
+      if (night) ctx.filter = 'brightness(.77) saturate(.85)'
+      drawing[kind](night, place.roof, place.wall)
+      ctx.restore()
     }
-    ctx.restore()
     if (night) {
-      const glows = kind === 'tower'
-        ? [[-22, -108], [18, -75], [-22, -50], [8, -26]]
-        : kind === 'forum' ? [[-42, -29], [43, -29], [0, -12]]
-          : kind === 'bazaar' ? [[-34, -15], [33, -15]] : [[-25, -25], [22, -24]]
-      for (const [dx, dy] of glows) light(ctx, x + dx, y + dy, kind === 'tower' ? 21 : 27, '255,184,84', .62)
-      light(ctx, x + 10, y + 7, 44, '252,183,91', .31)
+      const fixture = windows[decorated ? homeDesign.architecture : kind] ?? []
+      for (const [dx, dy] of fixture) light(ctx, x + dx * size, y + dy * size, 22 * size, .5)
+    }
+    if (place.blocked) {
+      drawing.box(x - 33, y + 10, 66, 8, 2, '#aa5c4a', '#6d3b37')
+      for (let dx = -28; dx < 29; dx += 16) drawing.box(x + dx, y + 11, 6, 6, 1, '#f2d5a2')
     }
   }
 
-  loadAtlas().then(atlas => {
-    sprites = atlas
-    paintGround()
-    repaint()
-  }).catch(() => { /* The map retains its built-in drawing while the atlas is unavailable. */ })
-  paintGround()
+  function loadHomeAtlas() {
+    if (!homeDesign || atlas) return
+    loadAtlas().then(loaded => { atlas = loaded; repaint() })
+      .catch(() => { /* The native town drawing is still available. */ })
+  }
 
   function scale() {
     const available = size.width <= 760 ? size.width : size.width - 392
-    return Math.max(.38, Math.min(available / 920, size.height / 740)) * view.zoom
+    return Math.max(.33, Math.min(available / 985, size.height / 750)) * view.zoom
   }
 
   function origin() {
-    const height = size.width <= 760 ? Math.min(size.height * .55, size.height - 230) : size.height
+    const height = size.width <= 760 ? Math.max(180, size.height - Math.min(innerHeight * .55, 470)) : size.height
     const x = size.width <= 760 ? size.width / 2 : (size.width + 392) / 2
-    return [x - scale() * 790 + view.x, height / 2 - scale() * 413 + view.y]
+    return [x - scale() * 807 + view.x, height / 2 - scale() * 425 + view.y]
   }
 
-  function character(x, y, role, step = 0, facing = 1) {
-    drawAvatar(ctx, avatarDesigns[role] || newAsset('avatar', role), x, y, { step, facing, shade: night })
+  function character(person) {
+    const { x, y, role, step, facing } = person
+    drawAvatar(ctx, avatarDesigns[role] || newAsset('avatar', role), x, y, { size: .68, step, facing, shade: night })
   }
 
   function render(time = performance.now()) {
     const dpr = Math.min(devicePixelRatio || 1, 2)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = night ? '#344c4b' : '#9bb66a'
+    ctx.fillStyle = night ? landscapes.night.grass : landscapes.day.grass
     ctx.fillRect(0, 0, size.width, size.height)
     const [left, top] = origin()
     const factor = scale()
     ctx.translate(left, top)
     ctx.scale(factor, factor)
-    ctx.imageSmoothingEnabled = false
+    ctx.imageSmoothingEnabled = true
     ctx.drawImage(ground, 0, 0)
-    for (const place of [...scene].sort((a, b) => a.y - b.y)) {
-      drawLandmark(place)
-      if (place.blocked) {
-        drawing.rect(place.x - 39, place.y + 20, 78, 8, '#ad6d50')
-        for (let dx = -31; dx < 35; dx += 17) drawing.rect(place.x + dx, place.y + 20, 7, 8, '#f1d6a2')
-      }
+
+    const moving = Boolean(journey && time < journey.until)
+    const drawingOrder = [...decorativeBuildings, ...scene]
+    if (hasOwner && activity?.role !== 'personal') {
+      const [x, y] = gatePoint('home')
+      drawingOrder.push({ x: x + 25, y, role: 'personal' })
     }
-    for (const agent of agents) character(agent.x, agent.y, agent.role)
-    const moving = Boolean(route && time < route.until)
     if (moving) {
-      const progress = (time - route.start) / (route.until - route.start)
-      const [a, b, c] = route.points
-      const from = progress < .5 ? a : b
-      const to = progress < .5 ? b : c
-      const t = progress < .5 ? progress * 2 : (progress - .5) * 2
-      character(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t,
-        route.role, Math.floor(progress * 14) % 2 ? 2 : 0, to[0] < from[0] ? -1 : 1)
-    } else if (activity) {
-      character(activity.x, activity.y + 19, activity.role)
+      const progress = Math.max(0, (time - journey.start) / (journey.until - journey.start))
+      const position = positionAlong(journey.path, progress)
+      const step = Math.floor(progress * journey.path.length / 17) % 2
+      drawingOrder.push({ ...position, step, role: activity.role })
+    } else if (activity) drawingOrder.push(activity)
+
+    for (const item of drawingOrder.sort((a, b) => a.y - b.y)) {
+      if (item.role) character(item)
+      else drawLandmark(item)
     }
     for (const place of scene) {
       const element = pins.get(place.key)
       if (!element) continue
       const x = left + place.x * factor
-      const y = top + (place.y + 20) * factor
+      const mobileOffset = size.width <= 760 && place.gate === 'vault' ? -18 : 0
+      const y = top + (place.y + (place.kind === 'forum' ? 21 : 16)) * factor + mobileOffset
       element.style.left = x + 'px'
       element.style.top = y + 'px'
-      element.hidden = x < (size.width <= 760 ? 20 : 400) || x > size.width - 20 || y < 40 || y > size.height - 32
+      element.hidden = x < (size.width <= 760 ? 25 : 393) || x > size.width - 25 || y < 35 || y > size.height - 25
       element.classList.toggle('selected', current === place.key)
     }
-    if (moving) frame = requestAnimationFrame(render)
-    else frame = 0
+    frame = moving ? requestAnimationFrame(render) : 0
   }
 
   function repaint() {
@@ -403,15 +474,16 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function resize() {
-    const rect = stage.getBoundingClientRect()
-    size = { width: rect.width, height: rect.height }
-    canvas.width = Math.floor(rect.width * Math.min(devicePixelRatio || 1, 2))
-    canvas.height = Math.floor(rect.height * Math.min(devicePixelRatio || 1, 2))
+    const bounds = stage.getBoundingClientRect()
+    size = { width: bounds.width, height: bounds.height }
+    canvas.width = Math.floor(bounds.width * Math.min(devicePixelRatio || 1, 2))
+    canvas.height = Math.floor(bounds.height * Math.min(devicePixelRatio || 1, 2))
     repaint()
   }
 
   function update({ entries, selected, offers, owner, suspended, homeLabel }) {
     current = selected
+    hasOwner = Boolean(owner)
     const collectivePlaces = entries.slice(0, districts.length).map((entry, index) => ({
       ...districts[index], kind: index % 2 ? 'cottage' : 'tower', key: entry.address,
       label: entry.title, tab: 'collectives'
@@ -429,38 +501,41 @@ export function createWorld({ stage, canvas, layer, select }) {
       ...(collectivePlaces.length ? collectivePlaces : [{ ...buildings.collectives, key: 'collectives', tab: 'collectives' }]),
       ...supplierPlaces
     ]
-    agents = owner ? [{ x: buildings.home.x + 39, y: buildings.home.y + 3, role: 'personal' }] : []
     for (const place of scene) {
       let pin = pins.get(place.key)
       if (!pin) {
         pin = document.createElement('button')
         pin.className = 'landmark'
         pin.type = 'button'
-        pin.addEventListener('click', () => select(place))
+        pin.addEventListener('click', () => {
+          const latest = scene.find(item => item.key === place.key)
+          if (latest) select(latest)
+        })
         pins.set(place.key, pin)
         layer.append(pin)
       }
       pin.textContent = place.label
+      pin.title = place.label
       pin.classList.toggle('suspended', Boolean(place.blocked))
     }
-    for (const [key, node] of pins) {
+    for (const [key, pin] of pins) {
       if (scene.some(place => place.key === key)) continue
-      node.remove()
+      pin.remove()
       pins.delete(key)
     }
     repaint()
   }
 
-  function journey({ from = 'home', to = 'forum', role = 'personal' }) {
+  function runJourney({ from = 'home', to = 'forum', role = 'personal' }) {
     const start = scene.find(place => place.key === from) || buildings[from] || (from.startsWith('0x') ? buildings.market : buildings.home)
     const end = scene.find(place => place.key === to) || buildings[to] || (to.startsWith('0x') ? buildings.market : buildings.forum)
-    activity = { x: end.x, y: end.y, role }
-    route = null
-    if (motion && !prefersReduced.matches) {
-      const bridge = (start.x < 850) !== (end.x < 850)
-      const midpoint = bridge ? [895, 445] : [(start.x + end.x) / 2, (start.y + end.y) / 2 + 40]
+    const [x, y] = gatePoint(end.gate)
+    activity = { x, y, role }
+    journey = null
+    const path = routeBetween(start.gate, end.gate)
+    if (path?.length && motion && !prefersReduced.matches) {
       const now = performance.now()
-      route = { points: [[start.x, start.y + 17], midpoint, [end.x, end.y + 19]], start: now, until: now + 1250, role }
+      journey = { path, start: now, until: now + Math.min(1320, Math.max(600, path.length * 2)) }
     }
     repaint()
   }
@@ -498,17 +573,20 @@ export function createWorld({ stage, canvas, layer, select }) {
   document.querySelector('#map-plus').addEventListener('click', () => zoom(1))
   document.querySelector('#map-minus').addEventListener('click', () => zoom(-1))
   document.querySelector('#map-home').addEventListener('click', center)
+  paintGround()
   resize()
   function appearance({ dark, animate, building, avatars }) {
     homeDesign = building
     avatarDesigns = avatars
     motion = animate
+    if (!motion) journey = null
     if (night !== dark) {
       night = dark
       paintGround()
     }
+    loadHomeAtlas()
     repaint()
   }
 
-  return { update, journey, center, appearance }
+  return { update, journey: runJourney, center, appearance }
 }

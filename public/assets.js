@@ -1,11 +1,11 @@
 export const styles = {
   architecture: { cottage: 'Victorian cottage', tower: 'Art deco tower', forum: 'Jade roof hall', bazaar: 'Domed bazaar', vault: 'Classical hall' },
   palette: { original: 'Original', rosewood: 'Rosewood', dusk: 'Indigo', moss: 'Moss', sandstone: 'Sandstone' },
-  accent: { brass: 'Brass', jade: 'Jade', berry: 'Berry', blue: 'River blue', ink: 'Charcoal' },
+  accent: { brass: 'Honey', jade: 'Jade', berry: 'Berry', blue: 'River blue', ink: 'Charcoal', coral: 'Coral', lilac: 'Lilac' },
   ornament: { garden: 'Window garden', lanterns: 'Lanterns', banner: 'Banner', plain: 'Plain stone' },
-  outfit: { jacket: 'Jacket', apron: 'Apron', cloak: 'Cloak', waistcoat: 'Waistcoat' },
-  hair: { short: 'Short hair', swept: 'Swept hair', curls: 'Curls', cap: 'Cap' },
-  skin: { warm: 'Warm', ochre: 'Ochre', deep: 'Deep', light: 'Light' }
+  body: { pebble: 'Pebble', bell: 'Bell', capsule: 'Capsule', seed: 'Seed', acorn: 'Acorn', petal: 'Petal' },
+  face: { bright: 'Bright eyes', calm: 'Calm', curious: 'Curious', visor: 'Visor' },
+  accessory: { none: 'None', glasses: 'Glasses', cap: 'Cap', antenna: 'Antenna', leaf: 'Leaf', scarf: 'Scarf', earmuffs: 'Earmuffs' }
 }
 export const roles = {
   personal: 'Personal', bargaining: 'Bargaining', treasurer: 'Treasurer', supplier: 'Supplier', inference: 'Inference'
@@ -13,30 +13,48 @@ export const roles = {
 
 const schema = 'common-market.asset'
 const palette = { original: 0, rosewood: -25, dusk: 137, moss: 45, sandstone: 11 }
-const accent = { brass: '#e3ad64', jade: '#65a28c', berry: '#ba6a88', blue: '#739dc0', ink: '#3e5659' }
-const skin = { warm: '#d69974', ochre: '#bb7f54', deep: '#825747', light: '#f2cba2' }
+const accent = { brass: '#e3ad64', jade: '#65a28c', berry: '#ba6a88', blue: '#739dc0', ink: '#3e5659', coral: '#d98466', lilac: '#a789c6' }
 const spriteWidths = { cottage: 148, tower: 139, vault: 156, forum: 156, bazaar: 149, tree: 78 }
-const defaults = {
-  personal: { outfit: 'jacket', accent: 'berry', hair: 'swept', skin: 'warm' },
-  bargaining: { outfit: 'waistcoat', accent: 'brass', hair: 'short', skin: 'deep' },
-  treasurer: { outfit: 'cloak', accent: 'blue', hair: 'curls', skin: 'ochre' },
-  supplier: { outfit: 'apron', accent: 'jade', hair: 'cap', skin: 'light' },
-  inference: { outfit: 'waistcoat', accent: 'jade', hair: 'short', skin: 'warm' }
+
+const presets = {
+  pebble: { body: 'pebble', accent: 'berry', face: 'bright', accessory: 'scarf' },
+  bell: { body: 'bell', accent: 'brass', face: 'calm', accessory: 'earmuffs' },
+  capsule: { body: 'capsule', accent: 'blue', face: 'visor', accessory: 'antenna' },
+  seed: { body: 'seed', accent: 'jade', face: 'bright', accessory: 'leaf' },
+  acorn: { body: 'acorn', accent: 'coral', face: 'curious', accessory: 'cap' },
+  petal: { body: 'petal', accent: 'lilac', face: 'curious', accessory: 'glasses' }
 }
+const defaults = { personal: 'pebble', bargaining: 'capsule', treasurer: 'petal', supplier: 'seed', inference: 'bell' }
+
+export const avatarPresets = Object.entries(presets).map(([name, design]) => ({
+  name: styles.body[name], design: { schema, version: 2, type: 'avatar', ...design }
+}))
 
 export function newAsset(type, role = 'personal') {
-  const values = type === 'building' ? { architecture: 'cottage', palette: 'original', ornament: 'plain', accent: 'brass' }
-    : defaults[role] || defaults.personal
-  return { schema, version: 1, type, ...values }
+  if (type === 'avatar') return { schema, version: 2, type, ...presets[Object.hasOwn(defaults, role) ? defaults[role] : 'pebble'] }
+  return { schema, version: 1, type, architecture: 'cottage', palette: 'original', ornament: 'plain', accent: 'brass' }
 }
 
+const legacyBodies = { jacket: 'pebble', apron: 'seed', cloak: 'bell', waistcoat: 'capsule' }
+const legacyAccessories = { short: 'none', swept: 'scarf', curls: 'earmuffs', cap: 'cap' }
+const legacySkinTones = ['warm', 'ochre', 'deep', 'light']
+
 export function parseAsset(value, type) {
-  if (value?.schema !== schema || value.version !== 1 || value.type !== type || !['building', 'avatar'].includes(type)) {
+  if (value?.schema !== schema || value.type !== type || !['building', 'avatar'].includes(type)) {
     throw new Error('Choose a Common Market ' + type + ' design file.')
   }
   const asset = newAsset(type)
+  if (type === 'avatar' && value.version === 1) {
+    if (typeof value.outfit !== 'string' || !Object.hasOwn(legacyBodies, value.outfit)
+      || typeof value.hair !== 'string' || !Object.hasOwn(legacyAccessories, value.hair)
+      || !legacySkinTones.includes(value.skin)) throw new Error('The legacy avatar has an unsupported design.')
+    return parseAsset({
+      ...asset, body: legacyBodies[value.outfit], accent: value.accent, accessory: legacyAccessories[value.hair]
+    }, type)
+  }
+  if (value.version !== asset.version) throw new Error('This asset format version is unsupported.')
   for (const key of Object.keys(asset).slice(3)) {
-    if (!Object.hasOwn(styles[key], value[key])) throw new Error('The design has an unsupported ' + key + '.')
+    if (typeof value[key] !== 'string' || !Object.hasOwn(styles[key], value[key])) throw new Error('The design has an unsupported ' + key + '.')
     asset[key] = value[key]
   }
   return asset
@@ -148,47 +166,121 @@ export function drawBuilding(ctx, atlas, asset, x, y, { night = false, size = 1 
   return true
 }
 
+const silhouettes = {
+  pebble: 'M-21 -24 C-23 -38 -14 -49 1 -49 C15 -50 24 -43 23 -28 C23 -13 13 -7 -1 -7 C-14 -7 -21 -13 -21 -24Z',
+  bell: 'M-25 -14 C-28 -20 -22 -27 -17 -38 Q-12 -50 0 -51 Q12 -50 17 -38 C22 -27 28 -20 25 -14 C20 -6 -21 -6 -25 -14Z',
+  capsule: 'M-19 -30 C-19 -44 -12 -52 0 -52 C12 -52 19 -44 19 -30 L19 -22 Q19 -8 0 -8 Q-19 -8 -19 -22Z',
+  seed: 'M-22 -27 C-22 -38 -9 -50 7 -50 Q14 -50 18 -44 C26 -34 23 -17 15 -11 C1 -3 -22 -10 -22 -27Z',
+  acorn: 'M-24 -32 C-24 -44 -13 -49 0 -49 C13 -49 24 -44 24 -32 C23 -20 15 -8 0 -7 C-13 -8 -23 -20 -24 -32Z',
+  petal: 'M-20 -36 Q-21 -49 -8 -49 Q-2 -49 2 -43 Q11 -52 19 -44 Q26 -38 21 -28 C30 -17 11 -8 0 -7 C-14 -6 -28 -13 -23 -26Z'
+}
+
+const materials = {
+  brass: ['#fff3ac', '#f0b952', '#cb793b'],
+  jade: ['#d2f5aa', '#80bd78', '#3e8367'],
+  berry: ['#ffd1e5', '#d976a7', '#9c4977'],
+  blue: ['#d4efff', '#7daee4', '#4e6eb3'],
+  ink: ['#acbac6', '#71828f', '#3c4c60'],
+  coral: ['#ffdfb4', '#ea9672', '#bd5b58'],
+  lilac: ['#ece0ff', '#af98e2', '#7565af']
+}
+
+const outlines = new Map()
+
+function pathFill(ctx, shape, fill, stroke, width = 1.2) {
+  const path = outlines.get(shape) ?? new Path2D(shape)
+  outlines.set(shape, path)
+  ctx.fillStyle = fill
+  ctx.fill(path)
+  if (stroke) {
+    ctx.lineWidth = width
+    ctx.strokeStyle = stroke
+    ctx.stroke(path)
+  }
+}
+
+function oval(ctx, x, y, rx, ry, color) {
+  ctx.beginPath()
+  ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2)
+  ctx.fillStyle = color
+  ctx.fill()
+}
+
+function avatarFace(ctx, face) {
+  const ink = '#283047'
+  if (face === 'visor') {
+    pathFill(ctx, 'M-13 -36 Q0 -39 13 -36 Q16 -35 15 -23 Q15 -20 12 -20 L-12 -20 Q-16 -20 -16 -24 L-16 -32 Q-16 -35 -13 -36Z',
+      '#344563', '#262e48')
+    pathFill(ctx, 'M-9 -33 L2 -34 L-3 -32 L-10 -31Z', '#6c8aab')
+    oval(ctx, -6, -28, 2, 2, '#b0f4df')
+    oval(ctx, 6, -28, 2, 2, '#b0f4df')
+    pathFill(ctx, 'M-2 -25 Q0 -23 2 -25 L2 -24 Q0 -22 -2 -24Z', '#b0f4df')
+    return
+  }
+  for (const x of [-7, 7]) {
+    if (face === 'calm') {
+      pathFill(ctx, 'M' + (x - 3) + ' -29 q3 4 6 0 q-3 7 -6 0Z', ink)
+    } else {
+      const height = face === 'curious' && x < 0 ? 4.3 : 3.4
+      oval(ctx, x, -28, 2.6, height, ink)
+      oval(ctx, x - .6, -29.6, .8, 1, '#fff5ea')
+    }
+    oval(ctx, x * 1.75, -23.5, 2.9, 1.5, '#ffd2b9bf')
+  }
+  pathFill(ctx, 'M-2.5 -23 Q0 -21.5 2.5 -23 Q2 -19.7 0 -20 Q-2 -20 -2.5 -23Z', ink)
+}
+
+function avatarAccessory(ctx, accessory, shade) {
+  const rim = '#34354b'
+  if (accessory === 'glasses') {
+    pathFill(ctx, 'M-14 -30 C-14 -38 -2 -38 -2 -30 C-2 -20 -14 -20 -14 -30Z M2 -30 C2 -38 14 -38 14 -30 C14 -20 2 -20 2 -30Z',
+      '#f6efe42f', rim)
+    pathFill(ctx, 'M-2 -30 Q0 -33 2 -30 L2 -29 Q0 -32 -2 -29Z', rim)
+  } else if (accessory === 'cap') {
+    pathFill(ctx, 'M-19 -42 Q-11 -58 4 -55 Q17 -55 20 -43 Q7 -37 -19 -42Z', shade, rim)
+    pathFill(ctx, 'M-16 -43 Q0 -48 20 -44 L17 -39 Q2 -36 -17 -40Z', '#fdebd4', rim)
+    oval(ctx, -5, -54, 3.5, 3, '#ffddab')
+  } else if (accessory === 'antenna') {
+    pathFill(ctx, 'M2 -47 Q4 -54 11 -57 Q14 -58 16 -56 L15 -54 Q8 -56 5 -47Z', rim)
+    oval(ctx, 15, -57, 3.6, 3, '#ffdb8a')
+    oval(ctx, 14, -58, 1.25, .8, '#ffefc0')
+  } else if (accessory === 'leaf') {
+    pathFill(ctx, 'M-1 -46 Q-2 -57 7 -61 Q4 -52 1 -46 M0 -49 Q-12 -50 -13 -59 Q-1 -58 0 -49Z', '#93c57d', '#3b6755')
+  } else if (accessory === 'scarf') {
+    pathFill(ctx, 'M-17 -15 Q1 -10 19 -16 L19 -11 Q10 -6 -11 -8 L-20 -7 L-18 -10 L-22 -13Z', '#ffdec0', '#903f54')
+    pathFill(ctx, 'M-14 -11 L-9 -10 L-11 -4 L-16 -5Z', '#e99889', '#903f54')
+  } else if (accessory === 'earmuffs') {
+    pathFill(ctx, 'M-20 -30 C-25 -58 25 -58 20 -30 L17 -30 C20 -53 -20 -53 -17 -30Z', '#42516b', rim)
+    oval(ctx, -19, -28, 4.4, 6, rim)
+    oval(ctx, 19, -28, 4.4, 6, rim)
+    oval(ctx, -19.6, -28.5, 2.4, 3.5, '#eef0cf')
+    oval(ctx, 19.6, -28.5, 2.4, 3.5, '#eef0cf')
+  }
+}
+
 export function drawAvatar(ctx, asset, x, y, { size = 1, step = 0, facing = 1, shade = false } = {}) {
   ctx.save()
-  ctx.translate(Math.round(x), Math.round(y))
+  ctx.translate(x, y)
   ctx.scale(size * facing, size)
-  const top = shade ? '#343d4a' : '#39434d'
-  const color = accent[asset.accent]
-  const face = skin[asset.skin]
-  const p = (x, y, w, h, color) => pixel(ctx, x, y, w, h, color)
-  p(-7, -2, 14, 4, '#132b3355')
-  p(-6, -9, 5, 7, top)
-  p(1, -9, 5, 7, top)
-  p(-6 - step, -3, 5, 3, '#28383b')
-  p(1 + step, -3, 5, 3, '#253638')
-  if (asset.outfit === 'cloak') p(-9, -19, 18, 12, top)
-  p(-7, -20, 14, 12, color)
-  p(-10, -18, 4, 8, color)
-  p(6, -18, 4, 8, color)
-  p(-9, -12, 3, 3, face)
-  p(7, -12, 3, 3, face)
-  p(-6, -17, 2, 5, '#f5e5cc74')
-  p(4, -18, 3, 8, '#252f3f58')
-  if (asset.outfit === 'apron') p(-5, -18, 10, 9, '#e6d5a5')
-  if (asset.outfit === 'waistcoat') p(-2, -20, 4, 10, '#f2d9ab')
-  p(-4, -21, 8, 9, top)
-  p(-6, -31, 12, 11, face)
-  p(-6, -26, 2, 6, '#354043')
-  p(-3, -24, 2, 4, '#874d4d5e')
-  p(0, -22, 5, 2, '#f4ccaa57')
-  p(1, -26, 1, 2, '#263737')
-  p(4, -25, 1, 2, '#263737')
-  p(-5, -3, 4, 1, '#c0cec371')
-  p(2, -3, 3, 1, '#c0cec371')
-  p(5, -24, 2, 4, face)
-  if (asset.hair === 'cap') {
-    p(-7, -33, 13, 5, color)
-    p(-7, -29, 16, 2, '#3e454c')
-  } else {
-    p(-6, -33, asset.hair === 'swept' ? 13 : 12, 4, '#433b43')
-    p(-7, -31, 4, asset.hair === 'curls' ? 7 : 5, '#433b43')
-    if (asset.hair === 'curls') p(5, -31, 3, 6, '#433b43')
+  const colors = materials[asset.accent]
+  const rim = '#42364c'
+  if (shade) ctx.filter = 'brightness(.86) saturate(.94)'
+  oval(ctx, 0, -1, 19, 3.5, '#182f3a46')
+  for (const direction of [-1, 1]) {
+    const offset = 9 * direction + 2 * step * direction
+    oval(ctx, offset, -4, 5.7, 4.2, rim)
+    oval(ctx, offset - .5, -4.8, 4.6, 3.4, colors[2])
+    oval(ctx, offset - .7, -6.2, 2.3, .9, colors[1])
   }
+  ctx.translate(0, step ? -1.5 : 0)
+  oval(ctx, -20, -20, 5, 6.5, colors[2])
+  oval(ctx, 20, -20, 5, 6.5, colors[2])
+  const gradient = ctx.createLinearGradient(-20, -51, 15, -6)
+  colors.forEach((color, i) => gradient.addColorStop(i / 2, color))
+  pathFill(ctx, silhouettes[asset.body], gradient, rim, 1.55)
+  pathFill(ctx, 'M-14 -38 Q-9 -45 1 -44 Q-3 -42 -6 -39 Q-9 -36 -14 -38Z', '#fff8e580')
+  avatarFace(ctx, asset.face)
+  avatarAccessory(ctx, asset.accessory, colors[2])
   ctx.restore()
 }
 
@@ -202,6 +294,6 @@ export async function renderAsset(canvas, design, { night = false } = {}) {
       night, size: canvas.width / 218
     })
   } else {
-    drawAvatar(ctx, design, canvas.width / 2, canvas.height - 17, { size: canvas.width / 56, shade: night })
+    drawAvatar(ctx, design, canvas.width / 2, canvas.height - 17, { size: canvas.width / 82, shade: night })
   }
 }

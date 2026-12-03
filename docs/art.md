@@ -1,6 +1,6 @@
 # Market District art
 
-The [sprite atlas](../public/market-atlas.webp) was generated with the built-in image-generation tool. The canvas places the landmarks from live collective and supplier records. Ground, routes and lighting are drawn locally. The interface shares controls, spacing and colors across day and night modes.
+The town draws rounded streets, a river crossing, a village square and an amphitheater on the canvas. The same curves guide agent journeys between landmark entrances. Collective and supplier landmarks come from live records. The [sprite atlas](../public/market-atlas.webp), generated with the built-in image-generation tool, supplies the building designs in the workshop.
 
 ## Atlas prompt
 
@@ -8,8 +8,8 @@ The [sprite atlas](../public/market-atlas.webp) was generated with the built-in 
 
 ## Workshop format
 
-The workshop uses reusable components from the atlas for buildings and a shared pixel silhouette for agent avatars. Each asset exports as a 256 × 256 transparent PNG with a centered ground anchor 17 pixels from the bottom. The world uses that same anchor and scales each landmark to the dimensions of the town.
+The workshop offers six original rounded avatar presets. Each uses the same ground anchor and face layout, so a shape, color, expression or accessory can change independently. The same renderer places the avatar in the town, shows its preview and exports a 256 × 256 transparent PNG with an anchor 17 pixels from the bottom.
 
-Editable designs use JSON with schema `common-market.asset` and version `1`. Building designs specify architecture, palette, ornament and accent. Agent designs specify outfit, hair or hat, skin tone and accent. The workshop validates imported design values against the same collections that its generator and editor use. Agent designs can be assigned to any of the five actor roles in that browser. They appear only when that role is involved in a wallet action or a recorded session.
+Editable designs use the JSON schema `common-market.asset`. Building designs use version `1` and specify architecture, palette, ornament and accent. Avatar designs use version `2` and specify body, accent, face and accessory. Version `1` avatars retain their color when they import and map their outfit and hair choices to the new shapes and accessories. Browser settings can assign a different design to each of the five actor roles.
 
 The generator and export run locally. Designs can be shared by exchanging the JSON file.

@@ -15,3 +15,15 @@ test('the workshop rejects unsupported materials and asset types', () => {
   assert.throws(() => parseAsset({ ...newAsset('building'), palette: 'unbounded' }, 'building'), /palette/)
   assert.throws(() => parseAsset(newAsset('avatar'), 'building'), /design file/)
 })
+
+test('legacy pixel avatars import as editable mascots and retain their color', () => {
+  const legacy = {
+    schema: 'common-market.asset', version: 1, type: 'avatar',
+    outfit: 'apron', accent: 'jade', hair: 'cap', skin: 'warm'
+  }
+  assert.deepEqual(parseAsset(legacy, 'avatar'), {
+    schema: 'common-market.asset', version: 2, type: 'avatar',
+    body: 'seed', accent: 'jade', face: 'bright', accessory: 'cap'
+  })
+  assert.throws(() => parseAsset({ ...legacy, hair: 'unknown' }, 'avatar'), /unsupported/)
+})

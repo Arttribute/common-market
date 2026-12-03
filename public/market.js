@@ -1,5 +1,5 @@
 import { createWorld } from './world.js'
-import { generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
+import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
 const $ = selector => document.querySelector(selector)
 const dialog = $('#dialog')
@@ -167,7 +167,7 @@ const systemTheme = matchMedia('(prefers-color-scheme: dark)')
 const themes = ['system', 'light', 'dark']
 const accents = ['slate', 'forest', 'plum']
 const appearance = { theme: 'system', accent: 'slate', name: '', animate: true }
-const assetDesigns = { building: newAsset('building'), avatars: {} }
+const assetDesigns = { building: null, avatars: {} }
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-appearance') || '{}')
   if (themes.includes(saved.theme)) appearance.theme = saved.theme
@@ -182,7 +182,8 @@ try {
   const saved = JSON.parse(localStorage.getItem('common-market-assets') || '{}')
   if (saved.building) assetDesigns.building = parseAsset(saved.building, 'building')
   for (const role of Object.keys(roles)) {
-    if (saved.avatars?.[role]) assetDesigns.avatars[role] = parseAsset(saved.avatars[role], 'avatar')
+    if (!saved.avatars?.[role]) continue
+    try { assetDesigns.avatars[role] = parseAsset(saved.avatars[role], 'avatar') } catch { /* Use this role's default. */ }
   }
 } catch {
   // Defaults cover designs saved in an unsupported format.
@@ -196,7 +197,7 @@ function applyTheme() {
   control.textContent = dark ? '☀' : '☾'
   control.title = dark ? 'Use day theme' : 'Use night theme'
   control.setAttribute('aria-label', control.title)
-  document.querySelector('meta[name="theme-color"]').content = dark ? '#121a24' : '#fbfaf5'
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#263f2e' : '#96c369'
   world.appearance({ dark, animate: appearance.animate, ...assetDesigns })
   render()
 }
@@ -220,29 +221,56 @@ function downloadAsset(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
-function openWorkshop() {
-  let kind = 'building'
+function avatarThumbnail(design) {
+  const canvas = node('canvas', { width: 96, height: 96, 'aria-hidden': 'true' })
+  drawAvatar(canvas.getContext('2d'), design, 48, 88, { size: 1.27 })
+  return canvas
+}
+
+function openWorkshop(initialKind = 'building') {
+  let kind = initialKind
   let role = 'personal'
   let night = document.documentElement.dataset.theme === 'dark'
   const avatars = Object.fromEntries(Object.entries(assetDesigns.avatars).map(([key, asset]) => [key, { ...asset }]))
-  const drafts = { building: { ...assetDesigns.building }, ...avatars }
+  const drafts = { building: { ...(assetDesigns.building ?? newAsset('building')) }, ...avatars }
   let previewVersion = 0
   const name = () => kind === 'building' ? 'building' : role
   const design = () => drafts[name()] ??= newAsset(kind, role)
-  const keys = kind => kind === 'building' ? ['architecture', 'palette', 'ornament', 'accent'] : ['outfit', 'hair', 'skin', 'accent']
+  const fields = {
+    building: ['architecture', 'palette', 'ornament', 'accent'],
+    avatar: ['body', 'accent', 'face', 'accessory']
+  }
   const labels = { architecture: 'Architecture', palette: 'Materials', ornament: 'Details',
-    outfit: 'Outfit', hair: 'Hair or hat', skin: 'Skin tone', accent: 'Accent' }
+    body: 'Shape', face: 'Expression', accessory: 'Accessory', accent: 'Color' }
   const canvas = node('canvas', { width: 256, height: 256, 'aria-label': 'Asset preview' })
   const lighting = node('button', { class: 'button', type: 'button' })
   const preview = node('div', { class: 'asset-preview' }, canvas, lighting)
   const notes = node('small', { role: 'status' })
   const controls = node('div', { class: 'form-grid' })
   const rolesField = choice('Agent role', 'role', Object.entries(roles), role)
+  const presets = node('div', { class: 'avatar-presets', role: 'group', 'aria-label': 'Avatar presets' })
+  const presetButtons = avatarPresets.map(({ name: label, design: preset }) => {
+    const tile = button(label, () => {
+      drafts[name()] = { ...preset }
+      notes.textContent = ''
+      showDesign()
+    }, 'avatar-preset')
+    tile.prepend(avatarThumbnail(preset))
+    presets.append(tile)
+    return { tile, preset }
+  })
   const tabs = node('div', { class: 'asset-tabs', 'aria-label': 'Asset type' })
   const roleSelect = rolesField.querySelector('select')
   const file = node('input', { type: 'file', accept: '.json,application/json', hidden: true })
 
   function repaintAsset() {
+    preview.dataset.asset = kind
+    if (kind === 'avatar') {
+      const asset = design()
+      for (const { tile, preset } of presetButtons) {
+        tile.setAttribute('aria-pressed', fields.avatar.every(key => asset[key] === preset[key]))
+      }
+    }
     preview.dataset.lighting = night ? 'night' : 'day'
     lighting.textContent = night ? 'Preview in daylight' : 'Preview at night'
     const current = ++previewVersion
@@ -257,9 +285,10 @@ function openWorkshop() {
 
   function showDesign() {
     rolesField.hidden = kind === 'building'
+    presets.hidden = kind === 'building'
     roleSelect.value = role
     for (const tab of tabs.children) tab.setAttribute('aria-pressed', tab.dataset.kind === kind)
-    controls.replaceChildren(...keys(kind).map(key => {
+    controls.replaceChildren(...fields[kind].map(key => {
       const field = choice(labels[key], key, Object.entries(styles[key]), design()[key])
       field.addEventListener('change', event => {
         design()[key] = event.target.value
@@ -297,7 +326,7 @@ function openWorkshop() {
     tabs.append(tab)
   }
   modal('Asset workshop', node('div', { class: 'form' },
-    tabs, preview, rolesField, controls,
+    tabs, preview, rolesField, presets, controls,
     actions(button('Generate design', () => {
       drafts[name()] = generateAsset(kind, role)
       notes.textContent = 'New design generated.'
@@ -607,10 +636,14 @@ function home() {
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
   const content = [
     title(appearance.name || 'Your home', state.wallet ? short(state.wallet) : 'Connect your wallet to see your mandate, escrow and allocations.'),
-    node('div', { class: 'hero' }, node('span', { class: 'eyebrow' }, 'Personal agent'),
-      node('strong', {}, delegate ? 'Delegated' : state.wallet ? 'Owner controlled' : 'Wallet disconnected'),
-      node('p', {}, delegate ? 'Agent wallet ' + short(delegate)
-        : 'You set the purchase and the limits any delegate can use.')),
+    node('div', { class: 'hero agent-card' },
+      node('button', {
+        class: 'agent-card-avatar', type: 'button', 'aria-label': 'Customize personal avatar',
+        onclick: () => openWorkshop('avatar')
+      }, avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar'))),
+      node('div', {}, node('span', { class: 'eyebrow' }, 'Personal agent'),
+        node('strong', {}, delegate ? 'Delegated' : state.wallet ? 'Owner controlled' : 'Wallet disconnected'),
+        node('p', {}, delegate ? 'Agent wallet ' + short(delegate) : 'You set what the agent can buy and spend.'))),
     account && metrics([['Current escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
