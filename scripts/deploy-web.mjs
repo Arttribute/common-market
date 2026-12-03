@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { parseEnv } from 'node:util'
@@ -20,6 +20,8 @@ const siteHeaders = [
   { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' }
 ]
 mkdirSync(target, { recursive: true })
+// Start from an empty copy so files removed from public/ are not deployed again.
+rmSync(target + '/public', { recursive: true, force: true })
 cpSync('public', target + '/public', { recursive: true })
 writeFileSync(target + '/vercel.json', JSON.stringify({
   framework: null,
