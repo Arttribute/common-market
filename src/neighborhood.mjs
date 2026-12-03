@@ -32,7 +32,7 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     }
   }
 
-  async function place(wallet, body) {
+  async function place(wallet, body, commonsAccount = null) {
     const { plot, signedAt } = body
     const invite = body.invite || null
     if (plot !== null && !residenceFor(plot)) fail('Choose an available residential plot.', 400)
@@ -47,18 +47,21 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     const current = await homes.findById(_id).lean()
     if (plot === 'square' && current?.plotId !== 'square') fail('Choose a residential plot outside the town square.', 400)
     if (!plot && !current?.plotId) return view(wallet, null)
-    if (plot && !current?.plotId && !await markets.isAdmitted(wallet)) {
-      fail('An admitted collective wallet can claim a public plot. You can preview any open plot now.', 403)
+    if (plot && !current?.plotId && !commonsAccount && !await markets.isAdmitted(wallet)) {
+      fail('Connect a verified Agent Commons account or use an admitted market wallet to publish a home.', 403)
     }
     const host = plot && invite ? await invitationFor(invite) : null
     if (plot && invite && !host) fail('This invitation no longer points to an occupied plot.', 409)
     const invitedBy = host && lower(host.wallet) !== lower(wallet) ? host.wallet : current?.invitedBy ?? null
     try {
-      const update = { $set: { group, wallet, plotId: plot, invitedBy, signedAt, label: plot ? label : '', design }, ...(plot ? {} : { $unset: { inviteCode: 1 } }) }
+      const identity = plot && (current?.commonsAccount || commonsAccount)
+      const update = { $set: { group, wallet, plotId: plot, invitedBy, signedAt, label: plot ? label : '', design,
+        ...(identity ? { commonsAccount: identity } : {}) }, ...(plot ? {} : { $unset: { inviteCode: 1, commonsAccount: 1 } }) }
       await homes.updateOne({ _id, signedAt: { $lt: signedAt } }, update, { upsert: true })
     } catch (error) {
       if (error.code === 11000) {
         if (error.keyPattern?.plotId) fail('Another neighbor claimed that plot. Choose another one.', 409)
+        if (error.keyPattern?.commonsAccount) fail('This Agent Commons account already has a published home.', 409)
         fail('A newer change to your home is already saved.', 409)
       }
       throw error

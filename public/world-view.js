@@ -1,6 +1,7 @@
 import { buildings, districts, homePlots, storefrontPlots, supplierPlots } from './town-map.js'
 import { collectiveInterests } from './interests.js'
 import { rankNeighbors, rankPlots, residenceFor } from './neighborhood.js'
+import { areaForPlot, areas } from './areas.js'
 
 const phases = ['Awaiting a round', 'Accepting commitments', 'Bidding', 'Settled', 'Expired']
 
@@ -8,27 +9,11 @@ function address(value) {
   return /^0x[0-9a-f]{40}$/i.test(value) && !/^0x0{40}$/i.test(value) ? value.toLowerCase() : null
 }
 
-function place(items, plots, priority) {
-  const visible = items.slice(0, plots.length)
-  const needed = items.find(item => item.key === priority)
-  if (needed && !visible.includes(needed)) visible[visible.length - 1] = needed
-  return visible.map((item, index) => ({ ...plots[index], ...item }))
-}
-
-function storefrontsFor(market, round, hall) {
-  if (!round) return []
-  const byDistance = (a, b) => Math.hypot(a.x - hall.x, a.y - hall.y) - Math.hypot(b.x - hall.x, b.y - hall.y)
-  const plots = [...storefrontPlots, ...supplierPlots].sort(byDistance)
-  const applications = (market.storefronts ?? []).filter(item => item.status === 'approved')
-    .sort((a, b) => b.yes - a.yes || a.no - b.no)
-  return applications.slice(0, 4).map((item, index) => ({
-    ...plots[index], kind: plots[index].kind ?? (index ? 'glasshouse' : 'tilehouse'),
-    key: address(item.supplier), label: item.name, offerId: item.bid, tab: 'market',
-    status: 'Collective-approved', sign: 'glass', color: flag(address(item.supplier))
-  }))
-}
-
 const flags = ['#cb7456', '#a687ce', '#589f89', '#d2a446', '#6798c6', '#c76d93']
+const hallLots = {
+  west: [districts[1], homePlots[0], districts[2], districts[3]],
+  east: [districts[0], homePlots[1], districts[4]], square: []
+}
 
 function flag(key) {
   const value = Array.from(key).reduce((sum, digit) => sum + digit.charCodeAt(0), 0)
@@ -36,7 +21,8 @@ function flag(key) {
 }
 
 export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [],
-  interests = [], peopleFollowed = [], land = {}, previewPlot, invitePreview, invitePlot, seed = '', recommendations = [] }) {
+  interests = [], peopleFollowed = [], land = {}, previewPlot, invitePreview, invitePlot, seed = '', recommendations = [],
+  district, communities, partners = [], communityId }) {
   const current = address(selected)
   const viewer = address(wallet)
   const selectedMarket = current && address(market?.address) === current ? market : null
@@ -90,50 +76,61 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     members: memberships.has(current) ? (round?.members ?? []).filter(member =>
       Number(member.deposit) > 0 || Number(member.allocatedPacks) > 0).map(member => member.owner) : []
   }
-  const regionHalls = place(collectives, districts, current).filter(item => item.standing)
-  const plotOptions = rankPlots(parcels, rankNeighbors(parcels, relationships), { home: land.owned, invitation, landmarks: regionHalls, seed })
+  const publicRooms = communities ?? entries.map(entry => ({ id: entry.address.toLowerCase(), market: entry.address,
+    title: entry.title, area: 'east', visibility: 'public' }))
+  const roomLots = Object.entries(hallLots).flatMap(([area, plots]) => publicRooms.filter(room => room.visibility === 'public' && room.area === area)
+    .slice(0, plots.length).map((room, index) => ({ ...plots[index], room })))
+  const regionHalls = neighborhood.flatMap(item => roomLots.filter(lot => address(lot.room.market) === item.key)
+    .map(lot => ({ ...lot, standing: item.standing })))
+  const rankedPlots = rankPlots(parcels, rankNeighbors(parcels, relationships), { home: land.owned, invitation, landmarks: regionHalls, seed })
+  const inviterPlot = signedHost ? residenceFor(signedHost.plotId) : previewHost || null
+  const area = Object.hasOwn(areas, district) ? district : null
+  const localOptions = inviterPlot || area ? rankedPlots.filter(plot => areaForPlot(plot) === (inviterPlot ? areaForPlot(inviterPlot) : area)) : []
+  const plotOptions = localOptions.length ? localOptions : rankedPlots
   const publicHome = parcels.find(record => address(record.wallet) === viewer)
   const selectedPlot = plotOptions.find(plot => plot.plotId === (invitation ? invitePlot : previewPlot))
-  const home = selectedPlot ?? (invitation ? plotOptions[0] : residenceFor(land.owned) ?? plotOptions[0])
-  const inviterPlot = signedHost ? residenceFor(signedHost.plotId) : previewHost || null
+  const owned = residenceFor(land.owned)
+  const home = selectedPlot ?? (invitation || (area && areaForPlot(owned) !== area) ? plotOptions[0] : owned ?? plotOptions[0])
+  const focus = areas[inviterPlot ? areaForPlot(inviterPlot) : area ?? areaForPlot(home)]
   const people = rankNeighbors(parcels, { ...relationships, around: home })
-  const distanceToHome = plot => home ? Math.hypot(plot.x - home.x, plot.y - home.y) : 0
-  const nearestHalls = [...homePlots].sort((a, b) => distanceToHome(a) - distanceToHome(b))
-  const neighbors = neighborhood.slice(0, nearestHalls.length).map((item, index) => ({
-    ...nearestHalls[index], ...item, kind: index ? 'stonehouse' : 'tilehouse', sign: 'wood'
+  const residentLots = parcels.flatMap(record => {
+    const plot = residenceFor(record.plotId)
+    if (!plot || areaForPlot(plot) !== focus.id) return []
+    const wallet = address(record.wallet)
+    const mine = wallet === viewer && home?.plotId === record.plotId
+    const person = people.find(item => address(item.wallet) === wallet) ?? { ...record, plot, reason: 'District resident' }
+    return [{ ...plot, key: mine ? 'home' : 'neighbor/' + wallet, tab: mine ? 'home' : 'neighbor', person,
+      resident: true, label: record.label || record.wallet.slice(0, 6) + '…' + record.wallet.slice(-4),
+      status: 'Published home', design: record.design, inviter: wallet === hostWallet }]
+  })
+  const halls = roomLots.filter(lot => lot.room.area === focus.id).map(({ room, ...plot }, index) => ({
+    ...plot, key: 'community/' + room.id, communityId: room.id, marketAddress: address(room.market), tab: 'community',
+    label: room.title, kind: index % 2 ? 'tilehouse' : 'tower', status: 'Collective hall', sign: 'glass',
+    selected: communityId === room.id || (current && current === address(room.market)), color: flag(room.id)
   }))
-  const nearbyKeys = new Set(neighbors.map(item => item.key))
-  const activeCollectives = place(collectives.filter(item => !nearbyKeys.has(item.key) && (item.standing || item.selected)), districts, current)
-    .map((item, index) => ({ ...item, kind: index === 0 ? 'tower' : index % 2 ? 'tilehouse' : 'tower' }))
-  const hall = [...neighbors, ...activeCollectives].find(item => item.key === current) ?? buildings.market
-  const storefronts = storefrontsFor(selectedMarket, round, hall)
-  const namedPeople = people.slice(0, 6).map(person => ({
-    ...person.plot, key: 'neighbor/' + person.wallet.toLowerCase(), tab: 'neighbor', person,
-    label: person.label || person.wallet.slice(0, 6) + '…' + person.wallet.slice(-4), status: person.reason,
-    design: person.design, inviter: person.host
+  const partnerSites = [...storefrontPlots, ...supplierPlots].filter(plot => areaForPlot(plot) === focus.id)
+  const shops = partners.filter(partner => partner.area === focus.id).slice(0, partnerSites.length).map((partner, index) => ({
+    ...partnerSites[index], key: 'partner/' + partner.id, label: partner.name, status: 'Collective partner',
+    tab: 'community', communityId: partner.community, kind: partnerSites[index].kind || 'glasshouse', sign: 'glass'
   }))
-  const focus = inviterPlot && home ? { x: (inviterPlot.x + home.x) / 2, y: (inviterPlot.y + home.y) / 2 }
-    : home && { x: home.x < 780 ? 456 : home.x > 1020 ? 1344 : 900, y: home.road - 62 }
+  const preview = home?.plotId !== land.owned
+  const homePreview = preview && home && areaForPlot(home) === focus.id && { ...home, key: 'home', tab: 'home', preview,
+    label: homeLabel || publicHome?.label || buildings.home.label, status: 'Home preview' }
   return {
-    context: [current, round?.id, viewer, home?.gate].join('/'),
-    neighborhood, people, home, plotOptions, inviterPlot, focus, preview: home?.plotId !== land.owned,
+    context: [current, round?.id, viewer, home?.gate, focus.id].join('/'),
+    neighborhood, people, home, plotOptions, inviterPlot, focus, area: focus, preview,
     delegated: collectives.some(item => memberships.get(item.key)?.delegated),
     landmarks: [
-      ...(home ? [{ ...home, key: 'home', tab: 'home', label: homeLabel || publicHome?.label || buildings.home.label,
-        status: home.plotId === land.owned ? 'Published home' : 'Home preview', design: publicHome?.design, color: neighbors[0]?.color }] : []),
       { ...buildings.vault, key: 'vault', tab: 'collectives' },
       { ...buildings.forum, key: 'forum', tab: 'forum' },
       { ...buildings.market, key: 'market', tab: 'market' },
-      ...neighbors,
-      ...activeCollectives,
-      ...storefronts,
-      ...namedPeople,
+      ...halls, ...shops, ...residentLots,
+      ...(homePreview ? [homePreview] : []),
       ...(previewHost ? [{ ...previewHost, key: 'inviter-preview', tab: 'inviter-preview', inviter: true,
         label: invitePreview.label || 'Your inviter', status: 'Invited you · Home preview' }] : [])
     ],
     caption: suspended ? 'Renewal payments to the incumbent are suspended.'
-      : inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
-      : neighbors.length || people.length ? 'Your follows, collectives and interests shape this neighborhood.'
-      : 'Visit a collective or choose interests to explore your neighborhood.'
+      : inviterPlot ? 'Visiting your inviter in the ' + focus.label + '.'
+      : focus.label + ' · Homes and halls are shared by everyone here.'
   }
 }

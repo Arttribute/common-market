@@ -11,26 +11,26 @@ const entries = [ { address: ai, title: 'AI Inference', pack: 'Model credits' },
   { address: hardware, title: 'Shared laptops', pack: 'Hardware' } ]
 const defaults = { entries, selected: ai }
 
-test('membership, followed collectives and interests build distinct neighborhoods from the same public registry', () => {
-  const publicMap = projectWorld(defaults)
+test('districts share the same occupied plots and collective halls across viewer preferences', () => {
+  const homes = [{ wallet, plotId: 'residence-2', label: 'Cedar house' }, { wallet: bidder, plotId: 'residence-4', label: 'Willow house' }]
+  const rooms = entries.map(entry => ({ id: entry.address, market: entry.address, title: entry.title, area: 'west', visibility: 'public' }))
+  rooms.unshift({ id: 'private', title: 'Private space', area: 'west', visibility: 'private' })
+  const config = { ...defaults, district: 'west', communities: rooms }
+  const publicMap = projectWorld({ ...config, wallet: bidder, land: { homes, owned: 'residence-4' } })
   assert.deepEqual(publicMap.neighborhood, [])
-  assert.equal(publicMap.landmarks.length, 5)
-  assert.match(publicMap.home.plotId, /^residence-/)
-  assert.equal(publicMap.landmarks.find(item => item.key === ai).gate, 'collective')
+  assert.equal(publicMap.home.plotId, 'residence-4')
   const tailored = projectWorld({
-    ...defaults, wallet, interests: ['energy', 'compute'], follows: [compute],
+    ...config, wallet, land: { homes, owned: 'residence-2' }, interests: ['energy', 'compute'], follows: [compute],
     affiliations: [{ address: hardware, status: 'funded', delegated: true }]
   })
   assert.deepEqual(tailored.neighborhood.map(item => [item.key, item.standing]), [
     [hardware, 'funded'], [compute, 'following'], [ai, 'related'], [energy, 'related']
   ])
-  const halls = tailored.landmarks.filter(item => [hardware, compute].includes(item.key))
-  assert.ok(halls.every(hall => ['homeWest', 'homeEast'].includes(hall.gate)))
-  assert.equal(new Set(halls.map(hall => hall.gate)).size, 2)
-  assert.notEqual(projectWorld({ ...defaults, interests: ['energy'] }).home.plotId, publicMap.home.plotId)
-  assert.ok(tailored.landmarks.find(item => item.key === 'home').color)
+  const scene = map => map.landmarks.map(item => [item.gate, item.label, item.x, item.y]).sort()
+  assert.deepEqual(scene(tailored), scene(publicMap))
+  assert.deepEqual(tailored.focus, publicMap.focus)
+  assert.equal(tailored.landmarks.some(place => place.label === 'Private space'), false)
   assert.equal(tailored.delegated, true)
-  assert.ok(projectWorld({ ...defaults, interests: ['energy'] }).landmarks.find(item => item.key === energy).standing === 'related')
 })
 
 test('each invitation previews a vacant plot beside its inviter even with an existing home or preview', () => {
@@ -50,16 +50,15 @@ test('each invitation previews a vacant plot beside its inviter even with an exi
   assert.ok(!preview.people.some(person => person.label === 'Guest preview'))
 })
 
-test('approved storefronts appear next to their chosen hall and unapproved bidders have no plot', () => {
-  const market = { address: ai, round: { id: '7', phase: 2, timestamp: '90', deadline: '110',
-    incumbent, strikeActive: true, offers: [{ supplier: bidder, id: 'first' }, { supplier: bidder, id: 'second' }] },
-    storefronts: [{ supplier: bidder, bid: 'first', status: 'approved', name: 'Model provider' },
-      { supplier: incumbent, bid: 'other', status: 'suspended', name: 'Incumbent' }] }
-  const map = projectWorld({ ...defaults, market, interests: ['ai'] })
-  assert.ok(map.landmarks.find(item => item.key === bidder).gate.startsWith('storefront'))
-  assert.equal(map.landmarks.some(item => item.key === incumbent), false)
-  assert.equal(projectWorld({ ...defaults, market, selected: energy }).landmarks.some(item => item.key === bidder), false)
-  assert.equal(projectWorld({ ...defaults, market: { ...market, storefronts: [] } }).landmarks.some(item => item.key === bidder), false)
+test('approved partner storefronts stay fixed when viewers select different escrow rounds', () => {
+  const partners = [{ id: bidder, name: 'Model provider', community: ai, area: 'east' }]
+  const map = projectWorld({ ...defaults, partners, district: 'east', interests: ['ai'] })
+  const site = map.landmarks.find(item => item.key === 'partner/' + bidder)
+  assert.ok(site.gate.startsWith('storefront'))
+  const occupiedOnOtherView = projectWorld({ ...defaults, partners, district: 'east', selected: energy }).landmarks
+    .find(item => item.key === site.key)
+  assert.deepEqual(occupiedOnOtherView, site)
+  assert.equal(projectWorld({ ...defaults, partners, district: 'west' }).landmarks.some(item => item.key === site.key), false)
 })
 
 test('community recommendations bring real residences and halls ahead of interest matches', () => {

@@ -19,11 +19,12 @@ export async function handler(event) {
       headers: event.headers || {},
       payload
     })
-    const skipped = new Set(['content-length', 'connection', 'transfer-encoding'])
+    const skipped = new Set(['content-length', 'connection', 'transfer-encoding', 'set-cookie'])
     const headers = Object.fromEntries(Object.entries(response.headers)
       .filter(([key]) => !skipped.has(key))
       .map(([key, value]) => [key, String(value)]))
-    return { statusCode: response.statusCode, headers, body: response.body, isBase64Encoded: false }
+    const cookies = response.headers['set-cookie'] ? [].concat(response.headers['set-cookie']) : undefined
+    return { statusCode: response.statusCode, headers, cookies, body: response.body, isBase64Encoded: false }
   } catch (error) {
     console.error('Market initialization failed', safeError(error))
     return {

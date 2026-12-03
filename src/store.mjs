@@ -7,6 +7,7 @@ const marketSchema = new Schema({
   address: { type: String, required: true },
   title: { type: String, required: true },
   pack: { type: String, required: true },
+  listed: { type: Boolean, default: true },
   deployedBlock: { type: String, required: true },
   createdAt: { type: Date, required: true, default: Date.now }
 }, { versionKey: false, collection: 'markets' })
@@ -69,12 +70,14 @@ const homeSchema = new Schema({
   plotId: { type: String, default: null },
   invitedBy: { type: String, default: null },
   inviteCode: String,
+  commonsAccount: String,
   label: String,
   design: Schema.Types.Mixed,
   signedAt: { type: Number, required: true }
 }, { versionKey: false, collection: 'home_plots' })
 homeSchema.index({ group: 1, plotId: 1 }, { unique: true, partialFilterExpression: { plotId: { $type: 'string' } } })
 homeSchema.index({ group: 1, inviteCode: 1 })
+homeSchema.index({ group: 1, commonsAccount: 1 }, { unique: true, partialFilterExpression: { commonsAccount: { $type: 'string' } } })
 
 const recommendationSchema = new Schema({
   _id: { type: String, required: true },
@@ -97,6 +100,53 @@ const transactionSchema = new Schema({
 }, { versionKey: false, collection: 'recent_collective_transactions' })
 transactionSchema.index({ marketId: 1, createdAt: -1 })
 
+const sessionSchema = new Schema({
+  _id: { type: String, required: true }, group: String, wallet: String,
+  nonce: { type: String, required: true }, expires: { type: Date, required: true, expires: 0 }
+}, { versionKey: false, collection: 'wallet_sessions' })
+sessionSchema.index({ group: 1, nonce: 1 }, { unique: true })
+
+const commonsLinkSchema = new Schema({
+  _id: { type: String, required: true }, group: String, kind: String, payload: String, agent: String,
+  expires: { type: Date, required: true, expires: 0 }
+}, { versionKey: false, collection: 'commons_account_sessions' })
+
+const communitySchema = new Schema({
+  _id: { type: String, required: true }, group: { type: String, required: true, index: true },
+  title: String, about: String, area: String, rules: String, owner: String, moderators: [String],
+  visibility: { type: String, enum: ['public', 'private'] },
+  joinPolicy: { type: String, enum: ['open', 'approval', 'invite'] },
+  organizations: { type: Boolean, default: true }, market: String, rulesVersion: { type: Number, default: 1 },
+  createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'communities' })
+communitySchema.index({ group: 1, market: 1 }, { unique: true, partialFilterExpression: { market: { $type: 'string' } } })
+communitySchema.index({ group: 1, visibility: 1, createdAt: 1 })
+
+const membershipSchema = new Schema({
+  _id: { type: String, required: true }, communityId: { type: String, required: true }, wallet: String,
+  kind: { type: String, enum: ['person', 'organization'] },
+  status: { type: String, enum: ['active', 'pending', 'declined', 'removed', 'left'] },
+  name: String, note: String, benefit: String, rulesVersion: Number,
+  createdAt: { type: Date, default: Date.now }, updatedAt: Date
+}, { versionKey: false, collection: 'community_memberships' })
+membershipSchema.index({ communityId: 1, status: 1 })
+membershipSchema.index({ wallet: 1, status: 1 })
+
+const communityInviteSchema = new Schema({
+  _id: { type: String, required: true }, communityId: String, issuedBy: String, audience: String, wallet: String,
+  expires: { type: Date, required: true, expires: 0 }, revoked: { type: Boolean, default: false },
+  createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'community_invites' })
+communityInviteSchema.index({ communityId: 1, createdAt: -1 })
+
+const conversationSchema = new Schema({
+  communityId: String, channel: String, wallet: String, name: String, role: String,
+  text: String, bucket: Number, createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'community_messages' })
+conversationSchema.index({ communityId: 1, channel: 1, _id: -1 })
+conversationSchema.index({ communityId: 1, wallet: 1, _id: -1 })
+conversationSchema.index({ communityId: 1, wallet: 1, bucket: 1 }, { unique: true })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -116,12 +166,20 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const homes = connection.model('HomePlot', homeSchema)
     const recommendations = connection.model('CollectiveRecommendation', recommendationSchema)
     const transactions = connection.model('RecentCollectiveTransaction', transactionSchema)
+    const sessions = connection.model('WalletSession', sessionSchema)
+    const commonsLinks = connection.model('CommonsAccountSession', commonsLinkSchema)
+    const communities = connection.model('Community', communitySchema)
+    const memberships = connection.model('CommunityMembership', membershipSchema)
+    const communityInvites = connection.model('CommunityInvite', communityInviteSchema)
+    const messages = connection.model('CommunityMessage', conversationSchema)
     await Promise.all([
       markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
-      presences.init(), homes.init(), recommendations.init(), transactions.init()
+      presences.init(), homes.init(), recommendations.init(), transactions.init(), sessions.init(), commonsLinks.init(),
+      communities.init(), memberships.init(), communityInvites.init(), messages.init()
     ])
     return {
       markets, reports, signerLocks, usage, profiles, presences, homes, recommendations, transactions,
+      sessions, commonsLinks, communities, memberships, communityInvites, messages,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

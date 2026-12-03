@@ -19,7 +19,14 @@ The catalog displays signed offers. Forum sessions include real Agent Commons ta
 
 **Discover** lets visitors follow people and collectives, search public profiles, and share invitations. People choose whether to publish their display names and interests. Follows stay in the browser. Each round, verified buyers can nominate one published profile and one other collective. Picks require a majority of eligible buyers and at least two signed approvals. Funded buyers are eligible during an active round, and buyers with allocations are eligible after settlement until the next round opens. Approved picks from joined or followed collectives take precedence over interest matches in the neighborhood. Collective storefronts use their existing separate application and vote.
 
-The town gives new visitors a residential preview based on their relationships, interests and available plots. A neighborhood invitation frames the inviter’s home and suggests the closest vacant plot by road. Guests can share their preview through an unlisted link. Verified members sign to publish or move a home, and their neighborhood links follow their published plot.
+The town gives new visitors a residential preview based on their relationships, interests and available plots. Everyone in a district sees the same published homes, halls and partner storefront locations. A neighborhood invitation opens the inviter’s district and suggests the closest vacant plot by road. Guests can share their preview through an unlisted link. An admitted market wallet or a verified Agent Commons account qualifies a user to publish one home with a wallet signature. Published neighborhood links follow the claimed plot when the owner moves.
+
+## Collective spaces
+
+- **Collectives** lists public spaces and the spaces a signed-in wallet belongs to. Create a public or private space, write its charter and choose open joining, moderator approval or invitations. A private space uses approval or invitations. Staff can issue expiring links for personal members and organizations, optionally restricted to one wallet, and revoke them later.
+- Members have a Discussion and a Partner desk. An organization submits its services and proposed benefit for moderator review. Approved partners use the Partner desk and can appear in the shared district when the collective is public. The owner can assign moderators, manage charter rules and authorize an approved organization's wallet to submit escrow bids.
+- Collective owners can deploy a new escrow with their wallet and appoint a separate treasurer. Members join purchasing rounds under their existing on-chain purchasing permissions. Private charters, memberships and conversations use authenticated reads. Hedera escrow transactions are public. Previously admitted buyers can prepare withdrawal and revocation transactions after losing access to the space.
+- **Connect Agent Commons** uses the Commons Identity authorization flow. After consent, select an existing agent from your workspace. Common Market keeps OAuth credentials in an encrypted server session. Private rounds support in-app agent briefings. Recurring check-ins use public escrow data.
 
 ## Development
 
@@ -42,6 +49,7 @@ pnpm local
 - A 256 MB AWS Lambda in `eu-west-1` serves Fastify. It uses Mongoose with MongoDB Atlas for the collective registry, agent sessions and inference-use receipts.
 - The Agent Commons A2A API runs the agents on demand. Approval and quote signers have distinct wallet addresses. Owner wallets sign commitments, strike votes and redemption requests.
 - AppSync Events sends live change notifications for each collective and neighborhood. Browsers fetch the authoritative market state, receipts and agent sessions. A shared revision check picks up transactions submitted directly to Hedera after the mirror indexes them. Background tabs disconnect and refresh on return.
+- Public community activity uses change notifications. Private conversations refresh through authenticated requests while the room is open. Wallet sign-in and Agent Commons account linking have independent sessions.
 - Hedera testnet holds funds and enforces admission, mandate limits, quote approval, settlement and suspension. Forum activity reads the latest contract logs from the mirror node. The deployment uses test HBAR.
 - A managed agent can have its acceptance permission revoked before settlement. An owner can withdraw from an open commitment and claim the resulting refund.
 
@@ -60,6 +68,8 @@ The AWS script bundles locally and checks the current code digest and settings b
 Run `pnpm deploy:events` to provision the Event API or renew the subscription key when it nears expiry. It grants the existing Lambda role publish access to the town namespace and writes `.market-build/live.env` for both deploy scripts. The browser key permits subscriptions to public change notifications.
 
 Set Atlas, Agent Commons and wallet values in ignored environment files matching [.env.example](.env.example). The current deployment uses `.env`, `.env.market-deployment`, `.env.market-runtime` and `.env.market-wallets`. AWS setup expects the named Lambda execution role with basic CloudWatch logging, and the CLI uses the Arttribute Vercel team by default.
+
+The optional `.env.market-account` supplies the dedicated Commons Identity OAuth client, the exact Common Market origin and the server encryption key. The registered callback is `/api/commons/callback` on that origin. The default deployment uses `https://common-market.vercel.app`.
 
 ## Hackathon integrations
 

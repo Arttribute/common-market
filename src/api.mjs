@@ -12,6 +12,9 @@ import { interestSignature, normalizeInterests, normalizeProfileName } from '../
 import { presenceMessage } from '../public/presence.js'
 import { createNeighborhood } from './neighborhood.mjs'
 import { createLiveEvents, createTransactionActivity } from './live-events.mjs'
+import { createSessions } from './sessions.mjs'
+import { createCommunities } from './communities.mjs'
+import { createCommonsAccount } from './commons-account.mjs'
 import { createPersonalAgents } from './personal-agents.mjs'
 import { createPresences } from './presence.mjs'
 import { createRecommendations } from './recommendations.mjs'
@@ -31,6 +34,9 @@ const publicFiles = {
   '/recommendations.js': ['recommendations.js', 'text/javascript; charset=utf-8'],
   '/world-view.js': ['world-view.js', 'text/javascript; charset=utf-8'],
   '/live.js': ['live.js', 'text/javascript; charset=utf-8'],
+  '/areas.js': ['areas.js', 'text/javascript; charset=utf-8'],
+  '/session.js': ['session.js', 'text/javascript; charset=utf-8'],
+  '/communities.js': ['communities.js', 'text/javascript; charset=utf-8'],
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/buildings.js': ['buildings.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
@@ -97,6 +103,11 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
     const valid = await connection.client.verifyMessage({ address: wallet, message, signature }).catch(() => false)
     if (!valid) fail('That signature does not match the wallet.', 401)
   }
+  const sessions = createSessions({ store, group, chain: chainId, verify: verifyWalletMessage, fail })
+  const communities = createCommunities({ group, store, connection, markets, publish: live.publish, fail })
+  const commonsAccount = createCommonsAccount({ env, store, group, fail })
+  const agentCredential = request => /^Bearer csk_[A-Za-z0-9_-]{20,120}$/.test(request.headers.authorization ?? '')
+    ? request.headers.authorization : commonsAccount.authorization(request)
 
   const presences = createPresences({ store, markets, fail, verify: async ({ kind, wallet, entry, expected, signedAt, signature, terms }) => {
     roundId(expected)
@@ -117,6 +128,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
         deployedBlock: env.MARKET_DEPLOYED_BLOCK
       })
     }
+    for (const entry of await markets.list()) await communities.seedMarket(entry)
   } catch (error) {
     await store.close()
     throw error
@@ -131,7 +143,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       + (live.config ? "; connect-src 'self' wss://" + live.config.realtime : ''))
     if (request.method === 'POST' && reply.statusCode < 300) {
       const route = request.routeOptions.url
-      if (marketUpdates.has(route)) await live.publish(request.params.address, 'market')
+      if (marketUpdates.has(route) && request.market?.liveAllowed) await live.publish(request.params.address, 'market')
       if (route === '/api/world/neighborhood/home' || route === '/api/world/people') await live.publish('neighborhood', 'land')
     }
     return payload
@@ -151,6 +163,17 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   async function entryFor(request) {
     const entry = await markets.get(address(request.params.address))
     if (!entry) fail('This collective is not registered in the market.', 404)
+    entry.liveAllowed = entry.listed !== false
+    if (entry.listed === false) {
+      const room = await communities.byMarket(entry.address)
+      const exit = request.routeOptions.url === '/api/markets/:address/prepare'
+        && ['withdraw', 'revoke', 'revokeDelegate'].includes(request.body?.action)
+      if (!room || (room.visibility === 'private' && !exit && !(await communities.identity(room, await sessions.current(request))).role)) {
+        fail('This collective is not registered in the market.', 404)
+      }
+      entry.liveAllowed = room.visibility === 'public'
+    }
+    request.market = entry
     return entry
   }
 
@@ -171,6 +194,8 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       admissionEnabled: Boolean(env.MARKET_MEMBERSHIP_SECRET),
       fulfilledSupplier: agents.mode === 'commons' && env.COMMONS_INFERENCE_AGENT_ID ? managedSupplier?.address ?? null : null,
       live: live.config,
+      scope: group,
+      commonsSignIn: commonsAccount.configured,
       agentsCanSign: {
         treasurer: managedTreasurer?.address ?? null,
         personal: managedDelegate?.address ?? null,
@@ -183,15 +208,69 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   app.get('/api/world/neighborhood', request =>
     neighborhood.view(request.query.wallet ? address(request.query.wallet) : null, request.query.invite))
 
-  app.post('/api/world/neighborhood/home', request => {
+  app.post('/api/world/neighborhood/home', async request => {
     const body = request.body || {}
-    return neighborhood.place(address(body.wallet), body)
+    const account = await commonsAccount.profile(request)
+    return neighborhood.place(address(body.wallet), body, account?.verified ? account.id : null)
   })
 
   app.post('/api/world/neighborhood/invite', request => {
     const body = request.body || {}
     return neighborhood.invite(address(body.wallet), body)
   })
+
+  app.get('/api/session', async request => ({ wallet: await sessions.current(request) }))
+  app.post('/api/session', async (request, reply) => {
+    const body = request.body ?? {}
+    const wallet = address(body.wallet)
+    reply.header('Set-Cookie', await sessions.signIn(wallet, body))
+    return { wallet }
+  })
+  app.post('/api/session/logout', async (request, reply) => {
+    reply.header('Set-Cookie', await sessions.logout(request))
+    return { wallet: null }
+  })
+
+  app.get('/api/commons/connect', async (request, reply) => {
+    const response = await commonsAccount.start(request.query.return)
+    return reply.header('Set-Cookie', response.cookie).redirect(response.url)
+  })
+  app.get('/api/commons/callback', async (request, reply) => {
+    const response = await commonsAccount.finish(request)
+    return reply.header('Set-Cookie', response.cookies).redirect(response.url)
+  })
+  app.get('/api/commons/account', async request => ({ account: await commonsAccount.profile(request) }))
+  app.post('/api/commons/agent', async request => {
+    const details = await personalAgents.inspect(await commonsAccount.authorization(request), request.body?.agentId)
+    await commonsAccount.select(request, details.agent.id)
+    return details
+  })
+  app.post('/api/commons/disconnect', async (request, reply) => {
+    reply.header('Set-Cookie', await commonsAccount.disconnect(request))
+    return { account: null }
+  })
+
+  app.get('/api/communities', async request => communities.directory(await sessions.current(request)))
+  app.post('/api/communities', async request => communities.create(await sessions.current(request), request.body ?? {}))
+  app.get('/api/communities/:id', async request => communities.detail(request.params.id, await sessions.current(request), request.query.access))
+  app.post('/api/communities/:id/settings', async request => communities.settings(request.params.id, await sessions.current(request), request.body ?? {}))
+  app.post('/api/communities/:id/join', async request => communities.join(request.params.id, await sessions.current(request), request.body ?? {}, 'person'))
+  app.post('/api/communities/:id/organizations', async request => communities.join(request.params.id, await sessions.current(request), request.body ?? {}, 'organization'))
+  app.post('/api/communities/:id/leave', async request => communities.leave(request.params.id, await sessions.current(request)))
+  app.post('/api/communities/:id/invites', async request => communities.issue(request.params.id, await sessions.current(request), request.body ?? {}))
+  app.post('/api/communities/:id/invites/:key/revoke', async request => communities.revokeInvite(request.params.id,
+    await sessions.current(request), request.params.key))
+  app.post('/api/communities/:id/members/:wallet', async request => communities.decide(request.params.id,
+    await sessions.current(request), address(request.params.wallet), request.body?.decision))
+  app.get('/api/communities/:id/conversations/:channel', async request => communities.conversation(request.params.id,
+    await sessions.current(request), request.params.channel, request.query.after))
+  app.post('/api/communities/:id/conversations/:channel', async request => communities.post(request.params.id,
+    await sessions.current(request), request.params.channel, request.body?.text))
+  app.post('/api/communities/:id/conversations/messages/:key/remove', async request => communities.removePost(request.params.id,
+    await sessions.current(request), request.params.key))
+  app.post('/api/communities/:id/escrow/prepare', async request => ({ transaction: await communities.deployment(request.params.id,
+    await sessions.current(request), request.body?.treasurer), chainId }))
+  app.post('/api/communities/:id/escrow', async request => communities.attach(request.params.id, await sessions.current(request), request.body ?? {}))
 
   app.get('/api/agent-protocol', async (_, reply) => {
     reply.header('Cache-Control', 'public, max-age=0, s-maxage=60')
@@ -233,21 +312,24 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   })
 
   app.get('/api/personal-agents', async request => ({
-    agents: await personalAgents.list(request.headers.authorization)
+    agents: await personalAgents.list(await agentCredential(request))
   }))
 
   app.get('/api/personal-agents/:id', async request =>
-    personalAgents.inspect(request.headers.authorization, request.params.id))
+    personalAgents.inspect(await agentCredential(request), request.params.id))
 
   app.post('/api/markets/:address/agent-brief', async request => {
     const entry = await entryFor(request)
-    return personalAgents.brief(request.headers.authorization, request.body?.agentId, () => markets.describe(entry),
+    return personalAgents.brief(await agentCredential(request), request.body?.agentId, () => markets.describe(entry),
       connection.chain.nativeCurrency.symbol, request.body)
   })
 
   app.post('/api/markets/:address/agent-schedule', async request => {
     const entry = await entryFor(request)
-    return personalAgents.schedule(request.headers.authorization, request.body?.agentId, entry, request.body)
+    if (entry.listed === false && (await communities.byMarket(entry.address))?.visibility === 'private') {
+      fail('Scheduled check-ins read public escrow. Request a private briefing here.', 403)
+    }
+    return personalAgents.schedule(await agentCredential(request), request.body?.agentId, entry, request.body)
   })
 
   app.get('/api/world/affiliations', async (request, reply) => {
@@ -305,7 +387,8 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   app.get('/api/world/recommendations', async request => {
     const addresses = request.query.collective ? [].concat(request.query.collective) : []
     if (addresses.length > 20) fail('Choose up to 20 collectives.', 400)
-    return { recommendations: await recommendations.feed(addresses.map(address)) }
+    const allowed = new Set((await markets.list()).map(entry => entry.address.toLowerCase()))
+    return { recommendations: await recommendations.feed(addresses.map(address).filter(wallet => allowed.has(wallet.toLowerCase()))) }
   })
 
   app.post('/api/markets', async (request, reply) => {
@@ -318,6 +401,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       fail('Enter a title, pack label and optional deployment block.', 400)
     }
     const entry = await markets.register({ address: address(body.address), title: title.trim(), pack: pack.trim(), deployedBlock })
+    if (entry.listed !== false) await communities.seedMarket(entry)
     return reply.code(201).send({ address: entry.address, title: entry.title })
   })
 
@@ -329,7 +413,8 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       presences.list(entry, market.round, wallet, market.account?.admitted),
       recommendations.board(entry, market.round, wallet, market.account?.admitted)
     ])
-    return jsonSafe({ ...market, storefronts, recommendations: recommendationsBoard })
+    return jsonSafe({ ...market, storefronts, recommendations: recommendationsBoard,
+      communityManaged: entry.listed === false, liveAllowed: entry.liveAllowed })
   })
 
   app.post('/api/markets/:address/recommendations', async request => {
@@ -365,8 +450,14 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   })
 
   app.post('/api/markets/:address/credential', async request => {
-    auth(request)
     const entry = await entryFor(request)
+    if (entry.listed === false) {
+      const owner = await sessions.current(request)
+      const room = await communities.byMarket(entry.address)
+      if (!owner || room.owner !== owner.toLowerCase()) fail('The collective owner must sign in.', 403)
+      const { role } = await communities.identity(room, address(request.body?.owner))
+      if (!['owner', 'moderator', 'member'].includes(role)) fail('Approve this person’s membership first.', 403)
+    } else auth(request)
     const reference = request.body?.reference
     if (!env.MARKET_MEMBERSHIP_SECRET || env.MARKET_MEMBERSHIP_SECRET.length < 32) fail('Participant credentials are not configured.', 409)
     if (typeof reference !== 'string' || !/^[A-Za-z0-9_-]{12,96}$/.test(reference)) {
@@ -379,8 +470,9 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   app.get('/api/markets/:address/history', async request => jsonSafe(await markets.timeline(await entryFor(request))))
 
   app.get('/api/markets/:address/revision', async (request, reply) => {
-    const result = await markets.revision(await entryFor(request))
-    reply.header('Cache-Control', 'public, max-age=0, s-maxage=4')
+    const entry = await entryFor(request)
+    const result = await markets.revision(entry)
+    if (entry.liveAllowed) reply.header('Cache-Control', 'public, max-age=0, s-maxage=4')
     return result
   })
 

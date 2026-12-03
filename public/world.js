@@ -161,7 +161,7 @@ export function createWorld({ stage, canvas, layer, select }) {
 
   function drawLandmark(place) {
     const { x, y, width } = place
-    const custom = place.key === 'home' ? homeDesign ?? place.design : place.design
+    const custom = place.preview ? homeDesign ?? place.design : place.design
     if (custom) drawBuilding(ctx, custom, x, y, { ...structureOptions(place), awning: true })
     else drawStructure(ctx, place)
     if (place.color && place.kind !== 'kiosk') {
@@ -201,8 +201,8 @@ export function createWorld({ stage, canvas, layer, select }) {
     if (compact) return place.y + 16
     if (place.kind === 'tower') return place.y - 67
     if (place.standing && place.road === 640) return place.y - 78
-    if (place.key === 'home') {
-      const { height } = buildingSize(homeDesign?.architecture ?? place.design?.architecture ?? place.kind, structureOptions(place))
+    if (place.key === 'home' || place.resident) {
+      const { height } = buildingSize((place.preview ? homeDesign?.architecture : null) ?? place.design?.architecture ?? place.kind, structureOptions(place))
       return place.y - height - 19
     }
     return place.y - ({ vault: 135, forum: 109, market: 158 }[place.key] ?? 109)
@@ -333,7 +333,7 @@ export function createWorld({ stage, canvas, layer, select }) {
 
   function runJourney({ from = 'home', to = 'forum', role = 'event' } = {}) {
     stopJourney()
-    const find = key => scene.find(place => place.key === key?.toLowerCase())
+    const find = key => scene.find(place => place.key === key?.toLowerCase() || place.marketAddress === key?.toLowerCase())
       || (key === 'collectives' && scene.find(place => place.selected)) || (Object.hasOwn(buildings, key) ? buildings[key] : null)
     const start = find(from) || (from?.startsWith('0x') ? buildings.market : home)
     const end = find(to) || (to?.startsWith('0x') ? buildings.market : buildings.forum)

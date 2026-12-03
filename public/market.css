@@ -270,6 +270,14 @@ dialog header { position: sticky; top: 0; background: var(--paper); border-botto
 .recommendation .social-result { border: 0; }
 .recommendation-notes { padding: 7px 10px 9px; border-top: 1px solid var(--line); background: var(--tile); }
 .recommendation-notes p { margin: 0 0 3px; font-size: 13px; overflow-wrap: anywhere; }
+.community-charter { white-space: pre-wrap; overflow-wrap: anywhere; padding: 13px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.community-thread { display: grid; gap: 7px; }
+.community-message { display: grid; gap: 5px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+.community-message header { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12px; }
+.community-message time { margin-left: auto; color: var(--muted); }
+.community-message p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.community-message .source-link { justify-self: start; }
+.community-compose { margin-top: 12px; }
 .board-proposal { margin-top: 9px; }
 .board-proposal > .phase { margin-bottom: 5px; }
 .board-items, .panel-body > small + .empty { margin-top: 8px; }

@@ -5,6 +5,9 @@ import { collectiveInterests, interestOptions, interestSignature, normalizeInter
 import { presenceMessage } from './presence.js'
 import { recommendationMessage } from './recommendations.js'
 import { createLiveConnection } from './live.js'
+import { createCommunityWorkspace } from './communities.js'
+import { areas } from './areas.js'
+import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
@@ -26,6 +29,10 @@ try {
 const state = {
   config: null,
   selected: new URL(location.href).searchParams.get('collective'),
+  district: arrival.searchParams.get('area'),
+  escrow: arrival.searchParams.get('mode') === 'escrow'
+    || (!arrival.searchParams.has('mode') && !arrival.searchParams.has('room') && initialTab === 'collectives' && arrival.searchParams.has('collective')),
+  session: null,
   market: null,
   wallet: null,
   affiliations: null,
@@ -46,6 +53,7 @@ let landGeneration = 0
 let historyGeneration = 0
 let playback = 0
 let personalAgent = null
+let linkedAccount = null
 let currentView
 let externalAgent = null
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
@@ -60,6 +68,9 @@ const liveConnection = createLiveConnection({
   onEvent(room, type) {
     if (room === 'neighborhood' && type === 'land') queueSync('land')
     if (same(room, state.selected) && ['market', 'chain'].includes(type)) queueSync(type)
+    if (type === 'community' && !state.escrow && state.tab === 'collectives' && room === 'c-' + communityWorkspace.state.id) {
+      void communityWorkspace.load()
+    }
   }
 })
 try {
@@ -178,6 +189,11 @@ function rememberView() {
   const url = new URL(location.href)
   url.searchParams.set('tab', state.tab)
   if (state.selected) url.searchParams.set('collective', state.selected)
+  if (state.district && Object.hasOwn(areas, state.district)) url.searchParams.set('area', state.district)
+  else url.searchParams.delete('area')
+  if (state.escrow) url.searchParams.set('mode', 'escrow')
+  else if (state.tab === 'collectives') url.searchParams.set('mode', 'communities')
+  else url.searchParams.delete('mode')
   history.replaceState(null, '', url)
 }
 
@@ -191,7 +207,10 @@ function showConnection() {
 }
 
 function configureLive() {
-  liveConnection.configure(document.hidden ? null : state.config?.live ?? null, state.selected)
+  const room = communityWorkspace.state.room
+  liveConnection.configure(document.hidden ? null : state.config?.live ?? null,
+    state.market?.liveAllowed === false ? null : state.selected,
+    !state.escrow && state.tab === 'collectives' && room?.visibility === 'public' ? room.id : null)
 }
 
 async function selectTab(tab) {
@@ -200,11 +219,13 @@ async function selectTab(tab) {
   panel.scrollTop = 0
   if (tab !== 'market') catalog.hidden = true
   render()
+  if (tab === 'collectives' && !state.escrow) await communityWorkspace.load()
   if (tab === 'discover') await loadPeople(true)
   if (tab === 'forum' && state.market) await loadHistory()
 }
 
 async function selectMarket(address) {
+  state.escrow = true
   if (!same(address, state.selected)) {
     state.selected = address
     state.market = null
@@ -221,6 +242,7 @@ const world = createWorld({
     await task(async () => {
       if (place.tab === 'neighbor') { showNeighbor(place.person); return }
       if (place.tab === 'inviter-preview') { meetInviter(); return }
+      if (place.tab === 'community') { await communityWorkspace.open(place.communityId); return }
       if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
       else await selectTab(place.tab)
       if (place.tab === 'market' && place.key.startsWith('0x')) {
@@ -230,6 +252,31 @@ const world = createWorld({
     })
   }
 })
+
+const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, actions, button, badge, field, choice,
+  formDialog, empty, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow,
+  async enableSupplier(market, wallet) {
+    await selectMarket(market)
+    if (!same(state.wallet, state.market?.coordinator)) throw new Error('Connect the escrow coordinator wallet.')
+    formDialog('Manage supplier access', [node('p', {}, 'Allow ' + short(wallet) + ' to submit a bid for this collective.'),
+      field('Allow supplier bids', 'allowed', { type: 'checkbox', checked: true })], 'Sign supplier permission', data =>
+      transact('setSupplier', { supplier: wallet, allowed: data.has('allowed') }))
+  },
+  visit(area) {
+    if (currentView?.inviterPlot || state.invitation || state.invitePreview) leaveNeighborhoodVisit()
+    state.district = area
+    rememberView()
+    render()
+  },
+  shareInvitation: invitationDialog, notify, district: () => currentView?.area.id ?? 'east', activate() {
+    state.escrow = false
+    state.tab = 'collectives'
+    panel.scrollTop = 0
+    catalog.hidden = true
+    rememberView()
+    render()
+  }
+}, { id: arrival.searchParams.get('room'), access: arrival.searchParams.get('access') })
 
 function preferencesKey(wallet = state.wallet) {
   return 'common-market-neighborhood:' + (wallet?.toLowerCase() || 'visitor')
@@ -295,6 +342,16 @@ function plotLabel(plot) {
   if (plot.plotId === 'square') return 'Town square'
   const area = plot.x < 900 ? 'West' : 'East'
   return area + (plot.y < 520 ? ' lane' : ' market road') + ' · Plot ' + plot.plotId.split('-').at(-1)
+}
+
+function switchDistrict() {
+  formDialog('Visit a district', [choice('District', 'district', [ ['home', 'My neighborhood'],
+    ...Object.values(areas).map(area => [area.id, area.label]) ], state.district || 'home')], 'Go to district', data => {
+    if (currentView?.inviterPlot || state.invitation || state.invitePreview) leaveNeighborhoodVisit()
+    state.district = data.get('district') === 'home' ? null : data.get('district')
+    rememberView()
+    render()
+  })
 }
 
 function meetInviter() {
@@ -407,17 +464,11 @@ function inviteSomeone() {
   invitationDialog('Invite someone', 'This link shows your home preview and suggests the closest vacant plot by road.', url)
 }
 
-function shareCollective(market) {
-  const url = new URL('/?tab=collectives', location.origin)
-  url.searchParams.set('collective', market.address)
-  invitationDialog('Invite to ' + market.title, 'Share a direct link to the collective and its recommendations.', url)
-}
-
 function landControls(map) {
   const owned = state.land.owned
   return [
     section('Your plot', map.home && (map.preview ? 'Preview' : 'Published')),
-    map.home && node('small', {}, plotLabel(map.home)),
+    map.home && node('small', {}, plotLabel(map.home) + ' · ' + map.area.label),
     map.inviterPlot && actions(button('Meet your inviter', meetInviter), button('Leave visit', leaveNeighborhoodVisit)),
     state.invitation && !map.inviterPlot && state.land.homes && node('small', {}, 'This neighborhood invitation is unavailable.'),
     state.invitation && !map.inviterPlot && state.land.homes && button('Dismiss invitation', leaveNeighborhoodVisit),
@@ -470,10 +521,14 @@ function agentPage(id, options) {
 }
 
 function choosePersonalAgent(token, agents) {
+  if (!agents.length) throw new Error('Create an agent in Agent Commons and return to choose it.')
   formDialog('Choose your agent', [
     choice('Agent Commons agent', 'agentId', agents.map(agent => [agent.id, agent.name]), agents[0].id)
   ], 'Use this agent', async data => {
-    const details = await api('/personal-agents/' + encodeURIComponent(data.get('agentId')), { token })
+    const agentId = data.get('agentId')
+    const details = token ? await api('/personal-agents/' + encodeURIComponent(agentId), { token })
+      : await api('/commons/agent', { body: { agentId } })
+    if (!token && linkedAccount) linkedAccount.agent = agentId
     personalAgent = { token, catalog: agents, ...details }
     render()
     personalAgentSetup()
@@ -481,7 +536,7 @@ function choosePersonalAgent(token, agents) {
   })
 }
 
-function connectPersonalAgent() {
+function connectWithProjectKey() {
   formDialog('Connect an Agent Commons agent', [
     node('p', {}, 'Use a project key with permission to read and run agents. The key is held for this tab until you reload or disconnect.'),
     commonsLink('Open Agent Commons developer settings', '/developers'),
@@ -493,6 +548,34 @@ function connectPersonalAgent() {
     choosePersonalAgent(token, agents)
     return { keepOpen: true }
   })
+}
+
+async function connectPersonalAgent() {
+  if (linkedAccount) {
+    const { agents } = await api('/personal-agents')
+    choosePersonalAgent(null, agents)
+    return
+  }
+  if (!state.config.commonsSignIn) { connectWithProjectKey(); return }
+  const returnTo = location.pathname + location.search
+  location.assign('/api/commons/connect?return=' + encodeURIComponent(returnTo))
+}
+
+async function restoreCommonsAgent() {
+  const status = new URL(location.href).searchParams.get('agent')
+  const { account } = await api('/commons/account')
+  linkedAccount = account
+  if (status) {
+    const url = new URL(location.href)
+    url.searchParams.delete('agent')
+    history.replaceState(null, '', url)
+  }
+  if (status === 'error') notify('Agent Commons sign-in did not finish. You can connect again.', true)
+  if (status === 'connected' && account) { await connectPersonalAgent(); return }
+  if (!account?.agent) return
+  const [details, { agents }] = await Promise.all([api('/personal-agents/' + encodeURIComponent(account.agent)), api('/personal-agents')])
+  personalAgent = { ...details, catalog: agents, token: null }
+  render()
 }
 
 function configureExternalAgent() {
@@ -515,7 +598,9 @@ function personalAgentSetup() {
   if (!personalAgent) {
     modal('Your personal agent', node('div', { class: 'form' },
       node('p', {}, 'Your agent researches collectives and reviews bids. You set what it can access and what it can approve.'),
-      actions(commonsLink('Create an agent', '/studio/agents/create'), button('Connect an existing agent', connectPersonalAgent, 'primary')),
+      actions(button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, 'primary'),
+        commonsLink('Create an agent', '/studio/agents/create')),
+      state.config.commonsSignIn && button('Use a project key', connectWithProjectKey, 'source-link'),
       card('Tools and knowledge', 'Connect apps such as Google Drive, then choose which tools and knowledge spaces your agent can access.',
         actions(commonsLink('Connected apps', '/studio/customize/apps'), commonsLink('Knowledge spaces', '/knowledge'))),
       card('Bring your own agent', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet)
@@ -546,8 +631,16 @@ function personalAgentSetup() {
         personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
         render()
         personalAgentSetup()
-      }), button('Disconnect', () => { personalAgent = null; dialog.close(); render() }))
+      }), button('Disconnect', disconnectPersonalAgent))
   ))
+}
+
+async function disconnectPersonalAgent() {
+  if (linkedAccount) await api('/commons/disconnect', { body: {} })
+  linkedAccount = null
+  personalAgent = null
+  dialog.close()
+  render()
 }
 
 function requestBrief(offer) {
@@ -956,11 +1049,24 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
     if (current !== refreshGeneration) return
     const registryChanged = JSON.stringify(config.collectiveApi) !== JSON.stringify(state.config?.collectiveApi)
     state.config = config
-    const entry = config.collectiveApi.find(item => same(item.address, state.selected)) || config.collectiveApi[0]
+    const selected = state.selected && /^0x[0-9a-f]{40}$/i.test(state.selected) && state.selected
+    const publicEntry = config.collectiveApi.find(item => same(item.address, selected))
+    let entry = publicEntry || (state.escrow && selected ? { address: selected } : config.collectiveApi[0])
     if (!same(entry?.address, state.selected)) state.history = null
     state.selected = entry?.address || null
     const wallet = state.wallet ? '?wallet=' + encodeURIComponent(state.wallet) : ''
-    const market = entry ? await api(marketPath() + wallet) : null
+    let market = null
+    try { if (entry) market = await api(marketPath() + wallet) }
+    catch (error) {
+      if (!selected || publicEntry) throw error
+      if (current !== refreshGeneration) return
+      state.escrow = false
+      state.history = null
+      entry = config.collectiveApi[0]
+      state.selected = entry?.address ?? null
+      if (entry) market = await api(marketPath() + wallet)
+      if (!silent) notify(error.message, true)
+    }
     if (current !== refreshGeneration) return
     const changed = !silent || snapshotKey(state.market) !== snapshotKey(market) || registryChanged || landChanged
     state.market = market
@@ -969,6 +1075,7 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
       render()
     }
     configureLive()
+    if (includeConfig) void communityWorkspace.loadDirectory().catch(() => {})
     void loadCommunity(includeConfig)
     if (state.tab === 'discover') void loadPeople(!silent && includeConfig)
     if (!silent && market && (state.tab === 'forum' || !state.history)) void loadHistory().catch(() => {})
@@ -1071,6 +1178,7 @@ async function applySync() {
   await Promise.allSettled([
     reloadLand && loadLand().then(changed => {
       if (changed) render()
+      void communityWorkspace.loadDirectory().catch(() => {})
       if (state.tab === 'discover') void loadPeople(true)
     }),
     reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true))
@@ -1157,6 +1265,55 @@ async function connectWallet() {
   const wallets = await provider.request({ method: 'eth_requestAccounts' })
   setWallet(wallets[0])
   await refresh(false, { readAffiliations: true, readLand: true })
+}
+
+async function signInToMarket() {
+  if (state.session && (!state.wallet || same(state.session, state.wallet))) {
+    const session = await api('/session')
+    state.session = session.wallet
+    if (state.session) return state.session
+  }
+  if (!state.wallet) await connectWallet()
+  if (!state.wallet) return null
+  const wallet = state.wallet
+  const signedAt = Date.now()
+  const nonce = crypto.randomUUID()
+  const signature = await signMessage(wallet, sessionMessage({ wallet, signedAt, nonce,
+    chain: state.config.chain.id, scope: state.config.scope }))
+  if (!same(wallet, state.wallet)) throw new Error('Sign in with the selected wallet.')
+  const result = await api('/session', { body: { wallet, signedAt, nonce, signature } })
+  state.session = result.wallet
+  return state.session
+}
+
+async function deployCommunityEscrow(id, terms) {
+  const actor = await signInToMarket()
+  if (!actor || !same(actor, state.wallet)) throw new Error('Connect the collective owner’s wallet.')
+  const path = '/communities/' + id + '/escrow'
+  const pending = 'common-market-escrow:' + id + ':' + actor.toLowerCase()
+  let recorded
+  try { recorded = JSON.parse(localStorage.getItem(pending) || 'null') } catch { /* Allow recovery when storage is unavailable. */ }
+  if (!recorded) {
+    const { transaction } = await api(path + '/prepare', { body: terms })
+    await switchChain()
+    const hash = await provider.request({ method: 'eth_sendTransaction', params: [{ ...transaction, from: actor }] })
+    recorded = { ...terms, hash }
+    try { localStorage.setItem(pending, JSON.stringify(recorded)) } catch { /* The transaction can finish in this tab. */ }
+  }
+  for (let count = 0; count < 24; count++) {
+    const receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [recorded.hash] })
+    if (receipt) {
+      if (receipt.status !== '0x1') {
+        try { localStorage.removeItem(pending) } catch { /* A fresh deployment can use the current tab. */ }
+        throw new Error('The network rejected the deployment.')
+      }
+      const room = await api(path, { body: recorded })
+      try { localStorage.removeItem(pending) } catch { /* The confirmed escrow is already saved. */ }
+      return room
+    }
+    await sleep(1250)
+  }
+  throw new Error('The deployment is pending. Reopen this form to check the existing transaction.')
 }
 
 async function switchChain() {
@@ -1284,10 +1441,10 @@ function admitMember() {
     node('p', {}, 'Review the participant’s identity and wallet ownership in your own enrollment process. Reuse the same opaque reference for the same person.'),
     addressField('Participant wallet', 'owner'),
     field('Verified participant reference', 'reference', { required: true, minlength: 12, maxlength: 96, pattern: '[A-Za-z0-9_-]{12,96}' }),
-    tokenField()
+    !state.market.communityManaged && tokenField()
   ], 'Register participant', async data => {
     const { person } = await api(marketPath() + '/credential', {
-      body: { reference: data.get('reference') }, token: data.get('token')
+      body: { reference: data.get('reference'), owner: data.get('owner') }, token: data.get('token')
     })
     await transact('admit', { owner: data.get('owner'), person }, { from: 'forum', to: 'home' })
   })
@@ -1341,6 +1498,7 @@ function home(map) {
   const mandate = account?.mandate
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
   const showVisitFirst = Boolean(map.inviterPlot || state.invitation)
+  const localRooms = (communityWorkspace.state.directory?.public ?? []).filter(room => room.area === map.area.id)
   const content = [
     title(appearance.name || 'Your home', map.inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
       : 'Buy together. Your agent checks offers against the limits you set.'),
@@ -1362,15 +1520,22 @@ function home(map) {
     button('Open asset workshop', () => openWorkshop(), 'wide'),
     ...(showVisitFirst ? [] : landControls(map)),
     section('Your neighborhood'),
-    actions(button('Edit interests', editInterests), button('Find people', openDiscovery)),
+    actions(button('Visit a district', switchDistrict), button('Find people', openDiscovery)),
+    actions(button('Share this district', () => {
+      const url = new URL('/', location.origin)
+      url.searchParams.set('area', map.area.id)
+      invitationDialog('Share the ' + map.area.label, 'Visitors see the same published homes, halls and partner storefronts.', url)
+    }), button('Edit interests', editInterests)),
     map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
       row(item.label, item.status, node('span', { 'aria-hidden': 'true' }, '↗'), () => selectMarket(item.key))))
       : empty('Follow a collective or add interests to find collectives near your home.'),
     map.people.length > 0 && section('People nearby'),
     map.people.length > 0 && node('div', { class: 'rows' }, map.people.slice(0, 6).map(person =>
       row(person.label || short(person.wallet), person.reason, '↗', () => showNeighbor(person)))),
-    section('Collectives', state.config?.collectiveApi.length ? count(state.config.collectiveApi.length) + ' registered' : null),
-    collectiveRows()
+    section('Collectives in this district'),
+    localRooms.length ? node('div', { class: 'rows' }, localRooms.map(room => row(room.title, room.about, '↗', () => communityWorkspace.open(room.id))))
+      : empty('Browse public collectives or create a space for your community.'),
+    button('Browse collectives', () => communityWorkspace.open(null), 'wide')
   ]
   return content
 }
@@ -1429,6 +1594,9 @@ function communityRecommendations() {
 function discover(map) {
   const { follows, peopleFollowed, interests } = neighborhoodPreferences()
   const entries = state.config.collectiveApi
+  const rooms = (communityWorkspace.state.directory?.public ?? []).filter(room => !entries.some(entry => same(entry.address, room.market)))
+  const roomRows = items => node('div', { class: 'rows' }, items.map(room => row(room.title,
+    areas[room.area].label + ' · ' + room.about, '↗', () => communityWorkspace.open(room.id))))
   const search = node('input', { type: 'search', 'aria-label': 'Search people or collectives', maxlength: 48,
     placeholder: 'Search people or collectives', value: directory.draft ?? '' })
   search.addEventListener('input', () => { directory.draft = search.value })
@@ -1454,11 +1622,13 @@ function discover(map) {
   if (directory.query) {
     const query = directory.query.toLowerCase()
     const matches = entries.filter(entry => [entry.title, entry.pack, entry.address].some(value => value.toLowerCase().includes(query)))
+    const spaces = rooms.filter(room => (room.title + ' ' + room.about).toLowerCase().includes(query))
     return [...result, section('Search results', button('Clear', () => discoveryMode(directory.mode), 'source-link')),
       matches.length && node('div', { class: 'rows' }, matches.map(entry => socialResult('collective', entry))),
+      spaces.length && roomRows(spaces),
       section('People'), people.length ? node('div', { class: 'rows' }, people.map(person => socialResult('person', person)))
         : peopleStatus('No public profiles match this search.'),
-      !matches.length && node('small', {}, 'No registered collectives match this search.')]
+      !matches.length && !spaces.length && node('small', {}, 'No public collectives match this search.')]
   }
 
   if (directory.mode === 'following') {
@@ -1486,6 +1656,7 @@ function discover(map) {
     matched.length ? node('div', { class: 'rows' }, matched.map(entry => socialResult('collective', entry,
       entry.topics.length ? 'Matches your interests · ' + entry.topics.join(', ') : entry.pack)))
       : !entries.length && empty('Registered collectives will appear here.'),
+    rooms.length > 0 && section('Community spaces'), rooms.length > 0 && roomRows(rooms),
     section('People you may know'), connections.size ? node('div', { class: 'rows' }, Array.from(connections.values()).slice(0, 12).map(person =>
       socialResult('person', person, person.reason || 'Shared interests · ' + person.interests.join(', '))))
       : peopleStatus(interests.length ? 'No public profiles share your selected interests yet.' : 'Choose interests to find people who share them.')]
@@ -1558,8 +1729,12 @@ function collective() {
   const following = neighborhoodPreferences().follows.includes(market.address.toLowerCase())
   const follow = button(following ? 'Unfollow collective' : 'Follow collective', () => followCollective(market.address))
   follow.setAttribute('aria-pressed', following)
-  const items = [title(market.title, market.pack + ' · ' + short(market.address)),
-    actions(marketStage(round), follow, button('Invite', () => shareCollective(market)))]
+  const space = communityWorkspace.state.room?.market && same(communityWorkspace.state.room.market, market.address)
+    ? communityWorkspace.state.room : [...(communityWorkspace.state.directory?.joined ?? []), ...(communityWorkspace.state.directory?.public ?? [])]
+      .find(room => same(room.market, market.address))
+  const items = [button('‹ Collective space', () => communityWorkspace.open(space?.id ?? market.address.toLowerCase()), 'source-link'),
+    title(market.title, market.pack + ' · ' + short(market.address)),
+    actions(marketStage(round), !market.communityManaged && follow)]
   if (!round) return [...items, card('Awaiting a round', 'The coordinator can open a round when the terms are ready.'), ...management()]
   items.push(metrics([
     ['Funded wallets', count(round.fundedMembers)],
@@ -1954,7 +2129,7 @@ function forum() {
 }
 
 function render() {
-  const views = { home, discover, collectives: collective, market: marketView, forum }
+  const views = { home, discover, collectives: state.escrow ? collective : communityWorkspace.view, market: marketView, forum }
   $('#tabs').querySelectorAll('[data-tab]').forEach(tab => {
     if (tab.dataset.tab === state.tab) tab.setAttribute('aria-current', 'page')
     else tab.removeAttribute('aria-current')
@@ -1968,15 +2143,25 @@ function render() {
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
     wallet: state.wallet, homeLabel: appearance.name, land: state.land,
     invitePreview: state.invitePreview, invitePlot: state.invitePlot, seed: state.wallet?.toLowerCase() || guestSeed,
+    district: state.district, communities: communityWorkspace.state.directory?.public,
+    partners: communityWorkspace.state.directory?.partners, communityId: communityWorkspace.state.id,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
     recommendations: collectivePicks(),
     ...neighborhoodPreferences()
   })
   currentView = map
-  panel.replaceChildren(...views[state.tab](map).filter(Boolean))
+  const drafting = document.activeElement?.id === 'community-draft'
+    ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null
+  panel.replaceChildren(...views[state.tab](map).flat().filter(Boolean))
+  if (drafting) {
+    const field = $('#community-draft')
+    field?.focus({ preventScroll: true })
+    field?.setSelectionRange(...drafting)
+  }
   if (!catalog.hidden) renderCatalog()
   world.update(map)
   $('#world-caption').textContent = map.caption
+  configureLive()
 }
 
 $('#tabs').addEventListener('click', event => {
@@ -1993,13 +2178,25 @@ window.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !dialog.open) catalog.hidden = true
 })
 provider?.on?.('accountsChanged', wallets => {
+  if (state.session && !same(state.session, wallets[0])) {
+    state.session = null
+    if (state.market?.liveAllowed === false) { state.market = null; state.history = null; state.escrow = false }
+    communityWorkspace.sessionChanged(null)
+    void api('/session/logout', { body: {} }).then(() => communityWorkspace.sessionChanged(null)).catch(() => {})
+  }
   setWallet(wallets[0])
   void task(() => refresh(false, { readAffiliations: true, readLand: true }))
 })
 void (async () => {
   try {
     if (provider) setWallet((await provider.request({ method: 'eth_accounts' }))[0])
+    const session = await api('/session').catch(() => ({ wallet: null }))
+    if (session.wallet && state.wallet && !same(session.wallet, state.wallet)) {
+      await api('/session/logout', { body: {} })
+    } else state.session = session.wallet
+    communityWorkspace.sessionChanged(state.session)
     await refresh()
+    void restoreCommonsAgent().catch(() => notify('Agent Commons could not restore the linked agent.', true))
   } catch (error) {
     $('#network span').textContent = 'Connection interrupted'
     $('#network').classList.add('offline')
@@ -2014,6 +2211,9 @@ setInterval(() => {
   }).catch(() => { /* Keep the last known market view. */ })
 }, 45000)
 setInterval(() => void checkChainActivity(), 9000)
+setInterval(() => {
+  if (!document.hidden && state.tab === 'collectives' && !state.escrow && communityWorkspace.state.id && !dialog.open) void communityWorkspace.load()
+}, 4000)
 document.addEventListener('visibilitychange', () => {
   configureLive()
   if (!document.hidden && state.config) {

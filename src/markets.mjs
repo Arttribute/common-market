@@ -16,7 +16,7 @@ export function createMarkets({ store, connection, group }) {
       block: log.blockNumber, hash: log.transactionHash, timestamp }
   }
 
-  async function register({ address, title, pack, deployedBlock }) {
+  async function register({ address, title, pack, deployedBlock, listed = true }) {
     const market = useMarket(connection, getAddress(address))
     const chainBlock = await connection.client.getBlockNumber()
     const from = deployedBlock === undefined ? (chainBlock > 2000n ? chainBlock - 2000n : 0n) : BigInt(deployedBlock)
@@ -24,7 +24,7 @@ export function createMarkets({ store, connection, group }) {
     await market.read('registrar')
     return store.markets.findOneAndUpdate(
       { _id: key(market.address) },
-      { $set: { group, address: market.address, title, pack, deployedBlock: from.toString() } },
+      { $set: { group, address: market.address, title, pack, deployedBlock: from.toString() }, $setOnInsert: { listed } },
       { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     ).lean()
   }
@@ -68,7 +68,7 @@ export function createMarkets({ store, connection, group }) {
   }
 
   async function list() {
-    return store.markets.find({ group }, { _id: 0, title: 1, address: 1, pack: 1, createdAt: 1 })
+    return store.markets.find({ group, listed: { $ne: false } }, { _id: 0, title: 1, address: 1, pack: 1, createdAt: 1 })
       .sort({ createdAt: 1 }).limit(20).lean()
   }
 

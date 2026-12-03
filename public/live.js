@@ -90,8 +90,8 @@ export function createLiveConnection({ onConnection, onEvent }) {
     }
   }
 
-  function configure(next, collective) {
-    rooms = collective ? ['neighborhood', collective.toLowerCase()] : ['neighborhood']
+  function configure(next, collective, community) {
+    rooms = ['neighborhood', ...(collective ? [collective.toLowerCase()] : []), ...(community ? ['c-' + community] : [])]
     if (next?.key !== config?.key || next?.realtime !== config?.realtime || next?.scope !== config?.scope) {
       const previous = socket
       socket = null

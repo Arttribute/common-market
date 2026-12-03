@@ -54,8 +54,8 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
   }
 
   function client(authorization) {
-    if (!/^Bearer csk_[A-Za-z0-9_-]{20,120}$/.test(authorization ?? '')) {
-      fail('Connect with an Agent Commons project key.', 401)
+    if (!/^Bearer (?:csk_[A-Za-z0-9_-]{20,120}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.test(authorization ?? '')) {
+      fail('Connect your Agent Commons account or use a valid project key.', 401)
     }
     return async (path, body) => {
       const response = await fetcher(new URL(path, base.origin), {
@@ -66,7 +66,7 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
       }).catch(() => null)
       if (!response?.ok) {
         if (response?.status === 401 || response?.status === 403) {
-          fail('Agent Commons denied access. Check the project key and its agent permissions.', response.status)
+          fail('Agent Commons denied access. Check your account and agent permissions.', response.status)
         }
         if (response?.status === 404) fail('That agent resource is unavailable in Agent Commons.', 404)
         if (response?.status === 429) fail('Agent Commons is rate limiting requests. Try again shortly.', 429)

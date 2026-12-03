@@ -50,7 +50,7 @@ export function createTransactionActivity({ store, connection, markets, broadcas
       if (error.code === 11000) return { recorded: false }
       throw error
     }
-    await broadcast(entry.address, 'chain')
+    if (entry.liveAllowed) await broadcast(entry.address, 'chain')
     return { recorded: true }
   }
 

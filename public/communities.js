@@ -1,0 +1,280 @@
+import { areas } from './areas.js'
+
+const labels = { open: 'Open to join', approval: 'Approval required', invite: 'Invite only',
+  owner: 'Owner', moderator: 'Moderator', member: 'Member', organization: 'Organization' }
+
+export function createCommunityWorkspace(ui, initial) {
+  const { node, title, section, card, row, actions, button, badge, field, choice, formDialog, empty,
+    api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit } = ui
+  const state = { id: initial.id, access: initial.access, directory: null, room: null, channel: 'discussion',
+    pane: 'overview', posts: [], error: null, loading: false, draft: '', session: null }
+  let directoryRequest
+  let roomRequest
+  const path = () => '/communities/' + encodeURIComponent(state.id)
+
+  function route() {
+    const url = new URL(location.href)
+    if (state.id) url.searchParams.set('room', state.id)
+    else url.searchParams.delete('room')
+    if (state.access) url.searchParams.set('access', state.access)
+    else url.searchParams.delete('access')
+    history.replaceState(null, '', url)
+  }
+
+  function loadDirectory() {
+    if (directoryRequest) return directoryRequest
+    directoryRequest = api('/communities').then(directory => {
+      const changed = JSON.stringify(directory) !== JSON.stringify(state.directory)
+      state.directory = directory
+      if (changed) render()
+    }).finally(() => { directoryRequest = null })
+    return directoryRequest
+  }
+
+  function load() {
+    if (!state.id) return loadDirectory()
+    const uri = path() + (state.access ? '?access=' + encodeURIComponent(state.access) : '')
+    const key = [uri, state.pane, state.channel].join('/')
+    if (roomRequest?.key === key) return roomRequest.promise
+    const request = { key }
+    roomRequest = request
+    request.promise = (async () => {
+      try {
+        const room = await api(uri)
+        if (roomRequest !== request) return
+        const channel = room.viewer.role === 'organization' ? 'partners' : state.channel
+        const { posts } = room.viewer.role && state.pane === 'conversation'
+          ? await api(path() + '/conversations/' + channel) : { posts: [] }
+        if (roomRequest !== request) return
+        const changed = JSON.stringify([room, posts]) !== JSON.stringify([state.room, state.posts]) || state.error
+        Object.assign(state, { room, posts, channel, error: null, loading: false })
+        if (changed) render()
+      } catch (error) {
+        if (roomRequest !== request) return
+        Object.assign(state, { room: null, posts: [], error: error.message, loading: false })
+        render()
+      } finally {
+        if (roomRequest === request) roomRequest = null
+      }
+    })()
+    return request.promise
+  }
+
+  async function open(id, access = null) {
+    roomRequest = null
+    Object.assign(state, { id, access, room: null, posts: [], loading: Boolean(id), error: null,
+      pane: 'overview', channel: 'discussion', draft: '' })
+    route()
+    activate()
+    await load()
+  }
+
+  async function authenticate() {
+    state.session = await signIn()
+    roomRequest = null
+    await Promise.all([load(), loadDirectory()])
+    return state.session
+  }
+
+  async function update(url, body) {
+    const result = await api(url, { body })
+    roomRequest = null
+    await Promise.all([load(), loadDirectory()])
+    return result
+  }
+
+  function settings(room) {
+    const toggle = field('Accept organization applications', 'organizations', { type: 'checkbox', checked: room?.organizations ?? true })
+    const visibility = choice('Visibility', 'visibility', [['public', 'Public'], ['private', 'Private']], room?.visibility ?? 'public')
+    if (room) visibility.querySelector('select').disabled = true
+    const enrollment = choice('Joining rule', 'joinPolicy', [['open', 'Open to join'], ['approval', 'Moderator approval'],
+      ['invite', 'Invitation only']], room?.joinPolicy ?? 'open')
+    formDialog(room ? 'Edit collective' : 'Create a collective', [
+      field('Collective name', 'title', { required: true, minlength: 3, maxlength: 64, value: room?.title ?? '' }),
+      field('Description', 'about', { maxlength: 500, value: room?.about ?? '' }), visibility, enrollment,
+      choice('District', 'area', [areas.west, areas.east].map(area => [area.id, area.label]),
+        room?.area ?? (district() === 'west' ? 'west' : 'east')),
+      node('label', {}, 'Charter', node('textarea', { name: 'rules', rows: 4, minlength: 12, maxlength: 3000, required: true }, room?.rules ?? '')),
+      toggle,
+      node('small', {}, 'Private collectives require a link to preview the charter. Membership is required to read conversations.')
+    ], room ? 'Save rules' : 'Create collective', async data => {
+      const body = { ...Object.fromEntries(data), visibility: room?.visibility ?? data.get('visibility'), organizations: data.has('organizations') }
+      if (room) { await update(path() + '/settings', body); notify('Collective rules saved.'); return }
+      const created = await api('/communities', { body })
+      await loadDirectory()
+      await open(created.id)
+    }, () => {
+      const privacy = visibility.querySelector('select')
+      const join = enrollment.querySelector('select')
+      const sync = () => {
+        join.querySelector('option[value=open]').disabled = privacy.value === 'private'
+        if (privacy.value === 'private' && join.value === 'open') join.value = 'invite'
+      }
+      privacy.addEventListener('change', sync)
+      sync()
+    })
+  }
+
+  function join(room, kind) {
+    const organization = kind === 'organization'
+    const review = organization || room.joinPolicy === 'approval'
+    formDialog(organization ? 'Apply as an organization' : review ? 'Request membership' : 'Join collective', [
+      field(organization ? 'Organization name' : 'Display name', 'name', { required: true, maxlength: organization ? 64 : 40 }),
+      node('label', {}, organization ? 'Services you can provide' : 'An optional note for moderators',
+        node('textarea', { name: 'note', rows: 2, required: organization, minlength: organization ? 12 : undefined, maxlength: organization ? 450 : 300 })),
+      organization && node('label', {}, 'Benefit for this collective', node('textarea', { name: 'benefit', rows: 3, required: true, minlength: 12, maxlength: 450 })),
+      field('I accept the collective charter', 'accepted', { type: 'checkbox', required: true })
+    ], review ? 'Send application' : 'Join collective', async data => {
+      await update(path() + (organization ? '/organizations' : '/join'), {
+        ...Object.fromEntries(data), rulesVersion: room.rulesVersion, invite: state.access
+      })
+      notify(review ? 'Your request is with the moderators.' : 'You joined ' + room.title + '.')
+    })
+  }
+
+  function issue(room) {
+    formDialog('Invite to ' + room.title, [
+      choice('Invitation for', 'audience', [['person', 'Personal member'], ...(room.organizations ? [['organization', 'Organization']] : [])], 'person'),
+      field('Recipient wallet (optional)', 'wallet', { placeholder: '0x…', maxlength: 42 }),
+      node('small', {}, 'The link expires after seven days. Set a wallet to restrict who can use it.')
+    ], 'Create invitation link', async data => {
+      const { token } = await update(path() + '/invites', Object.fromEntries(data))
+      const url = new URL('/?tab=collectives', location.origin)
+      url.searchParams.set('room', room.id)
+      url.searchParams.set('access', token)
+      shareInvitation('Invite to ' + room.title, 'Share this link directly with the person or organization you want to invite.', url)
+      return { keepOpen: true }
+    })
+  }
+
+  function escrow(room) {
+    formDialog('Deploy collective escrow', [
+      field('Purchasing unit', 'pack', { placeholder: 'Inference pack', required: true, minlength: 2, maxlength: 48 }),
+      field('Treasurer wallet', 'treasurer', { placeholder: '0x…', required: true, maxlength: 42 }),
+      node('p', {}, 'Your wallet will deploy the escrow on the market network. Set a separate wallet to review bids. Hedera shows escrow transactions publicly.')
+    ], 'Deploy with wallet', async data => {
+      await deployEscrow(room.id, Object.fromEntries(data))
+      await Promise.all([load(), loadDirectory()])
+      notify('Escrow linked to ' + room.title + '.')
+    })
+  }
+
+  function decision(member, action) {
+    return update(path() + '/members/' + member.wallet, { decision: action })
+  }
+
+  function conversations(room) {
+    const organization = room.viewer.role === 'organization'
+    const switchTo = channel => { state.channel = channel; state.posts = []; state.draft = ''; render(); return load() }
+    const field = node('textarea', { rows: 2, id: 'community-draft', 'aria-label': 'Message', maxlength: 1500, required: true }, state.draft)
+    field.addEventListener('input', () => { state.draft = field.value })
+    const submit = node('button', { type: 'submit', class: 'button primary' }, 'Post message')
+    const feedback = node('small', { role: 'status' })
+    const form = node('form', { class: 'form community-compose' }, field, submit, feedback)
+    form.addEventListener('submit', async event => {
+      event.preventDefault()
+      submit.disabled = true
+      try {
+        await api(path() + '/conversations/' + state.channel, { body: { text: state.draft } })
+        state.draft = ''
+        await load()
+      } catch (error) { feedback.textContent = error.message }
+      finally { submit.disabled = false }
+    })
+    return [actions(!organization && button('Discussion', () => switchTo('discussion'), state.channel === 'discussion' ? 'primary' : ''),
+      button('Partner desk', () => switchTo('partners'), state.channel === 'partners' ? 'primary' : '')),
+    section(state.channel === 'partners' ? 'Partner desk' : 'Discussion'),
+    state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message' },
+      node('header', {}, node('strong', {}, post.name), badge(labels[post.role] || 'Member'),
+        node('time', { datetime: post.createdAt }, new Date(post.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
+      node('p', {}, post.text), (room.viewer.staff || state.session?.toLowerCase() === post.wallet)
+        && button('Remove message', () => update(path() + '/conversations/messages/' + post._id + '/remove', {}), 'source-link'))))
+      : empty(state.channel === 'partners' ? 'Share a question or offer with the collective’s approved partners.' : 'Start a conversation with the collective.'),
+    room.viewer.acceptsRules ? form : button('Accept the updated charter', () => update(path() + (organization ? '/organizations' : '/join'),
+      { rulesVersion: room.rulesVersion }), 'primary')]
+  }
+
+  function members(room) {
+    const people = [...(room.owner ? [{ wallet: room.owner, name: 'Collective owner', role: 'owner' }] : []), ...room.people]
+    return [section('Members'), people.map(member => card(member.name, labels[member.role] || 'Member',
+      node('div', { class: 'form' }, node('small', {}, short(member.wallet)), member.note && node('p', {}, member.note),
+        member.benefit && node('p', {}, member.benefit), room.viewer.staff && member.role !== 'owner' && actions(
+          room.viewer.role === 'owner' && room.market && member.kind === 'organization'
+            && button('Manage supplier access', () => enableSupplier(room.market, member.wallet)),
+          room.viewer.role === 'owner' && member.role !== 'organization' && button(member.role === 'moderator' ? 'Remove moderator role' : 'Make moderator',
+            () => decision(member, member.role === 'moderator' ? 'member' : 'moderator')),
+          (member.role !== 'moderator' || room.viewer.role === 'owner') && button('Remove access', () => decision(member, 'remove'), 'warn')))))]
+  }
+
+  function moderation(room) {
+    return [section('Membership and organization requests'),
+      room.requests.length ? room.requests.map(item => card(item.name, labels[item.kind === 'organization' ? 'organization' : 'member'] + ' · ' + item.status,
+        node('div', { class: 'form' }, node('small', {}, short(item.wallet)), item.note && node('p', {}, item.note),
+          item.benefit && node('p', {}, item.benefit), actions(button(item.status === 'removed' ? 'Restore access' : 'Approve', () => decision(item, 'approve'), 'primary'),
+            item.status === 'pending' && button('Decline', () => decision(item, 'decline')))))) : empty('There are no requests to review.'),
+      section('Active invitations'), room.invites.length ? room.invites.map(invite => card(invite.audience === 'organization' ? 'Organization invitation' : 'Member invitation',
+        (invite.wallet ? short(invite.wallet) + ' · ' : '') + 'Expires ' + new Date(invite.expires).toLocaleDateString(),
+        button('Revoke invitation', () => update(path() + '/invites/' + invite._id + '/revoke', {}), 'warn')))
+        : empty('Active links appear here after you create an invitation.')]
+  }
+
+  function roomView(room) {
+    const viewer = room.viewer
+    const pane = (id, label) => button(label, () => { state.pane = id; render(); return load() }, state.pane === id ? 'primary' : '')
+    const header = [button('‹ All collectives', () => open(null), 'source-link'), title(room.title, room.about),
+      actions(badge(room.visibility === 'private' ? 'Private' : 'Public'), badge(labels[room.joinPolicy]), viewer.role && badge(labels[viewer.role], 'green'))]
+    if (viewer.role) header.push(actions(pane('overview', 'Charter'), pane('conversation', 'Conversation'), pane('members', 'Members'),
+      viewer.staff && pane('moderation', 'Moderation')))
+    if (viewer.role && state.pane === 'conversation') return [...header, ...conversations(room)]
+    if (viewer.role && state.pane === 'members') return [...header, ...members(room)]
+    if (viewer.staff && state.pane === 'moderation') return [...header, ...moderation(room)]
+    return [...header, section('Charter', areas[room.area].label), node('p', { class: 'community-charter' }, room.rules),
+      button('Visit ' + areas[room.area].label, () => visit(room.area), 'source-link'),
+      room.market && button('Open purchasing round', () => viewEscrow(room.market), 'primary wide'),
+      viewer.role === 'owner' && !room.market && button('Set up escrow', () => escrow(room), 'wide'),
+      viewer.staff && actions(button('Invite to collective', () => issue(room)), viewer.role === 'owner' && button('Edit rules', () => settings(room))),
+      (viewer.role && viewer.role !== 'owner' || viewer.status === 'pending') && button(viewer.role ? 'Leave collective' : 'Withdraw application', () =>
+        formDialog(viewer.role ? 'Leave this collective' : 'Withdraw this application',
+          [node('p', {}, 'A new invitation or approval may be required to return.')], viewer.role ? 'Leave collective' : 'Withdraw application',
+          async () => { await api(path() + '/leave', { body: {} }); await open(null) }), 'source-link'),
+      viewer.status === 'pending' && empty('Your application is awaiting a moderator’s decision.'),
+      ['declined', 'removed'].includes(viewer.status) && empty('A moderator has closed access for this wallet.'),
+      viewer.canJoin && button(room.joinPolicy === 'approval' ? 'Request membership' : 'Join collective', async () => {
+        if (await authenticate() && state.room?.viewer.canJoin) join(state.room, 'person')
+      }, 'primary wide'),
+      viewer.canApply && button('Apply as an organization', async () => {
+        if (await authenticate() && state.room?.viewer.canApply) join(state.room, 'organization')
+      }, 'wide'),
+      room.people.some(member => member.kind === 'organization') && section('Approved organizations'),
+      ...room.people.filter(member => member.kind === 'organization').map(member => card(member.name, member.note,
+        node('small', {}, member.benefit)))]
+  }
+
+  function view() {
+    if (state.id) {
+      if (state.loading) return [title('Collective'), empty('Opening collective…')]
+      if (state.room) return roomView(state.room)
+      return [title('Collective'), empty(state.error || 'This collective is unavailable.'),
+        (state.access || !state.session) && button(state.access ? 'Sign in to open invitation' : 'Sign in with wallet', authenticate, 'primary'),
+        button('Browse collectives', () => open(null))]
+    }
+    const directoryRows = rooms => rooms.length ? node('div', { class: 'rows' }, rooms.map(room =>
+      row(room.title, [areas[room.area].label, room.membership === 'pending' ? 'Pending' : labels[room.joinPolicy]].join(' · '),
+        room.visibility === 'private' ? 'Private' : '↗', () => open(room.id)))) : empty('Your collectives will appear here.')
+    const directory = state.directory ?? { public: [], joined: [] }
+    return [title('Collectives', 'Join a collective to discuss terms, invite neighbors and work with suppliers.'),
+      actions(button('Create a collective', async () => { if (await authenticate()) settings() }, 'primary'),
+        !state.session && button('Sign in with wallet', authenticate)),
+      directory.joined.length > 0 && section('Your collectives'), directory.joined.length > 0 && directoryRows(directory.joined),
+      section('Public collectives'), directoryRows(directory.public)]
+  }
+
+  function sessionChanged(wallet) {
+    state.session = wallet
+    roomRequest = null
+    if (!wallet) { state.room = null; state.posts = []; state.directory = null }
+    void Promise.allSettled([load(), loadDirectory()])
+  }
+
+  return { state, view, open, load, loadDirectory, sessionChanged }
+}
