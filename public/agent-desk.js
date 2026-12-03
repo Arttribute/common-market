@@ -8,8 +8,8 @@ export function createDeskUI({ api, node, button, field, modal, actions, card, n
   currentAgent, hasAccount, onAccess, onMotion, close, onConnect, connectExternal }) {
   let panelName = 'chat'
   let active
-  let lastThread
   let catalog = []
+  let view = 0
 
   async function products() {
     catalog = await api('/commerce/catalog')
@@ -29,6 +29,7 @@ export function createDeskUI({ api, node, button, field, modal, actions, card, n
   }
 
   async function open(tab = 'chat') {
+    const currentView = ++view
     active = currentAgent()
     if (!active && tab === 'buying' && hasAccount()) active = { agent: { name: 'Agent buying desk' } }
     if (!active || (!currentAgent() && tab !== 'buying')) return onConnect()
@@ -42,11 +43,17 @@ export function createDeskUI({ api, node, button, field, modal, actions, card, n
       return
     }
     const thread = await api('/agents/' + id + '/desk', options)
-    if (panelName !== tab) return
-    lastThread = thread.messages
+    if (currentView !== view) return
+    let messages = thread.messages
+    let pending = thread.pending
+    let timer
+    let submitting = false
+    let draft = null
     const log = node('div', { class: 'desk-thread', role: 'log', 'aria-label': 'Chat messages' })
+    const displayed = () => currentView === view && Boolean(log.closest('dialog')?.open)
     function paint() {
-      log.replaceChildren(...(lastThread.length ? lastThread.map(message) : [
+      const shown = pending && pending.state !== 'review' ? [...messages, { role: 'user', text: pending.text }] : messages
+      log.replaceChildren(...(shown.length ? shown.map(message) : [
         node('p', { class: 'empty' }, 'Ask your agent to compare offers, check an order, or suggest a buying mandate.')
       ]))
       log.scrollTop = log.scrollHeight
@@ -66,23 +73,85 @@ export function createDeskUI({ api, node, button, field, modal, actions, card, n
     const form = node('form', { class: 'form desk-composer' }, input,
       hasAccount() && node('label', { class: 'check' }, authorization, 'Allow this message to use one purchased unit'),
       actions(send, status))
+    const deskPath = '/agents/' + id + '/desk'
+
+    function showPending() {
+      clearTimeout(timer)
+      const waiting = Boolean(pending && pending.state !== 'review')
+      send.disabled = input.disabled = authorization.disabled = waiting || submitting
+      if (pending?.state === 'review') {
+        if (!input.value) {
+          input.value = pending.text
+          authorization.checked = pending.usePaid === true
+        }
+        status.textContent = 'Your message is saved. You can edit it and send it again.'
+      } else if (waiting) {
+        status.textContent = pending.state === 'sending' ? 'Your agent is working…'
+          : pending.reason === 'concurrency' ? 'Message queued. It will send when an agent run slot opens.'
+            : 'Message queued. It will send when Agent Commons accepts requests again.'
+        timer = setTimeout(resume, Math.max(1500, Math.min(60000, Date.parse(pending.retryAt) - Date.now())))
+      } else if (!submitting) status.textContent = ''
+      paint()
+    }
+
+    function merge(result) {
+      pending = result.pending ?? null
+      messages = [...messages, ...result.messages.filter(item => !item.turn ||
+        !messages.some(previous => previous.turn === item.turn && previous.role === item.role))]
+    }
+
+    async function resume() {
+      if (!displayed() || !pending) return
+      if (Date.parse(pending.retryAt) > Date.now()) { showPending(); return }
+      try {
+        const result = await api(deskPath + '/resume', { ...options, body: { turnId: pending.id } })
+        if (!displayed()) return
+        merge(result)
+        showPending()
+      } catch (error) {
+        if (!displayed()) return
+        if (error.status === 409 || error.status === 429) {
+          timer = setTimeout(resume, 5000)
+          return
+        }
+        const saved = await api(deskPath, options).catch(() => null)
+        if (!displayed()) return
+        if (saved) {
+          messages = saved.messages
+          pending = saved.pending ?? null
+          showPending()
+        } else status.textContent = 'Your message is saved. Reopen the agent desk to check its status.'
+      }
+    }
+
     form.addEventListener('submit', async event => {
       event.preventDefault()
       if (send.disabled || !input.value.trim()) return
-      send.disabled = true
+      const text = input.value.trim()
+      const usePaid = authorization.checked
+      if (draft?.text !== text || draft?.usePaid !== usePaid) draft = { turnId: crypto.randomUUID(), text, usePaid }
+      submitting = true
+      send.disabled = input.disabled = authorization.disabled = true
       status.textContent = 'Your agent is working…'
       try {
-        const result = await api('/agents/' + id + '/desk', { ...options, body: { text: input.value.trim(), usePaid: authorization.checked } })
-        lastThread = [...lastThread, ...result.messages]
+        const result = await api(deskPath, { ...options, body: draft })
+        if (!displayed()) return
+        merge(result)
+        draft = null
         input.value = ''
         authorization.checked = false
-        paint()
-        status.textContent = ''
-      } catch (error) { status.textContent = error.message }
-      finally { send.disabled = false }
+        submitting = false
+        showPending()
+      } catch (error) {
+        if (!displayed()) return
+        if (error.status) draft = null
+        submitting = false
+        send.disabled = input.disabled = authorization.disabled = false
+        status.textContent = error.message
+      }
     })
     updateHeading(node('div', { class: 'form' }, log, form), tab)
-    paint()
+    showPending()
   }
 
   function buying(details) {

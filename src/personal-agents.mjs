@@ -70,7 +70,18 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
           fail('Agent Commons denied access. Check your account and agent permissions.', response.status)
         }
         if (response?.status === 404) fail('That agent resource is unavailable in Agent Commons.', 404)
-        if (response?.status === 429) fail('Agent Commons is rate limiting requests. Try again shortly.', 429)
+        if (response?.status === 429) {
+          const body = await response.json().catch(() => null) ?? {}
+          const detail = typeof body.error === 'object' && body.error ? body.error : body
+          const busy = detail.code === 'concurrency_limit'
+          const seconds = Number(detail.retryAfter ?? body.retryAfter ?? response.headers.get('retry-after'))
+          const retry = Number.isFinite(seconds) && seconds > 0
+          throw Object.assign(new Error(busy ? 'All of your Agent Commons run slots are in use.'
+            : 'Agent Commons is temporarily limiting requests.'), {
+            statusCode: 429,
+            ...(busy || retry ? { retryAfterMs: retry ? seconds * 1000 : 5000, reason: busy ? 'concurrency' : 'rate-limit' } : {})
+          })
+        }
         fail('Agent Commons could not complete this request.', 503)
       }
       return response.status === 204 || !response.headers.get('content-type')?.includes('json') ? {} : response.json()
@@ -96,11 +107,12 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     return (await catalog(client(authorization))).map(viewOf)
   }
 
-  async function run(authorization, id, messages, { sessionId, knowledgeId, model } = {}) {
+  async function run(authorization, id, messages, { sessionId, knowledgeId, model, withoutComputer } = {}) {
     const request = client(authorization)
     const result = await request('/v1/agents/run', {
       agentId: id, messages, ...(sessionId ? { sessionId } : {}),
       knowledgeMode: knowledgeId ? 'selected' : 'off', ...(knowledgeId ? { knowledgeSpaceIds: [knowledgeId] } : {}),
+      ...(withoutComputer ? { computerRequest: { enabled: false } } : {}),
       ...(model ? { model } : {})
     })
     if (typeof result.content !== 'string' || !result.content.trim()) fail('The agent returned no reply.', 503)

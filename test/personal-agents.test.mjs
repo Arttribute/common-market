@@ -92,6 +92,18 @@ test('the personal briefing uses public market data and the owner-selected knowl
   await assert.rejects(api.brief(authorization, 'my-agent', async () => market, 'HBAR', { quote: 'retired' }), /unavailable/)
 })
 
+test('the transport distinguishes busy run slots from a request rate window', async () => {
+  const replies = [
+    { code: 'concurrency_limit', message: 'Your plan allows 2 concurrent agent run(s).' },
+    { statusCode: 429, retryAfter: 23, message: 'Rate limit exceeded.' }
+  ]
+  const agents = createPersonalAgents({ env: {}, chainId: 296, store: {},
+    fetcher: async () => Response.json(replies.shift(), { status: 429 }) })
+  const run = () => agents.run(authorization, 'my-agent', [{ role: 'user', content: 'Hello' }])
+  await assert.rejects(run(), error => error.statusCode === 429 && error.reason === 'concurrency' && error.retryAfterMs === 5000)
+  await assert.rejects(run(), error => error.statusCode === 429 && error.reason === 'rate-limit' && error.retryAfterMs === 23000)
+})
+
 test('check-ins use bounded recurrence and reuse the existing native schedule on retry', async () => {
   const { api, tasks, sessions } = fixture()
   assert.equal(marketSchedule('weekdays', '06:20'), '20 6 * * 1-5')

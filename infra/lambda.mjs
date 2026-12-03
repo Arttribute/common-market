@@ -11,7 +11,8 @@ export async function handler(event) {
     const app = await instance
     if (!event.requestContext && event.source === 'aws.events' && event['detail-type'] === 'Scheduled Event') {
       const response = await app.inject({ method: 'POST', url: '/api/commerce/tick',
-        headers: { authorization: 'Bearer ' + process.env.MARKET_OPERATOR_TOKEN } })
+        headers: { authorization: 'Bearer ' + process.env.MARKET_OPERATOR_TOKEN },
+        payload: { scheduled: true } })
       if (response.statusCode !== 200) throw new Error('Market scheduler was rejected.')
       return response.json()
     }

@@ -171,7 +171,7 @@ async function api(path, { body, token, signal } = {}) {
     signal
   })
   const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw new Error(result.error || 'The market is temporarily unavailable.')
+  if (!response.ok) throw Object.assign(new Error(result.error || 'The market is temporarily unavailable.'), { status: response.status })
   return result
 }
 

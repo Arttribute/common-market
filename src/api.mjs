@@ -269,9 +269,15 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const { owner, authorization } = await deskOwner(request)
     return desk.open(owner, request.params.id, authorization)
   })
-  app.post('/api/agents/:id/desk', async request => {
+  app.post('/api/agents/:id/desk', async (request, reply) => {
     const { owner, authorization, actor } = await deskOwner(request)
-    return desk.chat(owner, request.params.id, authorization, request.body ?? {}, actor)
+    const result = await desk.chat(owner, request.params.id, authorization, request.body ?? {}, actor)
+    return result.pending ? reply.code(202).send(result) : result
+  })
+  app.post('/api/agents/:id/desk/resume', async (request, reply) => {
+    const { owner, authorization, actor } = await deskOwner(request)
+    const result = await desk.resume(owner, request.params.id, authorization, actor, request.body?.turnId)
+    return result.pending ? reply.code(202).send(result) : result
   })
   app.post('/api/agents/:id/desk/settings', async request => {
     const { owner, authorization } = await deskOwner(request)
@@ -325,7 +331,12 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     return { ...await delivery.routerKey(order), endpoint: new URL(env.COMMON_ROUTER_URL).origin + '/v1' }
   })
   app.get('/api/x402/orders/:id', async (request, reply) => commerce.checkout.handle(request.params.id, request, reply))
-  app.post('/api/commerce/tick', async request => { auth(request); return commerce.tick() })
+  app.post('/api/commerce/tick', async request => {
+    auth(request)
+    const scheduled = request.body?.scheduled === true
+    if (scheduled && await desk.advance(commonsAccount.authorizationFor)) return [{ service: 'agent-desk' }]
+    return commerce.tick({ scheduled })
+  })
 
   app.get('/api/communities', async request => communities.directory(await sessions.current(request)))
   app.post('/api/communities', async request => communities.create(await sessions.current(request), request.body ?? {}))

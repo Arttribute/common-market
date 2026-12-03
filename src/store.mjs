@@ -177,8 +177,9 @@ commerceOrderSchema.index({ group: 1, 'queuedWork.state': 1, createdAt: 1 })
 
 const agentDeskSchema = new Schema({
   _id: String, group: String, owner: String, agent: String, session: String,
-  preferredKnowledge: String, messages: [Schema.Types.Mixed]
+  preferredKnowledge: String, messages: [Schema.Types.Mixed], pending: Schema.Types.Mixed
 }, { versionKey: false, collection: 'agent_desks' })
+agentDeskSchema.index({ group: 1, 'pending.state': 1, 'pending.retryAt': 1 })
 
 const externalPermitSchema = new Schema({
   _id: String, group: String, owner: String, name: String, wallet: String,
