@@ -116,7 +116,9 @@ function sceneGeometry(ctx) {
   return { terrain, box, actionMarker }
 }
 
-export function createWorld({ stage, canvas, layer, speechLayer, select, openAgent, onArrival }) {
+const easeOut = t => 1 - (1 - t) ** 3
+
+export function createWorld({ stage, canvas, layer, speechLayer, select, describe, openAgent, onArrival }) {
   const ctx = canvas.getContext('2d')
   const drawing = sceneGeometry(ctx)
   const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
@@ -153,6 +155,17 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   const marketJourneys = new Map()
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pins = new Map()
+  let hovered = null
+  let inspected = null
+  let camera = null
+  let ringColor = '#5b5bd6'
+  const card = document.createElement('div')
+  card.className = 'place-card'
+  card.hidden = true
+  card.setAttribute('role', 'dialog')
+  card.addEventListener('pointerdown', event => event.stopPropagation())
+  card.addEventListener('wheel', event => event.stopPropagation())
+  layer.append(card)
 
   function paintGround() {
     groundDrawing.terrain(night)
@@ -171,11 +184,64 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     })
   }
 
+  function architectureOf(place) {
+    const custom = place.preview ? homeDesign ?? place.design : place.design
+    return custom?.architecture ?? (place.kind === 'forum' ? 'amphitheater' : place.kind)
+  }
+
+  function bounds(place) {
+    let width = place.width ?? 100
+    let height = place.height ?? 100
+    try { ({ width, height } = buildingSize(architectureOf(place), structureOptions(place))) } catch { /* Use the plot's own size. */ }
+    return { left: place.x - width / 2 - 6, right: place.x + width / 2 + 6, top: place.y - height - 6, bottom: place.y + 14, width, height }
+  }
+
+  function toWorld(clientX, clientY) {
+    const rect = stage.getBoundingClientRect()
+    const [left, top] = origin()
+    const factor = scale()
+    return [(clientX - rect.left - left) / factor, (clientY - rect.top - top) / factor]
+  }
+
+  function placeAt(clientX, clientY) {
+    const [x, y] = toWorld(clientX, clientY)
+    return [...scene].sort((a, b) => b.y - a.y).find(place => {
+      const box = bounds(place)
+      return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+    }) ?? null
+  }
+
+  // A soft ground ring under the hovered place and a marching ring under the inspected one.
+  function drawHighlight(place, time, selected) {
+    const { width } = bounds(place)
+    const rx = Math.max(38, width / 2 + 16)
+    const ry = Math.max(13, rx * .3)
+    ctx.save()
+    ctx.beginPath()
+    ctx.ellipse(place.x, place.y + 3, rx, ry, 0, 0, Math.PI * 2)
+    ctx.fillStyle = selected ? ringColor + '2e' : night ? '#ffffff1c' : '#ffffff4d'
+    ctx.fill()
+    if (selected) {
+      ctx.lineWidth = 3
+      ctx.setLineDash([11, 8])
+      ctx.lineDashOffset = motion && !prefersReduced.matches ? -time / 45 : 0
+      ctx.strokeStyle = ringColor
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+
   function drawLandmark(place) {
     const { x, y, width } = place
     const custom = place.preview ? homeDesign ?? place.design : place.design
+    const lifted = hovered === place.key || inspected === place.key
+    if (lifted) {
+      ctx.save()
+      ctx.filter = night ? 'brightness(1.18)' : 'brightness(1.07) saturate(1.08)'
+    }
     if (custom) drawBuilding(ctx, custom, x, y, { ...structureOptions(place), awning: true })
     else drawStructure(ctx, place)
+    if (lifted) ctx.restore()
     if (place.color && place.kind !== 'kiosk') {
       const mast = x - width * .36
       const top = y - (place.key === 'home' ? 92 : 70)
@@ -232,6 +298,13 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   }
 
   function render(time = performance.now()) {
+    if (camera) {
+      const progress = Math.min(1, (time - camera.start) / camera.duration)
+      const eased = easeOut(progress)
+      view = { zoom: camera.from.zoom + (camera.to.zoom - camera.from.zoom) * eased,
+        x: camera.from.x + (camera.to.x - camera.from.x) * eased, y: camera.from.y + (camera.to.y - camera.from.y) * eased }
+      if (progress >= 1) camera = null
+    }
     advancePersonal(time)
     const avatar = personal ? personalPosition(time) : null
     if (avatar && following && personalTrip) {
@@ -249,6 +322,10 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     ctx.scale(factor, factor)
     ctx.imageSmoothingEnabled = true
     ctx.drawImage(ground, 0, 0)
+    const hoveredPlace = hovered && hovered !== inspected && scene.find(place => place.key === hovered)
+    const inspectedPlace = inspected && scene.find(place => place.key === inspected)
+    if (hoveredPlace) drawHighlight(hoveredPlace, time, false)
+    if (inspectedPlace) drawHighlight(inspectedPlace, time, true)
 
     const moving = Boolean(journey && time < journey.until)
     const drawingOrder = [...scene]
@@ -302,7 +379,13 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
       element.style.left = x + 'px'
       element.style.top = y + 'px'
       element.hidden = x < viewport.left + 29 || x > viewport.right - 26 || y < 28 || y > viewport.bottom - 11
-      element.classList.toggle('selected', Boolean(place.selected))
+      element.classList.toggle('selected', inspected ? place.key === inspected : Boolean(place.selected))
+      element.classList.toggle('hovered', place.key === hovered)
+      if (place.key === inspected) placeCard(element, x, y)
+    }
+    if (inspected && !inspectedPlace) {
+      inspected = null
+      card.hidden = true
     }
     const placed = []
     for (const [bubble, point] of bubbles) {
@@ -320,25 +403,81 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
       bubble.style.top = Math.max(76, cy) + 'px'
       bubble.style.setProperty('--pointer', 50 + (x - cx) * 100 / width + '%')
     }
-    frame = moving || marketJourneys.size || personalTrip || steps.length ? requestAnimationFrame(render) : 0
+    const ringing = inspectedPlace && motion && !prefersReduced.matches
+    frame = moving || marketJourneys.size || personalTrip || steps.length || camera || ringing ? requestAnimationFrame(render) : 0
+  }
+
+  function placeCard(pin, x, y) {
+    if (card.hidden) return
+    if (pin.hidden) { card.style.visibility = 'hidden'; return }
+    card.style.visibility = ''
+    const width = card.offsetWidth || 288
+    const height = card.offsetHeight || 160
+    const pinTop = y - (pin.offsetHeight || 30)
+    // Flip below the building only when the card does not fit above it and does fit below.
+    const below = pinTop - height - 16 < viewport.top + 8 && y + height + 30 <= viewport.bottom
+    const cx = Math.max(viewport.left + width / 2 + 10, Math.min(x, viewport.right - width / 2 - 10))
+    card.classList.toggle('below', below)
+    card.style.left = cx + 'px'
+    card.style.top = (below ? y + height + 30 : pinTop) + 'px'
+    card.style.setProperty('--arrow', Math.max(18, Math.min(width - 18, width / 2 + x - cx)) + 'px')
+  }
+
+  function showCard(place) {
+    const content = describe?.(place, clearInspection)
+    if (!content) { card.hidden = true; return }
+    card.replaceChildren(content)
+    card.setAttribute('aria-label', place.label)
+    card.hidden = false
+  }
+
+  function inspect(place, { move = true } = {}) {
+    inspected = place.key
+    showCard(place)
+    if (move) glide(place, Math.max(view.zoom, size.width <= 760 ? 1.05 : 1.2))
+    repaint()
+  }
+
+  function clearInspection() {
+    if (!inspected && card.hidden) return
+    inspected = null
+    card.hidden = true
+    card.replaceChildren()
+    repaint()
+  }
+
+  // Animates the camera so the place sits in the middle of the visible map, leaving room for its card above.
+  function glide(place, zoom = view.zoom) {
+    following = false
+    const baseScale = scale() / view.zoom
+    const target = { zoom, x: 0, y: 0 }
+    const factor = baseScale * zoom
+    const { height } = bounds(place)
+    const room = inspected === place.key ? Math.min((card.offsetHeight || 160) / 2 + 12, (viewport.bottom - viewport.top) * .3) : 0
+    target.x = (neighborhoodFocus.x - place.x) * factor
+    target.y = (neighborhoodFocus.y - (place.y - height / 2)) * factor + room
+    if (!motion || prefersReduced.matches) { view = target; camera = null; repaint(); return }
+    camera = { from: { ...view }, to: target, start: performance.now(), duration: 520 }
+    repaint()
   }
 
   function repaint() {
     if (!frame) render()
   }
 
-  function center() {
+  function center(animate = true) {
     following = false
-    view = { zoom: 1, x: 0, y: 0 }
+    if (animate && motion && !prefersReduced.matches) {
+      camera = { from: { ...view }, to: { zoom: 1, x: 0, y: 0 }, start: performance.now(), duration: 480 }
+    } else {
+      camera = null
+      view = { zoom: 1, x: 0, y: 0 }
+    }
     repaint()
   }
 
   function focus(place) {
-    following = false
-    view = { zoom: 1, x: 0, y: 0 }
-    view.x = (neighborhoodFocus.x - place.x) * scale()
-    view.y = (neighborhoodFocus.y - place.y) * scale()
-    repaint()
+    glide(place, view.zoom)
   }
 
   function resize() {
@@ -374,8 +513,12 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     visiting = Boolean(view.inviterPlot)
     visibleSites = view.landmarks
     suppliers = view.serviceLandmarks ?? []
-    if (relocated) center()
+    if (relocated) { clearInspection(); center(false) }
     syncSites()
+    if (inspected && !card.contains(document.activeElement)) {
+      const latest = scene.find(place => place.key === inspected)
+      if (latest) showCard(latest)
+    }
     repaint()
   }
 
@@ -393,8 +536,12 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
         pin.append(document.createElement('strong'), document.createElement('small'))
         pin.addEventListener('click', () => {
           const latest = scene.find(item => item.key === place.key)
-          if (latest) select(latest)
+          if (!latest) return
+          if (!describe || inspected === latest.key) select(latest)
+          else inspect(latest)
         })
+        pin.addEventListener('pointerenter', () => { hovered = place.key; repaint() })
+        pin.addEventListener('pointerleave', () => { if (hovered === place.key) { hovered = null; repaint() } })
         pins.set(place.key, pin)
         layer.append(pin)
       }
@@ -407,6 +554,10 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
       pin.dataset.key = place.key
       pin.dataset.plot = place.plotId ?? ''
       pin.classList.toggle('inviter', Boolean(place.inviter))
+      if (place.color) pin.style.setProperty('--sign-accent', place.color)
+      else pin.style.removeProperty('--sign-accent')
+      pin.setAttribute('aria-label', pin.title)
+      pin.removeAttribute('title')
     }
     for (const [key, pin] of pins) {
       if (scene.some(place => place.key === key)) continue
@@ -586,6 +737,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   }
 
   function zoom(direction) {
+    camera = null
     view.zoom = Math.max(.64, Math.min(2.15, view.zoom * (direction > 0 ? 1.16 : .86)))
     repaint()
   }
@@ -593,17 +745,33 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   stage.addEventListener('pointerdown', event => {
     if (event.target !== canvas || event.button !== 0) return
     following = false
-    pointer = { x: event.clientX, y: event.clientY, pointerId: event.pointerId }
+    camera = null
+    pointer = { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, pointerId: event.pointerId, moved: false }
     stage.setPointerCapture(event.pointerId)
-    stage.classList.add('dragging')
   })
   stage.addEventListener('pointermove', event => {
-    if (!pointer || event.pointerId !== pointer.pointerId) return
+    if (!pointer) {
+      if (event.target !== canvas || event.pointerType === 'touch') return
+      const key = placeAt(event.clientX, event.clientY)?.key ?? null
+      stage.classList.toggle('pointing', Boolean(key))
+      if (key !== hovered) { hovered = key; repaint() }
+      return
+    }
+    if (event.pointerId !== pointer.pointerId) return
+    if (!pointer.moved && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) < 5) return
+    if (!pointer.moved) { pointer.moved = true; stage.classList.add('dragging') }
     view.x += event.clientX - pointer.x
     view.y += event.clientY - pointer.y
     pointer.x = event.clientX
     pointer.y = event.clientY
     repaint()
+  })
+  stage.addEventListener('pointerup', event => {
+    if (!pointer || event.pointerId !== pointer.pointerId || pointer.moved) return
+    const place = placeAt(event.clientX, event.clientY)
+    if (place && describe) inspect(place)
+    else if (place) select(place)
+    else clearInspection()
   })
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     stage.addEventListener(type, () => {
@@ -611,6 +779,16 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
       stage.classList.remove('dragging')
     })
   }
+  stage.addEventListener('pointerleave', () => {
+    if (!hovered) return
+    hovered = null
+    stage.classList.remove('pointing')
+    repaint()
+  })
+  addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !inspected || document.querySelector('dialog[open]')) return
+    clearInspection()
+  }, true)
   stage.addEventListener('wheel', event => {
     event.preventDefault()
     zoom(event.deltaY < 0 ? 1 : -1)
@@ -625,6 +803,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     homeDesign = building
     avatarDesigns = avatars
     motion = animate
+    const accent = getComputedStyle(document.documentElement).getPropertyValue('--primary').trim()
+    if (/^#[0-9a-f]{6}$/i.test(accent)) ringColor = accent
     if (!motion) journey = null
     if (night !== dark) {
       night = dark
@@ -633,5 +813,13 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     repaint()
   }
 
-  return { update, journey: runJourney, agentActivities, agentPresence, agentStep, reveal, insets, center, focus, appearance }
+  function inspectKey(key) {
+    const place = placeFor(key)
+    if (!place || !scene.includes(place)) return false
+    inspect(place)
+    return true
+  }
+
+  return { update, journey: runJourney, agentActivities, agentPresence, agentStep, reveal, insets, center, focus, appearance,
+    inspect: inspectKey, clearInspection }
 }

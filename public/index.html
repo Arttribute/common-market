@@ -2,27 +2,29 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#8cc65a">
   <meta name="description" content="Common Market brings funded purchasing commitments together so people can bargain through their agents.">
   <title>Common Market</title>
   <link rel="icon" href="/brand.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/market.css">
   <script type="module" src="/market.js"></script>
 </head>
 <body>
-  <header class="bar">
+  <header class="topbar">
     <a class="brand" href="/" aria-label="Common Market home">
-      <img src="/brand.svg" alt="" width="36" height="36">
+      <img src="/brand.svg" alt="" width="30" height="30">
       <span>Common Market</span>
     </a>
-    <div class="bar-controls">
-      <span id="network" class="network"><i></i><span>Connecting</span></span>
-      <button id="theme" class="button quiet" type="button" aria-label="Use night theme" title="Use night theme">☾</button>
-      <button id="appearance" class="button quiet" type="button" aria-label="Customize appearance" title="Customize appearance">⚙</button>
-      <button id="refresh" class="button quiet" type="button" aria-label="Refresh market" title="Refresh market">↻</button>
-      <button id="agent-toggle" class="button agent-toggle" type="button" aria-label="Agent desk" aria-controls="agent-desk-panel" aria-expanded="false"><span aria-hidden="true">◈</span><span>Agent desk</span></button>
-      <button id="wallet" class="button primary" type="button">Connect wallet</button>
+    <div class="topbar-actions">
+      <span id="network" class="status-pill" data-state="connecting"><i></i><span>Connecting</span></span>
+      <button id="activity" class="btn btn-ghost btn-icon" type="button" aria-label="Market activity" data-tooltip="Market activity" aria-haspopup="dialog" aria-expanded="false"><i data-icon="bell"></i></button>
+      <button id="agent-header" class="btn btn-ghost btn-icon agent-header-button" type="button" aria-label="Your agent" data-tooltip="Your agent" aria-controls="agent-desk-panel" aria-expanded="false"><i data-icon="bot"></i></button>
+      <button id="theme" class="btn btn-ghost btn-icon theme-button" type="button" aria-label="Use night theme" data-tooltip="Use night theme"><i data-icon="moon"></i></button>
+      <button id="settings" class="btn btn-ghost btn-icon" type="button" aria-label="Settings" data-tooltip="Settings"><i data-icon="settings"></i></button>
+      <span class="topbar-divider" aria-hidden="true"></span>
+      <button id="wallet" class="btn btn-primary btn-sm wallet-button" type="button">Connect wallet</button>
     </div>
   </header>
   <main class="workspace">
@@ -30,46 +32,48 @@
       <canvas id="terrain" aria-hidden="true"></canvas>
       <div id="landmarks" class="landmarks"></div>
       <div id="world-speech" class="world-speech"></div>
-      <div class="world-caption">
-        <p id="world-caption">Connecting to the market…</p>
-      </div>
-      <div class="stage-controls">
-        <button id="map-regions" type="button" class="button control" aria-label="World map" title="World map">▦</button>
-        <button id="map-minus" type="button" class="button control" aria-label="Zoom out">−</button>
-        <button id="map-plus" type="button" class="button control" aria-label="Zoom in">+</button>
-        <button id="map-home" type="button" class="button control" aria-label="Center map" title="Center map">⌾</button>
+      <div class="world-caption"><i data-icon="map-pin" data-size="14"></i><p id="world-caption">Connecting to the market…</p></div>
+      <div class="map-controls">
+        <div class="map-group">
+          <button id="map-plus" type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="Zoom in" data-tooltip="Zoom in" data-tooltip-side="left"><i data-icon="plus"></i></button>
+          <button id="map-minus" type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="Zoom out" data-tooltip="Zoom out" data-tooltip-side="left"><i data-icon="minus"></i></button>
+          <button id="map-home" type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="Center map" data-tooltip="Center map" data-tooltip-side="left"><i data-icon="locate-fixed"></i></button>
+        </div>
+        <div class="map-group">
+          <button id="map-regions" type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="World map" data-tooltip="World map" data-tooltip-side="left"><i data-icon="map"></i></button>
+        </div>
       </div>
     </section>
     <aside class="panel" aria-label="Market workspace">
-      <nav id="tabs" class="tabs" aria-label="Workspace views">
-        <button data-tab="home" type="button" aria-current="page">Home</button>
-        <button data-tab="discover" type="button">Discover</button>
-        <button data-tab="collectives" type="button">Collectives</button>
-        <button data-tab="market" type="button">Market</button>
-        <button data-tab="forum" type="button">Forum</button>
-      </nav>
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="panel-head"><div id="tabs"></div></div>
       <div id="content" class="panel-body" aria-live="polite" tabindex="-1"><p class="empty">Connecting to the market…</p></div>
-      <footer id="panel-footer" class="panel-footer"><span id="footnote">Waiting for market connection</span><span id="live-status" hidden>Live updates</span></footer>
     </aside>
-    <aside id="agent-desk-panel" class="agent-desk-panel" aria-labelledby="agent-desk-heading" hidden></aside>
+    <aside id="agent-desk-panel" class="agent-panel" aria-labelledby="agent-desk-heading" hidden></aside>
+    <button id="agent-launcher" class="agent-launcher" type="button" aria-label="Your agent" data-tooltip="Your agent" data-tooltip-side="left" aria-controls="agent-desk-panel" aria-expanded="false">
+      <span class="launcher-idle"><i data-icon="bot" data-size="24"></i></span>
+      <span class="launcher-close"><i data-icon="x" data-size="22"></i></span>
+    </button>
     <section id="catalog" class="catalog" aria-labelledby="catalog-title" hidden>
       <header class="catalog-head">
-        <div><h2 id="catalog-title">Supplier catalog</h2><p>Browse bids by price and funded volume.</p></div>
-        <button id="catalog-close" class="button control" type="button" aria-label="Close catalog">×</button>
+        <div><h2 id="catalog-title">Supplier catalog</h2><p>Compare signed bids by price, volume and latency.</p></div>
+        <button id="catalog-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close catalog" data-tooltip="Close"><i data-icon="x"></i></button>
       </header>
       <div class="catalog-filters">
-        <label class="sr-only" for="catalog-search">Search supplier bids</label>
-        <input id="catalog-search" type="search" placeholder="Search by supplier or collective">
+        <div class="search-field"><i data-icon="search" data-size="15"></i>
+          <label class="sr-only" for="catalog-search">Search supplier bids</label>
+          <input id="catalog-search" type="search" placeholder="Search by supplier or collective">
+        </div>
         <label class="sr-only" for="catalog-sort">Sort bids</label>
         <select id="catalog-sort"><option value="price">Lowest price</option><option value="volume">Minimum volume</option><option value="latency">Lowest latency</option></select>
       </div>
       <div id="catalog-items" class="catalog-items"></div>
     </section>
   </main>
-  <div id="status" role="status" class="toast" hidden></div>
+  <div id="toasts" class="toast-region" role="status" aria-live="polite"></div>
   <dialog id="dialog" aria-labelledby="dialog-title">
-    <header><h2 id="dialog-title"></h2><button id="dialog-close" class="button control" type="button" aria-label="Close dialog">×</button></header>
-    <div id="dialog-content"></div>
+    <header class="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Close dialog" data-tooltip="Close"><i data-icon="x"></i></button></header>
+    <div id="dialog-content" class="dialog-body"></div>
   </dialog>
 </body>
 </html>

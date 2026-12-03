@@ -5,8 +5,8 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
   owner: 'Owner', moderator: 'Moderator', member: 'Member', organization: 'Organization' }
 
 export function createCommunityWorkspace(ui, initial) {
-  const { node, title, section, card, row, actions, button, badge, field, choice, formDialog, empty,
-    api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
+  const { node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout, badge, field, choice, formDialog, empty,
+    Tabs, Tile, tileColor, icon, api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
     draftOrganizationOffer, regionOptions, onReference, invitationFields, invitationValues } = ui
   const state = { id: initial.id, access: initial.access, organization: initial.organization, directory: null, room: null, channel: 'discussion',
     pane: 'overview', posts: [], error: null, loading: false, draft: '', session: null }
@@ -97,9 +97,9 @@ export function createCommunityWorkspace(ui, initial) {
       const previous = new Set(room?.welcome?.[key]?.map(row => row.id))
       const current = new Set(items.map(item => item.id))
       const all = [...items, ...(room?.welcome?.[key] ?? []).filter(item => !current.has(item.id))]
-      return all.length > 0 && node('details', { class: 'purchase-review', open: key === 'products' },
+      return all.length > 0 && node('details', { class: 'disclosure', open: key === 'products' },
         node('summary', {}, title + (previous.size ? ' · ' + previous.size + ' selected' : '')),
-        node('div', { class: 'welcome-options' }, all.map(item => field(item.name + (item.supplier ? ' · ' + item.supplier : ''),
+        node('div', { class: 'stack-sm' }, all.map(item => field(item.name + (item.supplier ? ' · ' + item.supplier : ''),
           'welcome-' + key, { type: 'checkbox', value: item.id, checked: previous.has(item.id) }))))
     }
     let loaded = false
@@ -113,7 +113,7 @@ export function createCommunityWorkspace(ui, initial) {
         if (!products.length && !directory.public.length) welcome.textContent = 'No services or organizations are currently listed.'
         loaded = true
       } catch (error) {
-        welcome.replaceChildren(node('small', {}, error.message), button('Reload welcome choices', loadChoices))
+        welcome.replaceChildren(node('small', {}, error.message), button('Reload welcome choices', loadChoices, { variant: 'outline', size: 'sm' }))
       }
     }
     void loadChoices()
@@ -158,16 +158,22 @@ export function createCommunityWorkspace(ui, initial) {
     })
   }
 
-  function welcomeCard(room) {
+  function person(name, key) {
+    return Tile({ label: name, color: tileColor(key ?? name), size: 32 })
+  }
+
+  function welcomeList(room) {
     const { products = [], organizations = [], services = [] } = room.welcome ?? {}
-    const heading = room.organizations ? (room.partnerPolicy === 'selected' ? 'Welcomed or invited organizations can apply.'
+    const policy = room.organizations ? (room.partnerPolicy === 'selected' ? 'Welcomed or invited organizations can apply.'
       : 'Organizations can apply for founder approval.') : 'Organization applications are closed.'
-    return card('Organizations and services', heading, actions(
-      ...products.map(item => button(item.name, () => onReference({ kind: 'supplier', id: item.id }))),
-      ...organizations.map(item => button(item.name, () => onReference({ kind: 'organization', id: item.id }))),
-      ...services.map(item => button(item.name + ' · ' + item.supplier, () => onReference({ kind: 'organization', id: item.organization }))),
-      room.organizations && room.partnerPolicy === 'selected' && !room.viewer.organization && !room.viewer.staff
-        && button('Open Organizations', () => onReference({ kind: 'dashboard', id: 'organizations' }))))
+    const items = [
+      ...products.map(item => row(item.name, 'Market service', null, () => onReference({ kind: 'supplier', id: item.id }), lead(item.name, 'package', item.id))),
+      ...organizations.map(item => row(item.name, 'Organization', null, () => onReference({ kind: 'organization', id: item.id }), lead(item.name, 'store', item.id))),
+      ...services.map(item => row(item.name, item.supplier, null, () => onReference({ kind: 'organization', id: item.organization }),
+        lead(item.name, 'briefcase', item.id)))]
+    const browse = room.organizations && room.partnerPolicy === 'selected' && !room.viewer.organization && !room.viewer.staff
+    return [section('Welcomed here'), items.length ? rows(items) : empty('Nothing is on the welcome list yet.'),
+      node('p', { class: 'note' }, policy, browse && ' ', browse && button('Browse organizations', () => onReference({ kind: 'dashboard', id: 'organizations' }), 'link'))]
   }
 
   function join(room, kind) {
@@ -223,14 +229,18 @@ export function createCommunityWorkspace(ui, initial) {
   function conversations(room) {
     const organization = room.viewer.role === 'organization'
     const switchTo = channel => { state.channel = channel; state.posts = []; state.draft = ''; render(); return load() }
-    const field = node('textarea', { rows: 2, id: 'community-draft', 'aria-label': 'Message', maxlength: 1500, required: true }, state.draft)
-    field.addEventListener('input', () => { state.draft = field.value })
-    const submit = node('button', { type: 'submit', class: 'button primary' }, 'Post message')
-    const feedback = node('small', { role: 'status' })
-    const format = organization && choice('Post as', 'topic', [
-      ['', 'Message'], ...interestOptions.map(topic => [topic.toLowerCase(), 'Offer · ' + topic])
-    ])
-    const form = node('form', { class: 'form community-compose' }, format, field, submit, feedback)
+    const text = node('textarea', { rows: 2, id: 'community-draft', 'aria-label': 'Message', maxlength: 1500, required: true,
+      placeholder: state.channel === 'partners' ? 'Write to the partner desk…' : 'Write to the collective…' }, state.draft)
+    text.addEventListener('input', () => { state.draft = text.value })
+    const submit = node('button', { type: 'submit', class: 'btn btn-primary send', 'aria-label': 'Post message', 'data-tooltip': 'Post' },
+      icon('arrow-up', { size: 16, stroke: 2.25 }))
+    const feedback = node('small', { role: 'status', class: 'composer-status' })
+    const format = organization && node('select', { name: 'topic', 'aria-label': 'Post as' },
+      [['', 'Message'], ...interestOptions.map(topic => [topic.toLowerCase(), 'Offer · ' + topic])].map(([value, label]) => node('option', { value }, label)))
+    const form = node('form', { class: 'compose-box' }, text, node('div', { class: 'composer-bar' }, format, submit), feedback)
+    text.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); form.requestSubmit() }
+    })
     form.addEventListener('submit', async event => {
       event.preventDefault()
       submit.disabled = true
@@ -241,105 +251,160 @@ export function createCommunityWorkspace(ui, initial) {
       } catch (error) { feedback.textContent = error.message }
       finally { submit.disabled = false }
     })
-    return [actions(!organization && button('Discussion', () => switchTo('discussion'), state.channel === 'discussion' ? 'primary' : ''),
-      button('Partner desk', () => switchTo('partners'), state.channel === 'partners' ? 'primary' : '')),
-    section(state.channel === 'partners' ? 'Partner desk' : 'Discussion'),
+    const time = value => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const thread = state.posts.length ? node('div', { class: 'thread' }, state.posts.map(post => node('article', { class: 'post',
+      'data-message-id': post._id, tabindex: '-1' }, person(post.name, post.wallet),
+      node('div', {},
+        node('header', {}, node('strong', {}, post.name), post.role && post.role !== 'member' && badge(labels[post.role] || 'Member'),
+          post.agentName && badge('Via ' + post.agentName, 'blue'), post.offerTopic && badge('Offer · ' + post.offerTopic, 'green'),
+          node('time', { datetime: post.createdAt }, time(post.createdAt))),
+        node('p', {}, post.text)),
+      (room.viewer.staff || state.session?.toLowerCase() === post.wallet) && node('div', { class: 'post-actions' },
+        iconButton('Remove message', 'trash-2', () => update(path() + '/conversations/messages/' + post._id + '/remove', {}), { size: 'sm' })))))
+      : empty(state.channel === 'partners' ? 'Share a question or offer with the collective’s approved partners.' : 'Start a conversation with the collective.')
+    return [!organization && Tabs({ variant: 'segmented', label: 'Conversation channel', value: state.channel, items: [
+      { value: 'discussion', label: 'Discussion', icon: 'message-square' }, { value: 'partners', label: 'Partner desk', icon: 'handshake' }
+    ], onChange: channel => void switchTo(channel) }),
     organization && room.viewer.acceptsRules && draftOrganizationOffer && draftOrganizationOffer(room, load),
-    state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message',
-      'data-message-id': post._id, tabindex: '-1' },
-      node('header', {}, node('strong', {}, post.name), badge(labels[post.role] || 'Member'),
-        post.agentName && badge(post.agentName + ' · Agent reply', 'green'),
-        post.offerTopic && badge('Offer · ' + post.offerTopic, 'green'),
-        node('time', { datetime: post.createdAt }, new Date(post.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
-      node('p', {}, post.text), (room.viewer.staff || state.session?.toLowerCase() === post.wallet)
-        && button('Remove message', () => update(path() + '/conversations/messages/' + post._id + '/remove', {}), 'source-link'))))
-      : empty(state.channel === 'partners' ? 'Share a question or offer with the collective’s approved partners.' : 'Start a conversation with the collective.'),
-    room.viewer.acceptsRules ? form : button('Accept the updated charter', () => update(path() + (organization ? '/organizations' : '/join'),
-      { rulesVersion: room.rulesVersion, organization: state.organization }), 'primary')]
+    thread,
+    room.viewer.acceptsRules ? form : callout('The charter changed', 'Accept the updated charter to keep posting.',
+      button('Accept the charter', () => update(path() + (organization ? '/organizations' : '/join'),
+        { rulesVersion: room.rulesVersion, organization: state.organization }), { variant: 'primary', size: 'sm' }), { icon: 'scroll-text' })]
   }
 
   function members(room) {
+    const owner = room.viewer.role === 'owner'
     const people = [...(room.owner ? [{ wallet: room.owner, name: 'Collective owner', role: 'owner' }] : []), ...room.people]
-    return [section('Members'), people.map(member => card(member.name, labels[member.role] || 'Member',
-      node('div', { class: 'form' }, node('small', {}, short(member.wallet)), member.note && node('p', {}, member.note),
-        member.benefit && node('p', {}, member.benefit), room.viewer.staff && member.role !== 'owner' && actions(
-          room.viewer.role === 'owner' && room.market && member.kind === 'organization'
-            && button('Manage supplier access', () => enableSupplier(room.market, member.wallet)),
-          room.viewer.role === 'owner' && member.role !== 'organization' && button(member.role === 'moderator' ? 'Remove moderator role' : 'Make moderator',
-            () => decision(member, member.role === 'moderator' ? 'member' : 'moderator')),
-          (member.role !== 'moderator' || room.viewer.role === 'owner') && button('Remove access', () => decision(member, 'remove'), 'warn')))))]
+    return [section('Members', String(people.length)), rows(people.map(member => {
+      const manage = room.viewer.staff && member.role !== 'owner' ? [
+        owner && room.market && member.kind === 'organization' && { label: 'Manage supplier access', icon: 'store',
+          onSelect: () => enableSupplier(room.market, member.wallet) },
+        owner && member.role !== 'organization' && { label: member.role === 'moderator' ? 'Remove moderator role' : 'Make moderator', icon: 'shield',
+          onSelect: () => decision(member, member.role === 'moderator' ? 'member' : 'moderator') }
+      ].filter(Boolean) : []
+      const removable = room.viewer.staff && member.role !== 'owner' && (member.role !== 'moderator' || owner)
+      const items = [...manage, removable && manage.length > 0 && 'separator',
+        removable && { label: 'Remove access', icon: 'user-x', danger: true, onSelect: () => decision(member, 'remove') }].filter(Boolean)
+      return node('div', { class: 'row' }, person(member.name, member.wallet),
+        node('span', { class: 'row-main' }, node('strong', {}, member.name),
+          node('small', { title: [member.note, member.benefit].filter(Boolean).join('\n') || undefined },
+            [labels[member.role] || 'Member', short(member.wallet)].join(' · '))),
+        items.length > 0 && menu(items, { label: 'Actions for ' + member.name, size: 'sm' }))
+    }))]
   }
 
   function moderation(room) {
-    return [section('Membership and organization requests'),
-      room.requests.length ? room.requests.map(item => card(item.name, labels[item.kind === 'organization' ? 'organization' : 'member'] + ' · ' + item.status,
-        node('div', { class: 'form' }, node('small', {}, short(item.wallet)), item.note && node('p', {}, item.note),
-          item.benefit && node('p', {}, item.benefit), actions(button(item.status === 'removed' ? 'Restore access' : 'Approve', () => decision(item, 'approve'), 'primary'),
-            item.status === 'pending' && button('Decline', () => decision(item, 'decline')))))) : empty('There are no requests to review.'),
-      section('Active invitations'), button('Invite to collective', () => issue(room), 'primary'),
-      room.invites.length ? room.invites.map(invite => card(invite.label || (invite.audience === 'organization' ? 'Organization invitation' : 'Member invitation'),
-        (invite.audience === 'organization' ? 'Organization' : 'Personal member') + ' · '
-        + (invite.wallet ? short(invite.wallet) + ' · ' : '') + 'Expires ' + new Date(invite.expires).toLocaleDateString(),
-        button('Revoke invitation', () => update(path() + '/invites/' + invite._id + '/revoke', {}), 'warn')))
+    const kind = item => labels[item.kind === 'organization' ? 'organization' : 'member']
+    return [section('Requests'),
+      room.requests.length ? node('div', { class: 'stack-sm' }, room.requests.map(item => card(item.name,
+        [kind(item), item.status, short(item.wallet)].join(' · '),
+        [item.note && node('p', {}, item.note), item.benefit && node('p', {}, item.benefit),
+          actions(button(item.status === 'removed' ? 'Restore access' : 'Approve', () => decision(item, 'approve'), { variant: 'primary', size: 'sm' }),
+            item.status === 'pending' && button('Decline', () => decision(item, 'decline'), { variant: 'ghost', size: 'sm' }))])))
+        : empty('There are no requests to review.'),
+      section('Invitations', null, iconButton('Invite to collective', 'user-plus', () => issue(room), { size: 'sm' })),
+      room.invites.length ? rows(room.invites.map(invite => node('div', { class: 'row' }, lead(invite.audience, 'link', invite._id),
+        node('span', { class: 'row-main' },
+          node('strong', {}, invite.label || (invite.audience === 'organization' ? 'Organization invitation' : 'Member invitation')),
+          node('small', {}, [invite.wallet && short(invite.wallet), 'Expires ' + new Date(invite.expires).toLocaleDateString()].filter(Boolean).join(' · '))),
+        iconButton('Revoke invitation', 'trash-2', () => update(path() + '/invites/' + invite._id + '/revoke', {}), { size: 'sm' }))))
         : empty('Active links appear here after you create an invitation.')]
+  }
+
+  function back() {
+    return node('button', { class: 'back-link', type: 'button', onclick: () => void open(null) }, icon('chevron-left', { size: 16 }), 'All collectives')
   }
 
   function roomView(room) {
     const viewer = room.viewer
-    const pane = (id, label) => button(label, () => { state.pane = id; render(); return load() }, state.pane === id ? 'primary' : '')
-    const header = [button('‹ All collectives', () => open(null), 'source-link'), title(room.title, room.about),
-      viewer.organization && node('small', {}, 'Representing ' + viewer.organization.name),
-      actions(badge(room.visibility === 'private' ? 'Private' : 'Public'), badge(labels[room.joinPolicy]), viewer.role && badge(labels[viewer.role], 'green'))]
-    if (viewer.role) header.push(actions(pane('overview', 'Charter'), pane('conversation', 'Conversation'), pane('members', 'Members'),
-      viewer.staff && pane('moderation', 'Moderation')))
+    const area = areaFor(room.area).label
+    const joinAsPerson = async () => { if (await authenticate() && state.room?.viewer.canJoin) join(state.room, 'person') }
+    const applyAsOrganization = async () => { if (await authenticate() && state.room?.viewer.canApply) join(state.room, 'organization') }
+    const roundIsPrimary = !viewer.canJoin && !viewer.canApply && Boolean(room.market)
+    const primary = viewer.canJoin ? button(room.joinPolicy === 'approval' ? 'Request membership' : 'Join collective', joinAsPerson, 'primary wide')
+      : viewer.canApply ? button('Apply as an organization', applyAsOrganization, 'primary wide')
+        : room.market ? button('Open purchasing round', () => viewEscrow(room.market), 'primary wide')
+          : viewer.role === 'owner' ? button('Set up escrow', () => escrow(room), 'primary wide') : null
+    const leave = ((viewer.role && viewer.role !== 'owner') || viewer.status === 'pending') && {
+      label: viewer.role ? 'Leave collective' : 'Withdraw application', icon: 'log-out', danger: true,
+      onSelect: () => formDialog(viewer.role ? 'Leave this collective' : 'Withdraw this application',
+        [node('p', {}, 'A new invitation or approval may be required to return.')], viewer.role ? 'Leave collective' : 'Withdraw application',
+        async () => { await api(scoped(path() + '/leave'), { body: {} }); await open(null) })
+    }
+    const more = menu([
+      room.market && !roundIsPrimary && { label: 'Open purchasing round', icon: 'landmark', onSelect: () => viewEscrow(room.market) },
+      viewer.canJoin && viewer.canApply && { label: 'Apply as an organization', icon: 'store', onSelect: applyAsOrganization },
+      viewer.staff && { label: 'Invite to collective', icon: 'user-plus', onSelect: () => issue(room) },
+      viewer.role === 'owner' && { label: 'Edit charter and rules', icon: 'pencil', onSelect: () => settings(room) },
+      { label: 'Visit ' + area, icon: 'map', onSelect: () => visit(room.area) },
+      leave && 'separator', leave
+    ], { label: 'Collective actions' })
+    const pendingRequests = room.requests?.filter(item => item.status === 'pending').length
+    const header = [back(), title(room.title, room.about, more),
+      node('div', { class: 'btn-group -mt-2 mb-4' }, badge(room.visibility === 'private' ? 'Private' : 'Public'), badge(labels[room.joinPolicy]),
+        viewer.role && badge(labels[viewer.role], 'green'), viewer.organization && badge('As ' + viewer.organization.name, 'blue')),
+      viewer.status === 'pending' && callout('Application sent', 'Your application is awaiting a moderator’s decision.', null, { icon: 'clock' }),
+      ['declined', 'removed'].includes(viewer.status) && callout('Access closed', 'A moderator has closed access for this wallet.', null, { icon: 'lock' }),
+      primary && node('div', { class: 'mb-4' }, primary),
+      viewer.role && Tabs({ variant: 'underline', label: 'Collective sections', value: state.pane, class: 'mb-4', items: [
+        { value: 'overview', label: 'Charter' }, { value: 'conversation', label: 'Conversation' },
+        { value: 'members', label: 'Members', count: room.people.length + (room.owner ? 1 : 0) || null },
+        viewer.staff && { value: 'moderation', label: 'Moderation', count: pendingRequests || null }
+      ], onChange: pane => { state.pane = pane; render(); void load() } })]
     if (viewer.role && state.pane === 'conversation') return [...header, ...conversations(room)]
     if (viewer.role && state.pane === 'members') return [...header, ...members(room)]
     if (viewer.staff && state.pane === 'moderation') return [...header, ...moderation(room)]
-    return [...header, section('Charter', areaFor(room.area).label), node('p', { class: 'community-charter' }, room.rules),
-      button('Visit ' + areaFor(room.area).label, () => visit(room.area), 'source-link'),
-      welcomeCard(room),
+    const organizations = room.people.filter(member => member.kind === 'organization')
+    return [...header, section('Charter', area), node('p', { class: 'charter' }, room.rules),
+      ...welcomeList(room),
       viewer.role === 'organization' && room.visibility === 'public' && viewer.acceptsRules &&
-        card('Public storefront', viewer.storefront ? 'Your storefront is visible in ' + areaFor(room.area).label + '.'
+        card('Public storefront', viewer.storefront ? 'Your storefront is visible in ' + area + '.'
           : 'Publish a storefront on an available plot in this collective’s district.',
-        button(viewer.storefront ? 'Remove storefront from map' : 'Publish storefront',
-          () => update(path() + '/storefront', { publish: !viewer.storefront }), viewer.storefront ? '' : 'primary')),
-      room.market && button('Open purchasing round', () => viewEscrow(room.market), 'primary wide'),
-      viewer.role === 'owner' && !room.market && button('Set up escrow', () => escrow(room), 'wide'),
-      viewer.staff && actions(button('Invite to collective', () => issue(room)), viewer.role === 'owner' && button('Edit rules', () => settings(room))),
-      (viewer.role && viewer.role !== 'owner' || viewer.status === 'pending') && button(viewer.role ? 'Leave collective' : 'Withdraw application', () =>
-        formDialog(viewer.role ? 'Leave this collective' : 'Withdraw this application',
-          [node('p', {}, 'A new invitation or approval may be required to return.')], viewer.role ? 'Leave collective' : 'Withdraw application',
-          async () => { await api(scoped(path() + '/leave'), { body: {} }); await open(null) }), 'source-link'),
-      viewer.status === 'pending' && empty('Your application is awaiting a moderator’s decision.'),
-      ['declined', 'removed'].includes(viewer.status) && empty('A moderator has closed access for this wallet.'),
-      viewer.canJoin && button(room.joinPolicy === 'approval' ? 'Request membership' : 'Join collective', async () => {
-        if (await authenticate() && state.room?.viewer.canJoin) join(state.room, 'person')
-      }, 'primary wide'),
-      viewer.canApply && button('Apply as an organization', async () => {
-        if (await authenticate() && state.room?.viewer.canApply) join(state.room, 'organization')
-      }, 'wide'),
-      room.people.some(member => member.kind === 'organization') && section('Approved organizations'),
-      ...room.people.filter(member => member.kind === 'organization').map(member => card(member.name, member.note,
-        node('small', {}, member.benefit)))]
+        button(viewer.storefront ? 'Remove from map' : 'Publish storefront',
+          () => update(path() + '/storefront', { publish: !viewer.storefront }), { variant: viewer.storefront ? 'outline' : 'primary', size: 'sm' })),
+      organizations.length > 0 && section('Approved organizations'),
+      organizations.length > 0 && rows(organizations.map(member => node('div', { class: 'row' }, lead(member.name, 'store', member.wallet),
+        node('span', { class: 'row-main' }, node('strong', {}, member.name), node('small', { class: 'wrap' }, member.benefit || member.note)))))]
   }
 
   function view() {
     if (state.id) {
-      if (state.loading) return [title('Collective'), empty('Opening collective…')]
+      if (state.loading) return [back(), node('div', { class: 'empty' }, node('span', { class: 'shimmer' }, 'Opening collective…'))]
       if (state.room) return roomView(state.room)
-      return [title('Collective'), empty(state.error || 'This collective is unavailable.'),
-        (state.access || !state.session) && button(state.access ? 'Sign in to open invitation' : 'Sign in with wallet', authenticate, 'primary'),
-        button('Browse collectives', () => open(null))]
+      return [back(), title('Collective'), callout('This collective is unavailable', state.error || 'It may be private or no longer listed.',
+        (state.access || !state.session) && button(state.access ? 'Sign in to open invitation' : 'Sign in with wallet', authenticate,
+          { variant: 'primary', size: 'sm' }), { icon: 'lock' })]
     }
-    const directoryRows = rooms => rooms.length ? node('div', { class: 'rows' }, rooms.map(room =>
-      row(room.title, [areaFor(room.area).label, room.membership === 'pending' ? 'Pending' : labels[room.joinPolicy]].join(' · '),
-        room.visibility === 'private' ? 'Private' : '↗', () => open(room.id)))) : empty('Your collectives will appear here.')
     const directory = state.directory ?? { public: [], joined: [] }
-    return [title('Collectives', 'Join a collective to discuss terms, invite neighbors and work with suppliers.'),
-      actions(button('Create a collective', async () => { if (await authenticate()) settings() }, 'primary'),
-        !state.session && button('Sign in with wallet', authenticate)),
-      directory.joined.length > 0 && section('Your collectives'), directory.joined.length > 0 && directoryRows(directory.joined),
-      section('Public collectives'), directoryRows(directory.public)]
+    const roomRow = room => {
+      const element = row(room.title, [areaFor(room.area).label, room.membership === 'pending' ? 'Pending' : labels[room.joinPolicy]].join(' · '),
+        room.visibility === 'private' ? badge('Private') : null, () => open(room.id), lead(room.title, 'users', room.id))
+      element.dataset.search = [room.title, room.about, areaFor(room.area).label].join(' ').toLowerCase()
+      return element
+    }
+    const publicRows = directory.public.length ? rows(directory.public.map(roomRow)) : empty('No public collectives yet. Start the first one.')
+    const noMatch = node('p', { class: 'empty', hidden: true }, 'No collectives match your search.')
+    function filter(query) {
+      state.query = query
+      const needle = query.trim().toLowerCase()
+      let shown = 0
+      for (const item of publicRows.querySelectorAll?.('[data-search]') ?? []) {
+        item.hidden = Boolean(needle) && !item.dataset.search.includes(needle)
+        if (!item.hidden) shown++
+      }
+      noMatch.hidden = !needle || shown > 0
+    }
+    const search = directory.public.length > 4 && node('label', { class: 'search-field mb-3' }, icon('search', { size: 15 }),
+      node('input', { type: 'search', placeholder: 'Search collectives', 'aria-label': 'Search collectives', value: state.query ?? '',
+        oninput: event => filter(event.target.value) }))
+    if (state.query) filter(state.query)
+    return [title('Collectives', 'Bargain together with neighbors and suppliers.',
+      iconButton('Create a collective', 'plus', async () => { if (await authenticate()) settings() })),
+    !state.session && callout('Sign in to see your collectives', 'Your wallet signs a message to prove it is yours. It costs nothing.',
+      button('Sign in with wallet', authenticate, { variant: 'outline', size: 'sm' }), { icon: 'wallet' }),
+    directory.joined.length > 0 && section('Your collectives', String(directory.joined.length)),
+    directory.joined.length > 0 && rows(directory.joined.map(roomRow)),
+    section('Public collectives', directory.public.length ? String(directory.public.length) : null), search, publicRows, noMatch]
   }
 
   function sessionChanged(wallet) {

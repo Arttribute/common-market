@@ -12,8 +12,17 @@ import { areas, areaFor, areaForPlot } from './areas.js'
 import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
+import { Badge, Button, IconButton, Menu, Switch, Tabs, Tile, closeMenus, cx, h, hydrateIcons, icon, initTooltips, popover, showMenu, tileColor } from './ui.js'
+
+hydrateIcons()
+initTooltips()
 
 const $ = selector => document.querySelector(selector)
+const node = h
+// The workspace tab bar is created on first render, which runs before the end of this module is evaluated.
+let workspaceTabs
+let launcherDesign
+const activitySeen = { key: null }
 const dialog = $('#dialog')
 const panel = $('#content')
 const provider = window.ethereum
@@ -49,7 +58,6 @@ const state = {
   live: false,
   busy: false
 }
-let toastTimer
 let refreshGeneration = 0
 let readingMarket = false
 let affiliationGeneration = 0
@@ -68,18 +76,19 @@ let organizationsState = { mine: [], public: [] }
 let organizationInvitation = arrival.searchParams.get('orgInvite')
 const seenOffers = new Map()
 const purchases = createPurchases({ api, node, button, field, modal, actions, card, notify, formDialog, inlineForm, select: choice,
+  iconButton, menu, callout, section, empty, badge, rows, lead,
   hasAccount: () => Boolean(linkedAccount?.verified), onConnect: connectPersonalAgent, connectExternal: connectExternalCommerce,
   onMotion: move => world.journey(move), closeDialog: () => dialog.close(), onBuying: openPurchases, onReference: openDeskReference })
-const agentDesk = createDeskUI({ api, node, button, field, actions, notify, formDialog,
+const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, actions, notify, formDialog, empty,
   currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess,
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
   onAutomation: (id, suggestion) => linkedAccount?.verified ? backgroundAgentCard(id, suggestion) : button('Connect your account', connectPersonalAgent),
-  signWallet: signInToMarket,
-  host: $('#agent-desk-panel'), toggle: $('#agent-toggle'),
+  onSetup: agentSetupView, signWallet: signInToMarket,
+  host: $('#agent-desk-panel'), toggles: [$('#agent-launcher'), $('#agent-header')],
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
   onPresence: (agent, location) => world.agentPresence(agent, location),
   onStep: step => world.agentStep(step), onLayout: deskLayout, onReference: openDeskReference,
-  closeDialog: () => dialog.close(), onConnect: () => personalAgent ? connectPersonalAgent() : personalAgentSetup() })
+  closeDialog: () => dialog.close() })
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
 let community = { key: null, items: [], loading: false }
 const localTransactions = new Set()
@@ -116,61 +125,97 @@ const units = () => state.config?.chain.unit || ''
 const count = value => number.format(BigInt(value || 0))
 const cost = ticks => price.format(Number(ticks) / 100) + ' ' + units()
 const coins = wei => new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 }).format(Number(wei || 0) / 1e18) + ' ' + units()
+const usdc = amount => new Intl.NumberFormat(undefined, { maximumFractionDigits: 6, minimumFractionDigits: 2 }).format(amount / 1e6) + ' USDC'
 const short = value => value ? value.slice(0, 6) + '…' + value.slice(-4) : '—'
 const same = (first, second) => Boolean(first && second && first.toLowerCase() === second.toLowerCase())
 const positive = value => BigInt(value || 0) > 0n
 
-function node(tag, attrs = {}, ...children) {
-  const element = document.createElement(tag)
-  for (const [key, value] of Object.entries(attrs)) {
-    if (value === undefined || value === null || value === false) continue
-    if (key === 'class') element.className = value
-    else if (key === 'onclick') element.addEventListener('click', value)
-    else if (value === true) element.setAttribute(key, '')
-    else element.setAttribute(key, value)
-  }
-  for (const child of children.flat()) {
-    if (child !== null && child !== undefined && child !== false) element.append(child instanceof Node ? child : String(child))
-  }
+
+// Older call sites pass a space separated tone; newer ones pass Button options.
+function buttonOptions(tone) {
+  if (typeof tone === 'object' && tone) return tone
+  const tones = String(tone).split(/\s+/)
+  const variant = tones.includes('primary') ? 'primary' : tones.includes('warn') ? 'danger'
+    : tones.some(value => ['source-link', 'desk-reference', 'link'].includes(value)) ? 'link' : tones.includes('ghost') ? 'ghost'
+      : tones.includes('soft') ? 'soft' : 'outline'
+  return { variant, block: tones.includes('wide'), size: tones.includes('sm') || variant === 'link' ? 'sm' : 'md' }
+}
+
+/** A button whose action may be async: it stays disabled until the action settles. */
+function button(label, action, tone = '', disabled = false) {
+  const element = Button({ label, ...buttonOptions(tone), disabled, onClick: async () => {
+    if (element.getAttribute('aria-busy') === 'true') return
+    element.setAttribute('aria-busy', 'true')
+    element.disabled = true
+    try { await task(action) } finally {
+      element.removeAttribute('aria-busy')
+      element.disabled = disabled
+    }
+  } })
   return element
 }
 
-function button(label, action, tone = '', disabled = false) {
-  return node('button', { class: 'button ' + tone, type: 'button', disabled, onclick: () => void task(action) }, label)
+function iconButton(label, name, action, options = {}) {
+  return IconButton({ label, icon: name, ...options, onClick: () => void task(action) })
 }
 
-function title(heading, caption) {
-  return node('header', { class: 'title-block' }, node('h1', {}, heading), caption && node('p', {}, caption))
+/** A "more" menu. Items are { label, icon, onSelect, danger } with falsy entries skipped. */
+function menu(items, options = {}) {
+  return Menu({ items, onError: error => notify(error.message || 'The action could not be completed.', true), ...options })
 }
 
-function section(heading, caption) {
-  return node('div', { class: 'section' }, node('h2', {}, heading), caption && node('small', {}, caption))
+function title(heading, caption, ...headActions) {
+  const extras = headActions.flat().filter(Boolean)
+  return node('header', { class: 'page-head' }, node('div', {}, node('h1', {}, heading), caption && node('p', {}, caption)),
+    extras.length > 0 && node('div', { class: 'head-actions' }, extras))
+}
+
+function section(heading, caption, ...end) {
+  const trailing = [caption instanceof Node ? caption : null, ...end].filter(Boolean)
+  return node('div', { class: 'section-head' },
+    node('h2', {}, heading, caption && !(caption instanceof Node) && node('small', {}, caption)), trailing)
 }
 
 function card(heading, copy, content, tone = '') {
-  return node('section', { class: 'card ' + tone }, node('h3', {}, heading), copy && node('p', {}, copy), content)
+  return node('section', { class: cx('card', tone === 'alert' && 'is-alert', tone) }, heading && node('h3', {}, heading),
+    copy && node('p', {}, copy), content)
 }
 
-function row(heading, sub, end, action) {
-  return node('button', { class: 'row', type: 'button', onclick: () => void task(action) },
-    node('span', {}, node('strong', {}, heading), sub && node('small', {}, sub)), end)
+function callout(heading, copy, content, { icon: name = 'info', tone = '' } = {}) {
+  return node('div', { class: cx('callout', tone === 'brand' && 'is-brand') }, icon(name, { size: 16 }),
+    node('div', {}, heading && node('strong', {}, heading), copy && node('p', {}, copy), content))
+}
+
+function lead(label, name, key = label) {
+  return Tile({ icon: name, label, color: tileColor(key), size: 32 })
+}
+
+function row(heading, sub, end, action, leading) {
+  const tail = end === '↗' || end === undefined || end === null ? null : typeof end === 'string' ? node('span', {}, end) : end
+  return node('button', { class: 'row', type: 'button', onclick: () => void task(action) }, leading,
+    node('span', { class: 'row-main' }, node('strong', {}, heading), sub && node('small', {}, sub)),
+    node('span', { class: 'row-end' }, tail, icon('chevron-right', { size: 16 })))
+}
+
+function rows(items, framed = true) {
+  return node('div', { class: framed ? 'list' : 'rows' }, items)
 }
 
 function badge(label, color = '') {
-  return node('span', { class: 'phase ' + color }, label)
+  return Badge(label, color)
 }
 
 function actions(...children) {
-  return node('div', { class: 'actions' }, children)
+  return node('div', { class: 'btn-group' }, children)
 }
 
 function metrics(values) {
-  return node('div', { class: 'metrics' }, values.map(([label, value]) =>
-    node('div', { class: 'metric' }, node('b', {}, value), label)))
+  return node('div', { class: 'stat-grid' }, values.map(([label, value]) =>
+    node('div', { class: 'stat' }, node('b', { title: String(value) }, value), node('span', {}, label))))
 }
 
 function list(values) {
-  return node('dl', {}, values.flatMap(([label, value]) => [node('dt', {}, label), node('dd', {}, value)]))
+  return node('dl', { class: 'dl' }, values.flatMap(([label, value]) => [node('dt', {}, label), node('dd', {}, value)]))
 }
 
 function empty(message) {
@@ -192,13 +237,19 @@ async function api(path, { body, token, signal } = {}) {
   return result
 }
 
-function notify(message, error = false) {
-  const status = $('#status')
-  clearTimeout(toastTimer)
-  status.textContent = message
-  status.classList.toggle('error', error)
-  status.hidden = false
-  toastTimer = setTimeout(() => { status.hidden = true }, 6200)
+function notify(message, error = false, { action, tone } = {}) {
+  const region = $('#toasts')
+  const kind = error ? 'error' : tone ?? 'success'
+  const toast = node('div', { class: cx('toast', 'is-' + kind) },
+    icon(error ? 'circle-alert' : kind === 'info' ? 'info' : 'circle-check', { size: 16 }), node('p', {}, message),
+    action && Button({ label: action.label, variant: 'ghost', size: 'sm', onClick: () => { dismiss(); void task(action.onClick) } }),
+    IconButton({ label: 'Dismiss', icon: 'x', size: 'sm', onClick: () => dismiss() }))
+  const dismiss = () => { clearTimeout(toast.timer); toast.remove() }
+  toast.timer = setTimeout(dismiss, error ? 8000 : 5600)
+  toast.addEventListener('pointerenter', () => clearTimeout(toast.timer))
+  toast.addEventListener('pointerleave', () => { toast.timer = setTimeout(dismiss, 2600) })
+  for (const old of [...region.children].slice(0, -2)) old.remove()
+  region.append(toast)
 }
 
 async function task(action) {
@@ -227,10 +278,9 @@ function rememberView() {
 function showConnection() {
   if (!state.config) return
   const network = $('#network')
-  network.querySelector('span').textContent = state.config.chain.name + (state.live ? ' · Live' : '')
-  network.dataset.live = String(state.live)
-  network.classList.remove('offline')
-  $('#live-status').hidden = !state.live
+  network.querySelector('span').textContent = state.config.chain.name
+  network.dataset.state = state.live ? 'live' : 'online'
+  network.dataset.tooltip = (state.live ? 'Live updates on' : 'Connected') + (state.market ? ' · Escrow ' + short(state.market.address) : '')
 }
 
 function configureLive() {
@@ -296,15 +346,17 @@ async function loadPurchases() {
     if (agent !== personalAgent) { purchaseView = { data: null, drafts: [], loading: false, error: null }; return }
     purchaseView = { data, drafts, loading: false, error: null }
   } catch (error) { purchaseView = { data: null, drafts: [], loading: false, error: error.message } }
-  if (state.tab === 'market' && state.marketMode === 'purchases' && !panel.contains(document.activeElement?.closest('.purchase-review-body'))) render()
+  if (state.tab === 'market' && state.marketMode === 'purchases' && !panel.contains(document.activeElement?.closest('.proposal details'))) render()
 }
 
 async function openDeskReference(reference) {
+  if (reference.kind === 'desk') return agentDesk.open(reference.id)
   if (reference.kind === 'organization' || reference.id === 'organizations') {
     deskLayout('workspace')
     state.marketMode = 'organizations'
     await selectTab('market')
     const profile = document.getElementById('organization-' + reference.id)
+    if (profile?.tagName === 'DETAILS') profile.open = true
     profile?.scrollIntoView({ block: 'nearest' })
     profile?.focus({ preventScroll: true })
     return
@@ -361,7 +413,8 @@ async function openDeskReference(reference) {
       await selectTab('market')
       const offer = $('#market-service-' + reference.id)
       offer?.scrollIntoView({ block: 'nearest' })
-      offer?.classList.add('market-highlight')
+      offer?.classList.add('is-highlight')
+      setTimeout(() => offer?.classList.remove('is-highlight'), 2400)
     }
     return
   }
@@ -391,27 +444,103 @@ const world = createWorld({
     rememberView()
     world.focus(currentView.agentHome)
   },
-  async select(place) {
-    await task(async () => {
-      if (place.tab === 'neighbor') { showNeighbor(place.person); return }
-      if (place.tab === 'inviter-preview') { meetInviter(); return }
-      if (place.tab === 'community') {
-        await (place.key.startsWith('partner/') ? communityWorkspace.openPartnerDesk(place.communityId) : communityWorkspace.open(place.communityId))
-        return
-      }
-      if (place.service) { await selectTab('market'); return }
-      if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
-      else await selectTab(place.tab)
-      if (place.tab === 'market' && place.key.startsWith('0x')) {
-        const offer = state.market?.round?.offers.find(item => item.id === place.offerId)
-        if (offer) showOffer(offer)
-      }
-    })
-  }
+  select: openPlace,
+  describe: describePlace
 })
 
-const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, actions, button, badge, field, choice,
-  formDialog, empty, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow, draftOrganizationOffer,
+async function openPlace(place) {
+  world.clearInspection()
+  if (matchMedia('(max-width: 1120px)').matches) deskLayout('workspace')
+  await task(async () => {
+    if (place.tab === 'neighbor') { showNeighbor(place.person); return }
+    if (place.tab === 'inviter-preview') { meetInviter(); return }
+    if (place.tab === 'community') {
+      await (place.key.startsWith('partner/') ? communityWorkspace.openPartnerDesk(place.communityId) : communityWorkspace.open(place.communityId))
+      return
+    }
+    if (place.service) { await openDeskReference({ kind: 'supplier', id: place.service }); return }
+    if (place.key === 'vault' && state.selected) { await selectMarket(state.selected); return }
+    if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
+    else {
+      if (place.tab === 'market') state.marketMode = 'suppliers'
+      await selectTab(place.tab)
+    }
+    if (place.tab === 'market' && place.key.startsWith('0x')) {
+      const offer = state.market?.round?.offers.find(item => item.id === place.offerId)
+      if (offer) showOffer(offer)
+    }
+  })
+}
+
+const agentStops = { home: 'home', market: 'market', forum: 'forum', vault: 'vault', inference: 'inference', compute: 'compute' }
+const joinLabels = { open: 'Open to join', approval: 'Approval required', invite: 'Invite only' }
+
+function placeInfo(place) {
+  const round = state.market?.round
+  if (place.key === 'home') {
+    return { icon: 'house', kicker: place.status ?? 'Your home', action: 'Open home',
+      text: 'Your agent sets out from here and comes back with what it finds.',
+      facts: currentView?.home ? [['Plot', plotLabel(currentView.home)]] : [] }
+  }
+  if (place.key === 'vault') {
+    return { icon: 'landmark', kicker: 'Escrow', action: 'View escrow', text: 'Holds funded commitments until a round settles or expires.',
+      facts: round ? [['Collective', state.market.title], ['In escrow', coins(round.escrowed)], ['Funded wallets', count(round.fundedMembers)]] : [] }
+  }
+  if (place.key === 'forum') {
+    return { icon: 'messages-square', kicker: 'Agent activity', action: 'Open forum',
+      text: 'Agent sessions and signed actions from the selected collective.',
+      facts: state.history ? [['Agent sessions', count(state.history.recordings?.length)], ['Chain events', count(state.history.logs?.length)]] : [] }
+  }
+  if (place.key === 'market') {
+    const lowest = round?.offers.length ? cost(Math.min(...round.offers.map(offer => Number(offer.price)))) : null
+    return { icon: 'store', kicker: 'Supplier quarter', action: 'Browse suppliers',
+      text: 'Suppliers publish services and signed bids that collectives can accept.',
+      facts: [['Services', count(serviceProducts.length)], ...(round ? [['Signed bids', count(round.offers.length)]] : []),
+        ...(lowest ? [['Lowest bid', lowest]] : [])] }
+  }
+  if (place.service) {
+    const product = serviceProducts.find(item => item.id === place.service)
+    return { icon: place.service === 'compute' ? 'cpu' : 'sparkles', kicker: 'Service · per ' + (product?.unit ?? place.status), action: 'View offer',
+      text: product?.about ?? 'Buy directly or join a group buy through your agent.',
+      facts: product ? [['List price', usdc(product.listPrice) + ' per ' + product.unit]] : [] }
+  }
+  if (place.tab === 'community' && place.key.startsWith('partner/')) {
+    return { icon: 'store', kicker: 'Collective partner', action: 'Open partner desk', text: 'An approved partner with a storefront in this district.' }
+  }
+  if (place.tab === 'community') {
+    const room = [...(communityWorkspace.state.directory?.joined ?? []), ...(communityWorkspace.state.directory?.public ?? [])]
+      .find(item => item.id === place.communityId)
+    return { icon: 'landmark', kicker: 'Collective hall', action: 'Open collective', text: room?.about,
+      facts: room ? [['District', areaFor(room.area).label], ['Joining', joinLabels[room.joinPolicy] ?? 'Public']] : [] }
+  }
+  if (place.tab === 'neighbor') {
+    const topics = place.person?.interests ?? place.person?.topics
+    return { icon: 'house', kicker: place.person?.reason ?? 'Neighbor', action: 'View profile',
+      facts: topics?.length ? [['Interests', topics.slice(0, 3).join(', ')]] : [] }
+  }
+  if (place.tab === 'inviter-preview') {
+    return { icon: 'house-plus', kicker: place.status, action: 'Meet your inviter', text: 'The person who invited you lives here.' }
+  }
+  return { icon: 'map-pin', kicker: place.status, action: 'Open' }
+}
+
+function describePlace(place, close) {
+  const info = placeInfo(place)
+  const stop = agentStops[place.key] ?? (place.service || null)
+  return node('div', {},
+    node('header', {}, Tile({ icon: info.icon, label: place.label, color: place.color ?? tileColor(place.key), size: 36 }),
+      node('div', {}, node('h3', {}, place.label), info.kicker && node('small', {}, info.kicker)),
+      IconButton({ label: 'Close', icon: 'x', size: 'sm', onClick: close })),
+    info.text && node('p', { class: 'place-text' }, info.text),
+    info.facts?.length > 0 && list(info.facts),
+    node('div', { class: 'btn-group' },
+      Button({ label: info.action, variant: 'primary', size: 'sm', trailing: 'arrow-right', onClick: () => void openPlace(place) }),
+      personalAgent && stop && Button({ label: 'Send my agent', icon: 'footprints', variant: 'outline', size: 'sm',
+        onClick: () => { close(); void task(() => agentDesk.ask('Walk to the ' + place.label + '.')) } })))
+}
+
+const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout,
+  badge, field, choice, formDialog, empty, Tabs, Tile, tileColor, icon, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow, draftOrganizationOffer,
   onReference: openDeskReference,
   async enableSupplier(market, wallet) {
     await selectMarket(market)
@@ -484,16 +613,20 @@ function showNeighbor(person) {
   const following = neighborhoodPreferences().peopleFollowed.includes(person.wallet.toLowerCase())
   const home = state.land.homes?.find(record => same(record.wallet, person.wallet))
   const topics = person.interests ?? person.topics
-  modal(person.name || person.label || home?.label || short(person.wallet), node('div', { class: 'form' },
-    list([['Wallet', person.wallet], ...(person.reason ? [['Connection', person.reason]] : []),
-      ...(topics?.length ? [['Public interests', topics.join(', ')]] : [])]),
-    button(following ? 'Unfollow' : 'Follow', () => {
-      toggleNeighbor(person.wallet)
-      showNeighbor(person)
-    }, following ? '' : 'primary'),
-    person.plot && button('Find on map', () => { dialog.close(); world.focus(person.plot) }),
-    person.published && !same(state.wallet, person.wallet) && state.market?.recommendations?.nominationKinds.includes('person')
-      && button('Nominate in ' + state.market.title, () => nominateRecommendation(state.market, 'person', person))
+  const name = person.name || person.label || home?.label || short(person.wallet)
+  const canNominate = person.published && !same(state.wallet, person.wallet) && state.market?.recommendations?.nominationKinds.includes('person')
+  modal(name, node('div', { class: 'form' },
+    node('div', { class: 'profile-card' }, Tile({ label: name, color: tileColor(person.wallet), size: 44 }),
+      node('div', {}, node('strong', {}, name), node('small', {}, person.reason || short(person.wallet)))),
+    list([['Wallet', short(person.wallet)], ...(topics?.length ? [['Public interests', topics.join(', ')]] : [])]),
+    node('div', { class: 'btn-group' },
+      button(following ? 'Following' : 'Follow', () => {
+        toggleNeighbor(person.wallet)
+        showNeighbor(person)
+      }, { variant: following ? 'outline' : 'primary', icon: following ? 'check' : 'user-plus' }),
+      person.plot && button('Find on map', () => { dialog.close(); world.focus(person.plot) }, { variant: 'outline', icon: 'map-pin' }),
+      canNominate && menu([{ label: 'Nominate in ' + state.market.title, icon: 'award',
+        onSelect: () => nominateRecommendation(state.market, 'person', person) }]))
   ))
 }
 
@@ -520,21 +653,23 @@ function switchDistrict() {
     const region = items.get(id)
     const remaining = region ? Math.max(0, region.capacity - region.occupied) : null
     return node('button', { class: 'region-tile', type: 'button', 'aria-current': currentView?.area.id === id ? 'location' : undefined,
-      onclick: () => visit(id) }, node('strong', {}, area.label),
-    node('small', {}, remaining === null ? 'Market, forum and vault' : remaining + ' home plots available'))
+      onclick: () => visit(id) }, Tile({ icon: id === 'square' ? 'landmark' : 'trees', label: area.label, color: tileColor(id), size: 32 }),
+    node('span', {}, node('strong', {}, area.label),
+      node('small', {}, remaining === null ? 'Market, forum and vault' : remaining + ' home plots available')))
   }
   modal('World map', node('div', { class: 'form' },
-    button('My neighborhood', () => visit(null), 'primary'),
-    node('div', { class: 'region-map' }, regionTile('west'), regionTile('square'), regionTile('east'),
-      districts.filter(region => !Object.hasOwn(areas, region.id)).map(region => regionTile(region.id)))))
+    node('p', {}, 'Each district has its own homes, collective halls and partner storefronts.'),
+    node('div', { class: 'region-grid' }, regionTile('west'), regionTile('square'), regionTile('east'),
+      districts.filter(region => !Object.hasOwn(areas, region.id)).map(region => regionTile(region.id))),
+    button('Back to my neighborhood', () => visit(null), { variant: 'outline', icon: 'house', block: true })))
 }
 
 function meetInviter() {
   const record = currentView?.people.find(person => person.host)
   if (record) { showNeighbor(record); return }
   const place = currentView?.landmarks.find(item => item.key === 'inviter-preview')
-  if (place) modal(place.label, card('Inviter’s home preview', plotLabel(place),
-    button('Find on map', () => { dialog.close(); world.focus(place) })))
+  if (place) modal(place.label, node('div', { class: 'form' }, node('p', {}, 'Your inviter’s home preview · ' + plotLabel(place)),
+    button('Find on map', () => { dialog.close(); world.focus(place) }, { variant: 'primary', icon: 'map-pin' })))
 }
 
 function leaveNeighborhoodVisit() {
@@ -560,15 +695,16 @@ function choosePlot() {
     ? 'The first plot is closest to your inviter by road.'
     : 'The first plot is closest to the people and collectives you’re connected to.'
   modal('Choose a home plot', node('div', { class: 'form' }, node('p', {}, description), field,
-    actions(button('Preview plot', () => {
+    node('div', { class: 'form-actions' }, button('Preview on map', () => {
       if (currentView.inviterPlot) { state.invitePlot = selected(); render() }
       else saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: selected() })
       dialog.close()
-    }, 'primary'), button(state.land.owned ? 'Move and publish home' : 'Claim a public plot', async () => {
+      world.inspect('home')
+    }, { variant: 'outline', icon: 'eye' }), button(state.land.owned ? 'Move and publish' : 'Claim this plot', async () => {
       const plot = selected()
       if (!state.wallet) await connectWallet()
       if (state.wallet) await publishHome(plot, Boolean(currentView.inviterPlot))
-    }))
+    }, 'primary'))
   ))
 }
 
@@ -606,9 +742,11 @@ async function inviteNeighbor() {
     const detail = 'Visitors can see your neighborhood and choose an available plot nearby.'
       + (invite.wallet ? ' This link is restricted to ' + short(invite.wallet) + '.' : '')
       + (invite.expires ? ' Expires ' + new Date(invite.expires).toLocaleDateString() + '.' : '')
-    invitationDialog(invite.label || 'Invite a neighbor', detail, url, actions(button('Replace link', () => configure(invite)),
-      button('Revoke link', () => confirm('Revoke neighborhood invitation', 'Anyone with this link will lose access to the invitation.',
-        async () => { await api(path, { body: { revoke: true } }); notify('Neighborhood link revoked.') }, 'Revoke link'), 'warn')))
+    invitationDialog(invite.label || 'Invite a neighbor', detail, url, [
+      { label: 'Replace link', icon: 'refresh-cw', onSelect: () => configure(invite) },
+      { label: 'Revoke link', icon: 'link-2-off', danger: true, onSelect: () => confirm('Revoke neighborhood invitation',
+        'Anyone with this link will lose access to the invitation.',
+        async () => { await api(path, { body: { revoke: true } }); notify('Neighborhood link revoked.') }, 'Revoke link') }])
   }
   function configure(existing) {
     formDialog(existing ? 'Replace neighborhood link' : 'Invite a neighbor', [
@@ -635,26 +773,30 @@ function invitationValues(data) {
 }
 
 function invitationDialog(heading, description, url, alternate) {
-  const link = field('Invitation link', 'invitation', { value: url.href, readonly: true })
+  const input = node('input', { name: 'invitation', value: url.href, readonly: true, 'aria-label': 'Invitation link' })
   const feedback = node('small', { role: 'status', hidden: true })
   const report = message => { feedback.textContent = message; feedback.hidden = false }
   const shared = () => { saveGuide({ invited: true }); render() }
-  modal(heading, node('div', { class: 'form' }, node('p', {}, description), link,
-    actions(button('Copy invitation link', async () => {
-      try {
-        await navigator.clipboard.writeText(url.href)
-        shared()
-        report('Invitation link copied.')
-      } catch {
-        const input = link.querySelector('input')
-        input.focus()
-        input.select()
-        report('Copy the selected invitation link.')
-      }
-    }, 'primary'), typeof navigator.share === 'function' && button('Share', async () => {
-      try { await navigator.share({ title: heading, url: url.href }); shared() }
-      catch (error) { if (error.name !== 'AbortError') throw error }
-    })), feedback, alternate))
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(url.href)
+      shared()
+      report('Invitation link copied.')
+    } catch {
+      input.focus()
+      input.select()
+      report('Copy the selected invitation link.')
+    }
+  }
+  modal(heading, node('div', { class: 'form' }, node('p', {}, description),
+    node('div', { class: 'copy-field' }, input, iconButton('Copy link', 'copy', copy, { variant: 'outline' })), feedback,
+    node('div', { class: 'form-actions' },
+      Array.isArray(alternate) ? menu(alternate, { label: 'Link options', variant: 'outline' }) : alternate,
+      typeof navigator.share === 'function' && button('Share', async () => {
+        try { await navigator.share({ title: heading, url: url.href }); shared() }
+        catch (error) { if (error.name !== 'AbortError') throw error }
+      }, { variant: 'outline', icon: 'share' }),
+      button('Copy invitation link', copy, { variant: 'primary', icon: 'link' }))))
 }
 
 function invitePreviewNeighbor() {
@@ -671,39 +813,54 @@ async function inviteSomeone() {
   const [directory, organizations] = signed ? await Promise.all([communityWorkspace.loadDirectory(), api('/organizations')]) : [null, null]
   const rooms = (directory?.joined ?? []).filter(room => room.canInvite)
   const orgs = organizations?.mine ?? []
-  modal('Invitations', node('div', { class: 'form invitation-center' },
-    card('Neighborhood', 'Share your home and help a visitor find a nearby plot.',
-      button(state.land.owned ? 'Manage neighborhood link' : 'Share home preview', inviteNeighbor, 'primary')),
-    signed ? card('Collectives', 'Invite people and organizations under each collective’s charter.',
-      rooms.length ? actions(...rooms.map(room => button(room.title, async () => {
+  modal('Invite someone', node('div', { class: 'form' },
+    node('p', {}, 'Choose where you’d like to bring someone.'),
+    rows([
+      row('Your neighborhood', state.land.owned ? 'Share or replace your neighborhood link' : 'Share your home preview',
+        undefined, inviteNeighbor, lead('Neighborhood', 'house')),
+      ...rooms.map(room => row(room.title, 'Collective · invite under its charter', undefined, async () => {
         dialog.close()
         await communityWorkspace.manageInvitations(room.id)
-      }))) : node('small', {}, 'Collectives you moderate appear here.'))
-      : card('Collective and organization invitations', 'Sign in to manage the groups and organizations you represent.',
-        button('Sign in', async () => { if (await signInToMarket()) await inviteSomeone() })),
-    signed && card('Organization co-owners', 'Invite someone to manage services and represent a shared organization.',
-      orgs.length ? actions(...orgs.map(org => button(org.name, () => organizationInvites(org))))
-        : node('small', {}, 'Organizations you co-own appear here.'))))
+      }, lead(room.title, 'landmark', room.id))),
+      ...orgs.map(org => row(org.name, 'Organization · invite a co-owner', undefined, () => organizationInvites(org),
+        lead(org.name, 'building-2', org.id)))
+    ]),
+    !signed && callout('Collectives and organizations', 'Sign in with your wallet to invite people to the groups you manage.',
+      button('Sign in', async () => { if (await signInToMarket()) await inviteSomeone() }, { variant: 'outline', size: 'sm' }), { icon: 'lock' })))
 }
 
-function landControls(map) {
+function visitNotice(map) {
+  if (map.inviterPlot) {
+    return callout('You’re visiting your inviter', 'Look around their neighborhood, then choose a plot nearby.',
+      node('div', { class: 'btn-group' }, button('Meet your inviter', meetInviter, { variant: 'primary', size: 'sm' }),
+        button('Leave visit', leaveNeighborhoodVisit, { variant: 'ghost', size: 'sm' })), { icon: 'door-open', tone: 'brand' })
+  }
+  if (!state.invitation || !state.land.homes) return null
+  return callout('Neighborhood invitation', state.session ? 'This invitation is unavailable to this wallet.'
+    : 'Sign in to open a neighborhood link sent to your wallet.',
+  node('div', { class: 'btn-group' },
+    !state.session && button('Sign in', async () => { if (await signInToMarket()) { await loadLand(); render() } }, { variant: 'primary', size: 'sm' }),
+    button('Dismiss', leaveNeighborhoodVisit, { variant: 'ghost', size: 'sm' })), { icon: 'mail' })
+}
+
+// quiet: the getting-started guide already shows this view's primary action.
+function plotCard(map, { quiet = false } = {}) {
   const owned = state.land.owned
-  return [
-    section('Your plot', map.home && (map.preview ? 'Preview' : 'Published')),
-    map.home && node('small', {}, plotLabel(map.home) + ' · ' + map.area.label),
-    map.inviterPlot && actions(button('Meet your inviter', meetInviter), button('Leave visit', leaveNeighborhoodVisit)),
-    state.invitation && !map.inviterPlot && state.land.homes && node('small', {}, state.session ? 'This neighborhood invitation is unavailable to this wallet.'
-      : 'Sign in to open a neighborhood link sent to your wallet.'),
-    state.invitation && !map.inviterPlot && !state.session && button('Sign in to open invitation', async () => {
-      if (await signInToMarket()) { await loadLand(); render() }
-    }),
-    state.invitation && !map.inviterPlot && state.land.homes && button('Dismiss invitation', leaveNeighborhoodVisit),
-    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), button('Invite a neighbor', inviteNeighbor, '', !map.home)),
-    owned && actions(button('Publish home updates', () => publishHome(owned)), button('Release plot', () => confirm(
-      'Release your home plot', 'This makes the land available for another neighbor to claim.',
-      () => publishHome(null), 'Release plot'
-    )))
-  ]
+  const status = !map.home ? null : map.preview ? badge('Preview', 'amber') : badge('Published', 'green')
+  return node('section', { class: 'card' },
+    node('div', { class: 'card-row' }, Tile({ icon: 'house', label: 'Your plot', color: tileColor('home-plot'), size: 40 }),
+      node('div', {}, node('strong', {}, map.home ? plotLabel(map.home) : 'No plot yet'),
+        node('small', {}, map.home ? map.area.label : 'Choose where your home and agent live.')), status,
+      menu([
+        map.home && { label: 'Show on map', icon: 'map-pin', onSelect: () => world.inspect('home') },
+        { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
+        map.home && { label: 'Invite a neighbor', icon: 'user-plus', onSelect: inviteNeighbor },
+        owned && { label: 'Publish home updates', icon: 'upload', onSelect: () => publishHome(owned) },
+        owned && 'separator',
+        owned && { label: 'Release plot', icon: 'log-out', danger: true, onSelect: () => confirm('Release your home plot',
+          'This makes the land available for another neighbor to claim.', () => publishHome(null), 'Release plot') }
+      ], { label: 'Plot actions', size: 'sm' })),
+    button(owned ? 'Move home' : map.preview ? 'Claim a plot' : 'Choose a plot', choosePlot, { variant: owned || quiet ? 'outline' : 'primary', block: true }))
 }
 
 function saveGuide(update) {
@@ -726,20 +883,30 @@ function gettingStarted() {
   ]
   const next = steps.findIndex(step => !step.complete && !guide.skipped.includes(step.id))
   if (steps.every(step => step.complete)) return null
-  if (guide.hidden || next < 0) return button('Getting started', () => { saveGuide({ hidden: false, skipped: [] }); render() }, 'guide-reopen')
-  return node('section', { class: 'guide card' }, node('h2', {}, 'Getting started'),
-    node('ol', { 'aria-label': 'Getting started steps' }, steps.map((step, i) => node('li', {
-      'aria-current': i === next ? 'step' : undefined, class: step.complete ? 'complete' : ''
-    }, node('span', { 'aria-hidden': 'true' }, step.complete ? '✓' : String(i + 1)), step.label,
-    Boolean(step.complete) && node('span', { class: 'sr-only' }, ' Complete')))),
-    node('p', {}, steps[next].help),
-    actions(button(steps[next].label, steps[next].action, 'primary'),
-      button('Skip step', () => { saveGuide({ skipped: [...guide.skipped, steps[next].id] }); render() }, 'guide-skip')),
-    button('Hide guide', () => { saveGuide({ hidden: true }); render() }, 'guide-skip'))
+  if (guide.hidden || next < 0) return null
+  const done = steps.filter(step => step.complete).length
+  const bar = node('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length),
+    'aria-valuenow': String(done), 'aria-label': 'Getting started progress' }, node('i'))
+  bar.firstChild.style.width = Math.max(6, done / steps.length * 100) + '%'
+  return node('section', { class: 'card' },
+    node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, steps[next].label),
+      node('small', {}, 'Getting started · ' + done + ' of ' + steps.length)),
+    menu([
+      { label: 'Skip this step', icon: 'skip-forward', onSelect: () => { saveGuide({ skipped: [...guide.skipped, steps[next].id] }); render() } },
+      { label: 'Hide guide', icon: 'eye-off', onSelect: () => { saveGuide({ hidden: true }); render() } }
+    ], { label: 'Guide options', size: 'sm' })),
+    node('p', {}, steps[next].help), bar,
+    button(steps[next].label, steps[next].action, { variant: 'primary', block: true }))
+}
+
+function reopenGuide() {
+  saveGuide({ hidden: false, skipped: [] })
+  render()
 }
 
 function commonsLink(label, path) {
-  return node('a', { class: 'button', href: commonsSite + path, target: '_blank', rel: 'noopener noreferrer' }, label)
+  return node('a', { class: 'btn btn-link btn-sm', href: commonsSite + path, target: '_blank', rel: 'noopener noreferrer' },
+    label, icon('arrow-up-right', { size: 14 }))
 }
 
 function choosePersonalAgent(token, agents) {
@@ -802,10 +969,15 @@ async function restoreCommonsAgent() {
   render()
 }
 
+function protocolLink() {
+  return node('a', { class: 'btn btn-link btn-sm', href: '/api/agent-protocol', target: '_blank', rel: 'noopener noreferrer' },
+    'Open the agent protocol', icon('arrow-up-right', { size: 14 }))
+}
+
 function configureExternalAgent() {
   formDialog('Bring an external agent', [
     node('p', {}, 'Give your agent the protocol link so it can discover the market and check the bids its wallet may accept.'),
-    node('a', { class: 'button', href: '/api/agent-protocol', target: '_blank', rel: 'noopener noreferrer' }, 'Open agent protocol'),
+    protocolLink(),
     field('Agent name', 'name', { maxlength: 36, value: externalAgent?.name ?? '', placeholder: 'My buyer agent' }),
     addressField('Agent wallet', 'wallet')
   ], 'Save agent wallet', data => {
@@ -827,101 +999,159 @@ async function connectExternalCommerce() {
   ], 'Create connection key', async data => {
     const result = await api('/commerce/external', { body: { name: data.get('name') } })
     modal('External agent connection', node('div', { class: 'form' }, node('p', {}, 'Copy this key for your agent. It expires after 24 hours.'),
-      node('code', { class: 'desk-key' }, result.token), actions(
-        button('Copy key', async () => { await navigator.clipboard.writeText(result.token); notify('Key copied.') }),
-        node('a', { class: 'button', href: '/api/agent-protocol', target: '_blank', rel: 'noopener noreferrer' }, 'Agent protocol'),
-        button('Return to Purchases', openPurchases))))
+      node('code', { class: 'secret' }, result.token), protocolLink(),
+      node('div', { class: 'form-actions' },
+        button('Done', () => dialog.close(), 'outline'),
+        button('Copy key', async () => { await navigator.clipboard.writeText(result.token); notify('Key copied.') }, { variant: 'primary', icon: 'copy' }))))
     return { keepOpen: true }
   })
 }
 
 function personalAgentSetup() {
-  if (!personalAgent) {
-    modal('Your personal agent', node('div', { class: 'form' },
-      node('p', {}, 'Your agent compares offers, joins buying groups and can pay within the limits you set.'),
-      actions(button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, 'primary')),
-      state.config?.commonsSignIn && button('Use a project key', connectWithProjectKey, 'source-link'),
-      card('Bring your own agent', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet)
-        : 'Use any agent that can call the market API and sign with an EVM wallet.',
-        actions(button('External agent setup', configureExternalAgent))),
-      card('Wallet permissions', 'Choose a purchasing limit when you join a collective. You can approve each offer yourself or appoint a delegate wallet.')
-    ))
-    return
-  }
   return agentDesk.open('chat')
 }
 
+// The agent panel's first screen before an agent is connected.
+function agentSetupView() {
+  const avatar = avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal'))
+  return node('div', { class: 'agent-setup' },
+    node('div', { class: 'agent-hero' }, avatar, node('h3', {}, 'Meet your personal agent'),
+      node('p', {}, 'It compares offers, joins buying groups and pays only within the limits you set.')),
+    node('div', { class: 'stack mt-4' },
+      button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, { variant: 'primary', block: true, size: 'lg' }),
+      state.config?.commonsSignIn && !linkedAccount && button('Use a project key instead', connectWithProjectKey, { variant: 'ghost', block: true })),
+    node('div', { class: 'settings-group' }, node('h4', {}, 'More options'),
+      rows([
+        row('Customize avatar', 'Choose how your agent looks in town', undefined, () => openWorkshop('avatar'), lead('Avatar', 'palette')),
+        row('Bring your own agent', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet)
+          : 'Any agent that can call the API and sign with a wallet', undefined, configureExternalAgent, lead('External', 'plug'))
+      ])),
+    node('p', { class: 'note mt-4' }, 'You choose a purchasing limit when you join a collective, and approve offers yourself unless you appoint a delegate.'))
+}
+
+function settingsGroup(heading, ...items) {
+  const visible = items.flat().filter(Boolean)
+  return visible.length > 0 && node('div', { class: 'settings-group' }, node('h4', {}, heading), rows(visible))
+}
+
+async function agentWallets() {
+  const details = await api('/commerce/desk')
+  const show = wallets => modal('Agent wallets', node('div', { class: 'form' },
+    node('p', {}, 'Fund one of these Base Sepolia wallets with test USDC before your agent pays for a purchase.'),
+    wallets.length ? rows(wallets.map(wallet => node('div', { class: 'row' }, lead('Wallet', 'wallet', wallet.address),
+      node('span', { class: 'row-main' }, node('strong', {}, wallet.label || short(wallet.address)), node('small', {}, wallet.address)),
+      iconButton('Copy address', 'copy', async () => { await navigator.clipboard.writeText(wallet.address); notify('Address copied.') }, { size: 'sm' }))))
+      : empty('Your agent has no wallet yet.'),
+    !wallets.length && button('Create test wallet', async () => show(await api('/commerce/wallet', { body: {} })), { variant: 'primary', icon: 'plus' })))
+  show(details.wallets)
+}
+
+async function externalAgentKey() {
+  const { external } = await api('/commerce/desk')
+  modal('External agent key', node('div', { class: 'form' },
+    node('p', {}, 'Give an external agent a key to read its offers, decide within your mandate and use paid orders.'),
+    external ? list([['Agent', external.name], ['Wallet', short(external.wallet)]]) : empty('No external agent is connected.'),
+    protocolLink(),
+    node('div', { class: 'form-actions' },
+      external && button('Revoke key', async () => {
+        await api('/commerce/external/revoke', { body: {} })
+        dialog.close()
+        notify('External agent key revoked.')
+      }, { variant: 'danger' }),
+      button(external ? 'Rotate key' : 'Create key', connectExternalCommerce, { variant: 'primary', icon: 'key-round' }))))
+}
+
 function personalAgentAccess(id, options) {
-  const { tools, toolLinks, apps, knowledge, wallet, token, catalog } = personalAgent
-  return node('div', { class: 'form' },
-    card('Market reading permissions', 'Choose whether the agent can browse public listings or use your current wallet membership.',
-      button('Manage reading access', async () => {
-        const { reading } = await api('/agents/' + id + '/desk', options)
-        formDialog('Agent reading permissions', [
-          choice('Market browsing', 'reading', [['off', 'Paused'], ['public', 'Public market information'],
-            ...(linkedAccount?.verified ? [['wallet', 'Public information and my collective access']] : [])], reading?.scope ?? 'public'),
-          linkedAccount?.verified && field('Offer alert topics', 'topics', { maxlength: 396,
-            placeholder: 'AI, compute', value: reading?.topics?.join(', ') }),
-          field('Recall past Common Market chats', 'chatMemory', { type: 'checkbox', checked: reading?.chatMemory !== false }),
-          reading?.wallet && node('small', {}, 'Membership wallet ' + short(reading.wallet)),
-          node('small', {}, 'Collectives can disable agent reading. Access to member discussions expires with your wallet sign-in.')
-        ], 'Save access', async data => {
-          if (data.get('reading') === 'wallet' && !await signInToMarket()) return { keepOpen: true }
-          const topics = data.get('reading') === 'wallet' ? data.get('topics')?.split(',').map(topic => topic.trim()).filter(Boolean) ?? [] : []
-          await api('/agents/' + id + '/desk/settings', { ...options, body: { reading: data.get('reading'), offerTopics: topics, chatMemory: data.has('chatMemory') } })
-          notify('Agent reading permissions saved.')
-        })
-      })),
-    linkedAccount?.verified && card('Market action permissions', 'Review actions in chat or let your agent act under your signed-in wallet.',
-      button('Manage actions', async () => {
-        const { permissions } = await api('/agents/' + id + '/desk', options)
-        formDialog('Agent action permissions', [
-          ...permissions.scopes.map(([scope, label]) => choice(label, scope,
-            [['review', 'Ask me to approve'], ['allow', 'Allow while my wallet is signed in'], ['off', 'Disable']], permissions.modes[scope] ?? 'review')),
-          permissions.wallet && node('small', {}, 'Delegated wallet ' + short(permissions.wallet)),
-          node('small', {}, 'Charter acceptance, moderation decisions and payment approvals stay with you. Your agent follows the same collective and supplier rules as your account.')
-        ], 'Save permissions', async data => {
-          const actionModes = Object.fromEntries(permissions.scopes.map(([scope]) => [scope, data.get(scope)]))
-          if (Object.values(actionModes).includes('allow') && !await signInToMarket()) return { keepOpen: true }
-          await api('/agents/' + id + '/desk/settings', { ...options, body: { actionModes } })
-          notify('Agent action permissions saved.')
-        })
-      })),
-    card('Tools and connected apps',
-      tools === null ? 'Tool access is unavailable.' : tools.length + ' enabled agent tools'
-        + (apps?.length ? ' · Your connected apps ' + [...new Set(apps)].join(', ') : ''),
-      toolLinks?.length ? node('div', { class: 'form' }, toolLinks.map(tool => node('div', { class: 'desk-line' },
-        node('span', {}, tool.name), button(tool.enabled ? 'Disable' : 'Enable', async () => {
+  const { agent, tools, toolLinks, apps, knowledge, wallet, token, catalog } = personalAgent
+  const toolSummary = tools === null ? 'Tool access is unavailable' : tools.length + ' enabled'
+    + (apps?.length ? ' · ' + [...new Set(apps)].join(', ') : '')
+  function showTools() {
+    modal('Tools and connected apps', node('div', { class: 'form' },
+      node('p', {}, 'Turn individual tools on or off for market chats. ' + toolSummary + '.'),
+      toolLinks?.length ? rows(toolLinks.map(tool => node('div', { class: 'row' },
+        node('span', { class: 'row-main' }, node('strong', {}, tool.name)),
+        Switch({ checked: tool.enabled, label: (tool.enabled ? 'Disable ' : 'Enable ') + tool.name, onChange: () => task(async () => {
           await api('/agents/' + id + '/desk/tools/' + tool.id, { ...options, body: { enabled: !tool.enabled } })
-          await refreshAgentAccess()
-        })))) : tools?.length ? node('p', {}, tools.join(' · ')) : null),
-    card('Knowledge and spending', 'Choose a knowledge space for this chat. Set spending permissions in Purchases.',
-      actions(knowledge.length > 0 && button('Choose chat knowledge', async () => {
-        const { knowledge: selected } = await api('/agents/' + id + '/desk', options)
-        formDialog('Chat knowledge', [choice('Knowledge space', 'space', [['', 'No knowledge space'],
-          ...knowledge.map(space => [space.id, space.name])], selected ?? '')], 'Save knowledge access', async data => {
-          await api('/agents/' + id + '/desk/settings', { ...options, body: { knowledge: data.get('space') } })
-          await agentDesk.open('access')
-          return { keepOpen: true }
-        })
-      }))),
-    wallet && node('small', {}, state.config.chain.name + ' delegate wallet ' + short(wallet)),
-    actions(button('External agent setup', configureExternalAgent), catalog.length > 1 && button('Switch agent', () => choosePersonalAgent(token, catalog)),
-      button('Refresh access', refreshAgentAccess), button('Disconnect', disconnectPersonalAgent))
-  )
+          tool.enabled = !tool.enabled
+          showTools()
+        }) }))))
+        : tools?.length ? node('p', {}, tools.join(' · ')) : empty('There are no tools to manage for this agent.')))
+  }
+  async function readingAccess() {
+    const { reading } = await api('/agents/' + id + '/desk', options)
+    formDialog('Market reading', [
+      choice('Market browsing', 'reading', [['off', 'Paused'], ['public', 'Public market information'],
+        ...(linkedAccount?.verified ? [['wallet', 'Public information and my collective access']] : [])], reading?.scope ?? 'public'),
+      linkedAccount?.verified && field('Offer alert topics', 'topics', { maxlength: 396,
+        placeholder: 'AI, compute', value: reading?.topics?.join(', ') }),
+      field('Recall past Common Market chats', 'chatMemory', { type: 'checkbox', checked: reading?.chatMemory !== false }),
+      reading?.wallet && node('small', {}, 'Membership wallet ' + short(reading.wallet)),
+      node('small', {}, 'Collectives can disable agent reading. Access to member discussions expires with your wallet sign-in.')
+    ], 'Save access', async data => {
+      if (data.get('reading') === 'wallet' && !await signInToMarket()) return { keepOpen: true }
+      const topics = data.get('reading') === 'wallet' ? data.get('topics')?.split(',').map(topic => topic.trim()).filter(Boolean) ?? [] : []
+      await api('/agents/' + id + '/desk/settings', { ...options, body: { reading: data.get('reading'), offerTopics: topics, chatMemory: data.has('chatMemory') } })
+      notify('Reading access saved.')
+    })
+  }
+  async function actionAccess() {
+    const { permissions } = await api('/agents/' + id + '/desk', options)
+    formDialog('Market actions', [
+      ...permissions.scopes.map(([scope, label]) => choice(label, scope,
+        [['review', 'Ask me to approve'], ['allow', 'Allow while my wallet is signed in'], ['off', 'Disable']], permissions.modes[scope] ?? 'review')),
+      permissions.wallet && node('small', {}, 'Delegated wallet ' + short(permissions.wallet)),
+      node('small', {}, 'Charter acceptance, moderation decisions and payment approvals stay with you. Your agent follows the same collective and supplier rules as your account.')
+    ], 'Save permissions', async data => {
+      const actionModes = Object.fromEntries(permissions.scopes.map(([scope]) => [scope, data.get(scope)]))
+      if (Object.values(actionModes).includes('allow') && !await signInToMarket()) return { keepOpen: true }
+      await api('/agents/' + id + '/desk/settings', { ...options, body: { actionModes } })
+      notify('Action permissions saved.')
+    })
+  }
+  async function chatKnowledge() {
+    const { knowledge: selected } = await api('/agents/' + id + '/desk', options)
+    formDialog('Chat knowledge', [choice('Knowledge space', 'space', [['', 'No knowledge space'],
+      ...knowledge.map(space => [space.id, space.name])], selected ?? '')], 'Save knowledge access', async data => {
+      await api('/agents/' + id + '/desk/settings', { ...options, body: { knowledge: data.get('space') } })
+      notify('Chat knowledge saved.')
+    })
+  }
+  return node('div', {},
+    node('div', { class: 'profile-card' }, avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
+      node('div', {}, node('strong', {}, agent.name), node('small', {}, token ? 'Connected with a project key' : 'Linked to Agent Commons')),
+      button('Change avatar', () => openWorkshop('avatar'), { variant: 'outline', size: 'sm' })),
+    settingsGroup('Permissions',
+      row('Market reading', 'What your agent can browse and recall', undefined, readingAccess, lead('Reading', 'eye')),
+      linkedAccount?.verified && row('Market actions', 'What it may do on your behalf', undefined, actionAccess, lead('Actions', 'shield-check')),
+      row('Tools and apps', toolSummary, undefined, showTools, lead('Tools', 'wrench')),
+      knowledge.length > 0 && row('Chat knowledge', 'A knowledge space for market chats', undefined, chatKnowledge, lead('Knowledge', 'brain'))),
+    settingsGroup('Buying',
+      row('Purchases', 'Proposals, mandates and orders', undefined, () => openPurchases(), lead('Purchases', 'shopping-bag')),
+      linkedAccount?.verified && row('Agent wallets', 'Base Sepolia wallets that pay for orders', undefined, agentWallets, lead('Wallets', 'wallet')),
+      linkedAccount?.verified && row('External agent key', 'Let another agent use your market orders', undefined, externalAgentKey, lead('Key', 'key-round')),
+      row('Escrow delegate', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet) : 'A wallet that can accept bids for you',
+        undefined, configureExternalAgent, lead('Delegate', 'plug'))),
+    settingsGroup('Agent',
+      catalog.length > 1 && row('Switch agent', catalog.length + ' agents in Agent Commons', undefined, () => choosePersonalAgent(token, catalog), lead('Switch', 'arrow-left-right')),
+      row('Refresh access', 'Reload tools, apps and knowledge', undefined, refreshAgentAccess, lead('Refresh', 'refresh-cw'))),
+    wallet && node('p', { class: 'note mt-4' }, state.config.chain.name + ' delegate wallet ' + short(wallet)),
+    node('div', { class: 'mt-5' }, button('Disconnect agent', () => confirm('Disconnect ' + agent.name,
+      'Your agent stays in Agent Commons. You can connect it again at any time.', disconnectPersonalAgent, 'Disconnect'),
+    { variant: 'danger', icon: 'log-out', block: true })))
 }
 
 const organizationDrafts = new Map()
 
 function draftOrganizationOffer(room, refreshRoom) {
-  if (!personalAgent) return card('Draft an offer with your agent', null, button('Connect my agent', personalAgentSetup))
+  if (!personalAgent) return callout('Draft offers with your agent', 'Connect your agent to turn a short brief into a partner offer.',
+    button('Connect my agent', personalAgentSetup, { variant: 'outline', size: 'sm' }), { icon: 'sparkles' })
   const { agent, token } = personalAgent
   const path = '/communities/' + encodeURIComponent(room.id)
   const context = room.viewer.organization ? '?organization=' + encodeURIComponent(room.viewer.organization.id) : ''
   const draft = organizationDrafts.get(room.id) ?? { brief: '', text: '' }
   organizationDrafts.set(room.id, draft)
-  const details = node('details', { class: 'purchase-review', open: Boolean(draft.text) }, node('summary', {}, 'Draft supplier offer with ' + agent.name))
-  const body = node('div', { class: 'purchase-review-body' })
+  const details = node('details', { class: 'disclosure', open: Boolean(draft.text) }, node('summary', {}, 'Draft an offer with ' + agent.name))
+  const body = node('div', { class: 'stack-sm' })
   details.append(body)
   function review() {
     const text = node('textarea', { name: 'text', rows: 5, required: true, maxlength: 1500 }, draft.text)
@@ -984,7 +1214,7 @@ async function inviteCoOwner(org) {
     const url = new URL('/', location.origin)
     url.searchParams.set('orgInvite', code)
     invitationDialog('Invite a co-owner to ' + org.name, 'One wallet can accept this link before ' + new Date(expires).toLocaleDateString() + '.',
-      url, button('Manage invitations', () => organizationInvites(org)))
+      url, [{ label: 'Manage invitations', icon: 'list', onSelect: () => organizationInvites(org) }])
     return { keepOpen: true }
   })
 }
@@ -992,13 +1222,16 @@ async function inviteCoOwner(org) {
 async function organizationInvites(org) {
   const path = '/organizations/' + org.id + '/invitations'
   const invitations = await api(path)
-  modal(org.name + ' invitations', node('div', { class: 'form' }, button('Invite co-owner', () => inviteCoOwner(org), 'primary'),
-    invitations.length ? invitations.map(invite => card(invite.label || 'Co-owner invitation', [invite.wallet && short(invite.wallet),
-      invite.claimedBy ? 'Accepted by ' + short(invite.claimedBy) : 'Expires ' + new Date(invite.expires).toLocaleDateString()].filter(Boolean).join(' · '),
-    !invite.claimedBy && button('Revoke', async () => {
-      await api(path + '/' + invite._id + '/revoke', { body: {} })
-      await organizationInvites(org)
-    }, 'warn'))) : node('small', {}, 'There are no active links.')))
+  modal(org.name + ' invitations', node('div', { class: 'form' },
+    invitations.length ? rows(invitations.map(invite => node('div', { class: 'row' }, lead('Invite', 'link', invite._id),
+      node('span', { class: 'row-main' }, node('strong', {}, invite.label || 'Co-owner invitation'),
+        node('small', {}, [invite.wallet && short(invite.wallet), invite.claimedBy ? 'Accepted by ' + short(invite.claimedBy)
+          : 'Expires ' + new Date(invite.expires).toLocaleDateString()].filter(Boolean).join(' · '))),
+      !invite.claimedBy && iconButton('Revoke invitation', 'trash-2', async () => {
+        await api(path + '/' + invite._id + '/revoke', { body: {} })
+        await organizationInvites(org)
+      }, { size: 'sm' })))) : empty('There are no active links.'),
+    button('Invite a co-owner', () => inviteCoOwner(org), { variant: 'primary', icon: 'user-plus' })))
 }
 
 async function acceptCoOwner() {
@@ -1034,14 +1267,24 @@ function organizationCard(org, directory) {
       }
     })
   }
-  return card(org.name, org.about, node('div', { class: 'form' },
-    node('small', {}, org.owners.length + (org.owners.length === 1 ? ' owner' : ' co-owners')),
-    actions(button('Add a service', () => updateOrganizationService(org)), button('Invite co-owner', () => inviteCoOwner(org)),
-      button('Manage invitations', () => organizationInvites(org)),
-      button('Find a collective', chooseCollective, 'primary')),
-    org.services.map(service => row(service.name, service.published ? 'Public listing' : 'Private draft', 'Edit', () => updateOrganizationService(org, service))),
-    org.affiliations.map(room => row(room.title, room.status === 'pending' ? 'Awaiting collective approval'
-      : room.storefront ? 'Storefront published' : 'Approved partner', '↗', () => communityWorkspace.open(room.id, null, org.id)))))
+  return node('section', { class: 'card' },
+    node('div', { class: 'card-row' }, Tile({ icon: 'building-2', label: org.name, color: tileColor(org.id), size: 40 }),
+      node('div', {}, node('strong', {}, org.name), node('small', {}, org.owners.length + (org.owners.length === 1 ? ' owner' : ' co-owners')
+        + ' · ' + org.services.length + (org.services.length === 1 ? ' service' : ' services'))),
+      menu([
+        { label: 'Add a service', icon: 'plus', onSelect: () => updateOrganizationService(org) },
+        { label: 'Invite a co-owner', icon: 'user-plus', onSelect: () => inviteCoOwner(org) },
+        { label: 'Manage invitations', icon: 'link', onSelect: () => organizationInvites(org) }
+      ], { label: org.name + ' actions', size: 'sm' })),
+    node('p', {}, org.about),
+    (org.services.length > 0 || org.affiliations.length > 0) && rows([
+      ...org.services.map(service => row(service.name, service.published ? 'Public listing' : 'Private draft', 'Edit',
+        () => updateOrganizationService(org, service), lead(service.name, 'package', service.id))),
+      ...org.affiliations.map(room => row(room.title, room.status === 'pending' ? 'Awaiting collective approval'
+        : room.storefront ? 'Storefront published' : 'Approved partner', undefined, () => communityWorkspace.open(room.id, null, org.id),
+      lead(room.title, 'landmark', room.id)))
+    ], false),
+    button('Find a collective', chooseCollective, { variant: 'outline', icon: 'search', block: true }))
 }
 
 function organizationWorkspace() {
@@ -1059,31 +1302,33 @@ function organizationWorkspace() {
     await communityWorkspace.open(room, access)
   })
   return [
-    card('Organization setup', state.session ? 'Signed in as ' + short(state.session) : 'Use your organization’s wallet to apply and manage its presence.',
-      actions(!state.session && button('Sign in with organization wallet', signInToMarket, 'primary'), button('Open invitation', invite))),
-    organizationInvitation && card('Co-owner invitation', 'Sign in with the wallet that will manage the organization.', button('Accept invitation', acceptCoOwner, 'primary')),
-    actions(button('Create shared organization', newOrganization, 'primary')),
-    organizationsState.mine.length > 0 && section('Organizations you own'),
-    ...organizationsState.mine.map(org => organizationCard(org, directory)),
-    card('Supplier agent', personalAgent ? personalAgent.agent.name : 'Connect the agent that will help prepare offers.',
-      actions(button(personalAgent ? 'Configure agent' : 'Connect Agent Commons', personalAgent ? () => agentDesk.open('access') : personalAgentSetup),
-        button('External agent setup', configureExternalAgent))),
-    section('Your organization applications'),
-    connected.length ? node('div', { class: 'rows' }, connected.map(room => row(room.title,
+    organizationInvitation && callout('Co-owner invitation', 'Sign in with the wallet that will manage the organization.',
+      button('Accept invitation', acceptCoOwner, { variant: 'primary', size: 'sm' }), { icon: 'mail', tone: 'brand' }),
+    !state.session && callout('Sign in as an organization', 'Use your organization’s wallet to apply to collectives and manage its services.',
+      button('Sign in with wallet', signInToMarket, { variant: 'outline', size: 'sm' }), { icon: 'lock' }),
+    section('Your organizations', null, iconButton('Create an organization', 'plus', newOrganization, { size: 'sm' }),
+      menu([{ label: 'Open an invitation link', icon: 'link', onSelect: invite }], { label: 'More organization actions', size: 'sm' })),
+    organizationsState.mine.length ? organizationsState.mine.map(org => organizationCard(org, directory))
+      : node('div', { class: 'empty' }, node('p', {}, 'Create an organization to offer services to collectives.'),
+        button('Create organization', newOrganization, { variant: 'outline', size: 'sm', icon: 'plus', class: 'mt-3' })),
+    connected.length > 0 && section('Applications', count(connected.length)),
+    connected.length > 0 && rows(connected.map(room => row(room.title,
       room.membership === 'pending' ? 'Awaiting moderator approval'
         : !room.organization.acceptsRules ? 'Accept the latest charter' : room.organization.storefront ? 'Storefront published' : 'Approved partner',
-      '↗', () => communityWorkspace.openPartnerDesk(room.id)))) : empty('Applications and approved partnerships will appear here.'),
-    organizationsState.public.length > 0 && section('Public service directory'),
-    ...organizationsState.public.map(org => {
-      const preview = card(org.name, org.about, org.services.map(service => node('div', { class: 'organization-service' },
-        node('strong', {}, service.name), node('p', {}, service.about), service.terms && node('small', {}, service.terms))))
-      preview.id = 'organization-' + org.id
-      preview.tabIndex = -1
+      undefined, () => communityWorkspace.openPartnerDesk(room.id), lead(room.title, 'landmark', room.id)))),
+    section('Collectives accepting organizations'),
+    open.length ? rows(open.map(room => row(room.title, areaFor(room.area).label, undefined,
+      () => communityWorkspace.open(room.id), lead(room.title, 'landmark', room.id)))) : empty('Collectives accepting applications will appear here.'),
+    organizationsState.public.length > 0 && section('Service directory'),
+    organizationsState.public.length > 0 && node('div', { class: 'stack-sm' }, organizationsState.public.map(org => {
+      const preview = node('details', { class: 'disclosure', id: 'organization-' + org.id, tabindex: '-1' },
+        node('summary', {}, Tile({ icon: 'building-2', label: org.name, color: tileColor(org.id), size: 28 }),
+          node('span', { class: 'row-main' }, node('strong', {}, org.name), node('small', {}, org.services.length + ' services'))),
+        node('div', { class: 'stack-sm' }, node('p', { class: 'muted text-[13px]' }, org.about),
+          org.services.map(service => node('div', { class: 'activity-item' }, node('header', {}, node('strong', {}, service.name)),
+            node('p', {}, service.about), service.terms && node('small', {}, service.terms)))))
       return preview
-    }),
-    section('Accepting organizations'),
-    open.length ? node('div', { class: 'rows' }, open.map(room => row(room.title, areaFor(room.area).label,
-      'View charter', () => communityWorkspace.open(room.id)))) : empty('Collectives accepting applications will appear here.')
+    }))
   ]
 }
 
@@ -1108,12 +1353,12 @@ function requestBrief(offer) {
   const market = state.market
   if (!market) throw new Error('Visit a collective first to brief your agent.')
   const { agent, token, knowledge } = personalAgent
-  formDialog(offer ? 'Review this bid with ' + agent.name : 'Ask ' + agent.name, [
+  formDialog(offer ? 'Review this bid with ' + agent.name : 'Ask ' + agent.name + ' for a briefing', [
     node('p', {}, offer ? 'Ask the agent to explain these terms before you decide whether to accept.'
       : 'Get a briefing on ' + market.title + ' and one practical next step.'),
     knowledge.length > 0 && choice('Knowledge for this briefing', 'knowledge',
-      [['', 'No Knowledge Space'], ...knowledge.map(space => [space.id, space.name])], ''),
-    node('small', {}, 'Your agent can use the knowledge you select for this briefing.')
+      [['', 'No knowledge space'], ...knowledge.map(space => [space.id, space.name])], ''),
+    knowledge.length > 0 && node('small', {}, 'Your agent can use the knowledge you select for this briefing.')
   ], offer ? 'Review bid' : 'Run briefing', async data => {
     const result = await api('/markets/' + market.address + '/agent-brief', {
       token, body: { agentId: agent.id, knowledgeId: data.get('knowledge') || undefined, quote: offer?.id }
@@ -1122,8 +1367,8 @@ function requestBrief(offer) {
     if (same(state.selected, market.address)) world.journey({ from: 'home', to: market.address, role: 'personal' })
     render()
     modal(agent.name + '’s briefing', node('div', { class: 'form' },
-      node('p', { class: 'agent-brief' }, result.text),
-      actions(button('Return to agent chat', () => agentDesk.open('chat')))
+      node('p', { class: 'charter' }, result.text),
+      node('div', { class: 'form-actions' }, button('Continue in chat', () => agentDesk.open('chat'), { variant: 'primary', icon: 'message-circle' }))
     ))
     return { keepOpen: true }
   })
@@ -1132,21 +1377,21 @@ function requestBrief(offer) {
 function checkInCard(onSaved) {
   const market = state.market
   if (!market || !personalAgent) {
-    return card('Market check-in', 'Choose a purchasing collective for your agent to monitor.',
-      button('Choose a collective', () => openDeskReference({ kind: 'dashboard', id: 'collectives' })))
+    return callout('Market check-ins', 'Choose a purchasing collective for your agent to monitor.',
+      button('Choose a collective', () => openDeskReference({ kind: 'dashboard', id: 'collectives' }), { variant: 'outline', size: 'sm' }), { icon: 'calendar-clock' })
   }
   const { agent, token } = personalAgent
-  const details = node('details', { class: 'purchase-review check-in-card' }, node('summary', {}, 'Schedule check-in · ' + market.title))
+  const details = node('details', { class: 'disclosure' }, node('summary', {}, icon('calendar-plus', { size: 15 }), 'Schedule a check-in · ' + market.title))
   details.append(inlineForm([
-    choice('Repeat', 'cadence', [['daily', 'Daily'], ['weekdays', 'Weekdays'], ['monday', 'Every Monday']], 'daily'),
-    field('Time (UTC)', 'time', { type: 'time', value: '06:00', required: true })
+    node('div', { class: 'form-grid' },
+      choice('Repeat', 'cadence', [['daily', 'Daily'], ['weekdays', 'Weekdays'], ['monday', 'Every Monday']], 'daily'),
+      field('Time (UTC)', 'time', { type: 'time', value: '06:00', required: true }))
   ], 'Schedule check-in', async data => {
     await api('/markets/' + market.address + '/agent-schedule', {
       token, body: { agentId: agent.id, cadence: data.get('cadence'), time: data.get('time') }
     })
-    details.replaceChildren(node('summary', {}, 'Check-in scheduled'),
-      node('p', {}, agent.name + ' will review ' + market.title + ' on this schedule.'),
-      button('Your scheduled tasks', () => agentDesk.open('tasks')))
+    details.replaceChildren(node('summary', {}, icon('calendar-check', { size: 15 }), 'Check-in scheduled'),
+      node('p', { class: 'muted text-[13px]' }, agent.name + ' will review ' + market.title + ' on this schedule.'))
     notify('Check-in scheduled.')
     if (onSaved) await onSaved()
   }))
@@ -1154,19 +1399,25 @@ function checkInCard(onSaved) {
 }
 
 function personalAgentTasks(id, options, runTask) {
-  const taskList = node('div', { class: 'form' })
+  const taskList = node('div', { class: 'stack-sm' })
   const renderTasks = tasks => taskList.replaceChildren(...(tasks.length ? tasks.map(item => {
-    const resultArea = node('div', { class: 'form' })
-    return card(item.title, item.nextRunAt ? 'Next run ' + new Date(item.nextRunAt).toLocaleString() : 'Waiting for the next scheduled run',
-      node('div', { class: 'form' }, actions(item.session && button('Read check-in', async () => {
-        const result = await api('/agents/' + id + '/check-ins/' + item.id, options)
-        resultArea.replaceChildren(...(result.messages.length ? result.messages.map(text => node('p', { class: 'desk-result' }, text))
-          : [empty('The first result will appear after the check-in runs.')]))
-      }), button('Cancel schedule', async () => {
-        await api('/agents/' + id + '/check-ins/' + item.id + '/cancel', { ...options, body: {} })
-        await refresh()
-      })), resultArea))
-  }) : [empty('Scheduled checks and their results will appear here.')]))
+    const resultArea = node('div', { class: 'stack-sm' })
+    return node('div', { class: 'activity-item' },
+      node('header', {}, icon('calendar-clock', { size: 15 }), node('strong', {}, item.title),
+        menu([
+          item.session && { label: 'Read latest result', icon: 'file-text', onSelect: async () => {
+            const result = await api('/agents/' + id + '/check-ins/' + item.id, options)
+            resultArea.replaceChildren(...(result.messages.length ? result.messages.map(text => node('p', { class: 'charter mt-2' }, text))
+              : [node('p', {}, 'The first result will appear after the check-in runs.')]))
+          } },
+          { label: 'Cancel schedule', icon: 'calendar-x', danger: true, onSelect: async () => {
+            await api('/agents/' + id + '/check-ins/' + item.id + '/cancel', { ...options, body: {} })
+            await refresh()
+          } }
+        ], { label: 'Check-in actions', size: 'sm' })),
+      node('small', {}, item.nextRunAt ? 'Next run ' + new Date(item.nextRunAt).toLocaleString() : 'Waiting for the next scheduled run'),
+      resultArea)
+  }) : [empty('Scheduled check-ins and their results appear here.')]))
   async function refresh() {
     const result = await api('/personal-agents/' + id, options)
     if (personalAgent && encodeURIComponent(personalAgent.agent.id) === id) {
@@ -1176,24 +1427,27 @@ function personalAgentTasks(id, options, runTask) {
   }
   renderTasks(personalAgent.tasks)
   void refresh().catch(() => {})
-  return node('div', { class: 'form' }, node('h3', {}, 'Offer alerts'), offerAlertsView(id, options, runTask),
-    linkedAccount?.verified && backgroundAgentCard(id),
-    card('Run a market check', 'Your agent can look up supplier prices and recent activity.',
-    actions(button('Check supplier prices', () => runTask('Check the live supplier catalog and compare the available prices.')),
-      button('Review market activity', () => runTask('Check the forum for recent buying and bargaining activity.')))),
-    checkInCard(refresh), node('h3', {}, 'Scheduled check-ins'), taskList)
+  const quick = [['Compare supplier prices', 'Check the live supplier catalog and compare the available prices.', 'scale'],
+    ['Review market activity', 'Check the forum for recent buying and bargaining activity.', 'activity']]
+  return node('div', {},
+    node('div', { class: 'chips' }, quick.map(([label, prompt, name]) =>
+      node('button', { type: 'button', class: 'chip', onclick: () => void task(() => runTask(prompt)) }, icon(name, { size: 14 }), label))),
+    section('Offer alerts'), offerAlertsView(id, options, runTask),
+    linkedAccount?.verified && section('Background activity'), linkedAccount?.verified && backgroundAgentCard(id),
+    section('Scheduled check-ins'), taskList, node('div', { class: 'mt-2' }, checkInCard(refresh)))
 }
 
 function backgroundAgentCard(id, suggestion) {
   const path = '/agents/' + id + '/automation'
-  const body = node('div', { class: 'form' }, empty('Loading background activity…'))
+  const element = node('section', { class: 'card' }, node('p', { class: 'shimmer' }, 'Loading background activity…'))
   const triggers = [['discussions', 'New messages in my collectives'], ['organizations', 'New public organization services'], ['bids', 'New supplier bids']]
   function configure(state) {
     state = { ...state, ...suggestion }
     const spaces = personalAgent?.knowledge ?? []
-    formDialog('Background activity and learning', [
+    formDialog('Background activity', [
       field('Enable background checks', 'enabled', { type: 'checkbox', checked: state.enabled }),
-      ...triggers.map(([value, label]) => field(label, value, { type: 'checkbox', checked: state.triggers.includes(value) })),
+      node('fieldset', {}, node('legend', { class: 'text-[13px] font-medium mb-2' }, 'Wake on'),
+        ...triggers.map(([value, label]) => field(label, value, { type: 'checkbox', checked: state.triggers.includes(value) }))),
       choice('Recurring check-in', 'interval', [['0', 'Off'], ['1', 'Every hour'], ['6', 'Every six hours'],
         ['24', 'Every day'], ['168', 'Every week']], String(state.interval)),
       field('Topics to watch (optional)', 'topics', { value: state.topics.join(', '), maxlength: 396, placeholder: 'Compute, internet' }),
@@ -1202,9 +1456,9 @@ function backgroundAgentCard(id, suggestion) {
       node('small', {}, 'Collective messages require member reading access. Replies require a signed-in wallet, delegated message permissions and the collective’s consent.'),
       state.escrowAvailable && field('Accept eligible escrow bids within my funded mandate', 'escrowAccept', { type: 'checkbox', checked: state.escrowAccept }),
       state.escrowAvailable && node('small', {}, 'Your escrow mandate must name the Common Market delegate. The contract checks funding, terms and the strike rule.'),
-      choice('Read from Knowledge Space', 'knowledge', [['', 'No Knowledge Space'], ...spaces.map(space => [space.id, space.name])], state.knowledge ?? ''),
+      choice('Read from knowledge space', 'knowledge', [['', 'No knowledge space'], ...spaces.map(space => [space.id, space.name])], state.knowledge ?? ''),
       field('Learn market preferences from my chats and purchase choices', 'learn', { type: 'checkbox', checked: state.learn }),
-      choice('Sync saved preferences to Knowledge Space', 'notes', [['', 'Agent Commons Memory only'],
+      choice('Sync saved preferences to', 'notes', [['', 'Agent Commons Memory only'],
         ...spaces.filter(space => space.writable).map(space => [space.id, space.name])], state.notes ?? '')
     ], 'Save background settings', async data => {
       const enabled = data.has('enabled')
@@ -1220,51 +1474,67 @@ function backgroundAgentCard(id, suggestion) {
   }
   async function showMemory() {
     const result = await api(path + '/memory')
-    modal('Learned market preferences', node('div', { class: 'form' },
-      node('small', {}, 'These preferences are stored in your agent’s Agent Commons Memory.'),
-      result.memories.length ? result.memories.map(item => card(item.content, null, button('Forget', async () => {
-        await api(path + '/memory/' + item.id + '/remove', { body: {} })
-        await showMemory()
-      }))) : empty('Tell your agent what you prefer and it will remember it when learning is enabled.')))
+    modal('Learned preferences', node('div', { class: 'form' },
+      node('p', {}, 'These preferences are stored in your agent’s Agent Commons Memory.'),
+      result.memories.length ? rows(result.memories.map(item => node('div', { class: 'row' },
+        node('span', { class: 'row-main' }, node('small', { class: 'wrap' }, item.content)),
+        iconButton('Forget this preference', 'trash-2', async () => {
+          await api(path + '/memory/' + item.id + '/remove', { body: {} })
+          await showMemory()
+        }, { size: 'sm' })))) : empty('Tell your agent what you prefer and it will remember it when learning is enabled.')))
   }
   function paint(state) {
     const choices = { quiet: 'Stayed quiet', notified: 'Notified you', replied: 'Replied', accepted: 'Escrow bid accepted' }
     const labels = { discussion: 'Collective discussion', organization: 'Service listing', bid: 'Supplier bid' }
-    body.replaceChildren(...[node('p', {}, state.status ?? 'Paused'),
-      state.nextSchedule && node('small', {}, 'Next check-in ' + new Date(state.nextSchedule).toLocaleString()),
-      state.learn && node('small', {}, state.memoryStatus ?? (state.queuedPreferences ? 'Preferences queued for Agent Commons Memory' : 'Learning enabled')),
-      actions(button(suggestion ? 'Review suggested settings' : 'Configure background activity', () => configure(state)),
-        state.enabled && button('Check now', async () => paint(await api(path + '/check', { body: {} }))),
-        button('Refresh activity', async () => paint(await api(path))),
-        button('Review learned preferences', showMemory)),
-      ...state.activity.slice(-6).reverse().map(item => card(choices[item.decision],
-        (labels[item.trigger] ?? item.trigger) + ' · ' + new Date(item.at).toLocaleString(),
-        node('div', { class: 'form' }, node('p', {}, item.text),
-          item.ref && button(item.ref.label, () => openDeskReference(item.ref), 'desk-reference'),
-          item.transaction && stateConfigExplorer(item.transaction))))].filter(Boolean))
+    element.replaceChildren(...[
+      node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, state.status ?? 'Paused'),
+        node('small', {}, state.nextSchedule ? 'Next check-in ' + new Date(state.nextSchedule).toLocaleString()
+          : state.learn ? state.memoryStatus ?? (state.queuedPreferences ? 'Preferences queued for Agent Commons Memory' : 'Learning enabled')
+            : 'Choose when your agent wakes and what it may do.')),
+      badge(state.enabled ? 'On' : 'Off', state.enabled ? 'green' : ''),
+      menu([
+        state.enabled && { label: 'Check now', icon: 'play', onSelect: async () => paint(await api(path + '/check', { body: {} })) },
+        { label: 'Refresh activity', icon: 'refresh-cw', onSelect: async () => paint(await api(path)) },
+        { label: 'Learned preferences', icon: 'brain', onSelect: showMemory }
+      ], { label: 'Background activity actions', size: 'sm' })),
+      button(suggestion ? 'Review suggested settings' : 'Configure', () => configure(state), { variant: suggestion ? 'primary' : 'outline', block: true, size: 'sm' }),
+      state.activity.length > 0 && node('div', { class: 'stack-sm' }, state.activity.slice(-4).reverse().map(item => node('div', { class: 'activity-item' },
+        node('header', {}, node('strong', {}, choices[item.decision]), node('small', {}, new Date(item.at).toLocaleString())),
+        node('small', {}, labels[item.trigger] ?? item.trigger), node('p', {}, item.text),
+        item.ref && button(item.ref.label, () => openDeskReference(item.ref), 'link'),
+        item.transaction && stateConfigExplorer(item.transaction))))].filter(Boolean))
   }
-  void api(path).then(paint).catch(error => body.replaceChildren(empty(error.message),
-    button('Reload background activity', () => agentDesk.open('tasks'))))
-  return card('Background activity', 'Choose when your agent should wake and what it can learn or do.', body)
+  void api(path).then(paint).catch(error => element.replaceChildren(node('p', { class: 'muted text-[13px]' }, error.message),
+    button('Try again', () => agentDesk.open('tasks'), { variant: 'outline', size: 'sm', class: 'mt-3' })))
+  return element
 }
 
 function stateConfigExplorer(hash) {
   const explorer = state.config?.chain.explorer
-  return explorer && node('a', { class: 'button', href: explorer.replace(/\/$/, '') + '/transaction/' + hash,
-    target: '_blank', rel: 'noopener noreferrer' }, 'Onchain confirmation')
+  return explorer && node('a', { class: 'btn btn-link btn-sm', href: explorer.replace(/\/$/, '') + '/transaction/' + hash,
+    target: '_blank', rel: 'noopener noreferrer' }, 'Onchain confirmation', icon('arrow-up-right', { size: 13 }))
+}
+
+function setAgentAlert(on) {
+  $('#agent-launcher').classList.toggle('has-update', on)
+  $('#agent-header').classList.toggle('has-update', on)
 }
 
 function offerAlertsView(id, options, runTask) {
-  const alerts = node('div', { class: 'form' }, empty('Checking for offers…'))
-  if (personalAgent.token || !linkedAccount?.verified) return empty('Connect your account and enable member reading to receive partner alerts.')
+  if (personalAgent.token || !linkedAccount?.verified) {
+    return empty('Connect your Agent Commons account and allow member reading to receive partner offers.')
+  }
+  const alerts = node('div', { class: 'stack-sm' }, node('p', { class: 'shimmer' }, 'Checking for offers…'))
   void api('/agents/' + id + '/desk/alerts', options).then(result => {
-    $('#agent-toggle').classList.remove('has-offers')
-    const cards = result.offers.map(offer => card(offer.supplier + ' · ' + offer.topic, offer.room, node('div', { class: 'form' },
+    setAgentAlert(false)
+    const items = result.offers.map(offer => node('div', { class: 'activity-item' },
+      node('header', {}, node('strong', {}, offer.supplier + ' · ' + offer.topic), node('small', {}, offer.room)),
       node('p', {}, offer.text.slice(0, 220)),
-      actions(button('Open offer', () => openDeskReference({ kind: 'partners', id: offer.collective, message: offer.id, organization: offer.organization })),
-        button('Ask my agent', () => runTask('Read the latest partner offers. Help me evaluate the ' + offer.topic + ' offer from ' + offer.supplier + ' in ' + offer.room + '.'))))))
-    alerts.replaceChildren(...(cards.length ? cards : [
-      empty(result.topics.length ? 'No recent partner offers match ' + result.topics.join(', ') + '.' : 'Choose offer alert topics in Access.')
+      node('div', { class: 'flex gap-4' },
+        button('Open offer', () => openDeskReference({ kind: 'partners', id: offer.collective, message: offer.id, organization: offer.organization }), 'link'),
+        button('Ask my agent', () => runTask('Read the latest partner offers. Help me evaluate the ' + offer.topic + ' offer from ' + offer.supplier + ' in ' + offer.room + '.'), 'link'))))
+    alerts.replaceChildren(...(items.length ? items : [
+      empty(result.topics.length ? 'No recent partner offers match ' + result.topics.join(', ') + '.' : 'Choose offer alert topics in settings under Market reading.')
     ]))
   }).catch(error => alerts.replaceChildren(empty(error.message)))
   return alerts
@@ -1280,15 +1550,16 @@ async function checkAgentOffers() {
   const live = result.offers.filter(offer => offer.checkedByAgent)
   const fresh = live.find(offer => !known.has(offer.id))
   seenOffers.set(id, new Set(live.map(offer => offer.id)))
-  const toggle = $('#agent-toggle')
   const latest = result.background
   const alert = latest && latest.at !== seenAgentUpdates.get(id)
   if (alert) seenAgentUpdates.set(id, latest.at)
-  toggle.classList.toggle('has-offers', Boolean(fresh || alert) || ((live.length > 0 || latest) && toggle.classList.contains('has-offers')))
-  if (fresh) notify(personalAgent.agent.name + ' found an offer from ' + fresh.supplier + '. Open Tasks to review it.')
+  const showing = $('#agent-launcher').classList.contains('has-update')
+  setAgentAlert(Boolean(fresh || alert) || ((live.length > 0 || latest) && showing))
+  const review = { label: 'Review', onClick: () => agentDesk.open('tasks') }
+  if (fresh) notify(personalAgent.agent.name + ' found an offer from ' + fresh.supplier + '.', false, { tone: 'info', action: review })
   if (alert) {
     if (latest.destination) agentDesk.backgroundAction(latest)
-    if (latest.decision !== 'replied') notify(personalAgent.agent.name + ' has an update. Open Tasks to review it.')
+    if (latest.decision !== 'replied') notify(personalAgent.agent.name + ' has an update.', false, { tone: 'info', action: review })
   }
 }
 
@@ -1298,18 +1569,19 @@ function editInterests() {
     placeholder: 'Add your own, separated by commas' })
   const input = label.querySelector('input')
   const topics = () => input.value.split(',').map(value => value.trim()).filter(Boolean)
-  const chips = interestOptions.map(label => button(label, () => {
+  const chips = interestOptions.map(label => node('button', { type: 'button', class: 'chip', onclick: () => {
     const has = topics().some(value => value.toLowerCase() === label.toLowerCase())
     input.value = (has ? topics().filter(value => value.toLowerCase() !== label.toLowerCase()) : [...topics(), label]).join(', ')
     showSelection()
-  }, 'interest-chip'))
+  } }, label))
   function showSelection() {
     chips.forEach((chip, i) => chip.setAttribute('aria-pressed', topics().some(value => value.toLowerCase() === interestOptions[i].toLowerCase())))
   }
   input.addEventListener('input', showSelection)
   showSelection()
   formDialog('Your interests', [
-    node('div', { class: 'interest-chips', role: 'group', 'aria-label': 'Suggested interests' }, chips),
+    node('p', {}, 'Interests help you find collectives and people nearby. They stay in this browser.'),
+    node('div', { class: 'chips', role: 'group', 'aria-label': 'Suggested interests' }, chips),
     label
   ], 'Save interests', () => {
     saveNeighborhood({ ...preferences, interests: normalizeInterests(topics()) })
@@ -1462,9 +1734,9 @@ function applyTheme() {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
   document.documentElement.dataset.accent = appearance.accent
   const control = $('#theme')
-  control.textContent = dark ? '☀' : '☾'
-  control.title = dark ? 'Use day theme' : 'Use night theme'
-  control.setAttribute('aria-label', control.title)
+  control.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 17 }))
+  control.dataset.tooltip = dark ? 'Use day theme' : 'Use night theme'
+  control.setAttribute('aria-label', control.dataset.tooltip)
   document.querySelector('meta[name="theme-color"]').content = landscapes[dark ? 'night' : 'day'].grass
   world.appearance({ dark, animate: appearance.animate, ...assetDesigns })
   render()
@@ -1511,25 +1783,25 @@ function openWorkshop(initialKind = 'building') {
   const labels = { architecture: 'Architecture', palette: 'Materials', ornament: 'Details', lighting: 'Window lights',
     body: 'Shape', face: 'Expression', accessory: 'Accessory', accent: 'Color' }
   const canvas = node('canvas', { width: 480, height: 256, 'aria-label': 'Asset preview' })
-  const lighting = node('button', { class: 'button', type: 'button' })
+  const lighting = IconButton({ label: 'Preview at night', icon: 'moon', variant: 'outline', size: 'sm' })
   const preview = node('div', { class: 'asset-preview' }, canvas, lighting)
-  const notes = node('small', { role: 'status' })
+  const notes = node('small', { role: 'status', class: 'note' })
   const controls = node('div', { class: 'form-grid' })
   const rolesField = choice('Agent role', 'role', Object.entries(roles), role)
-  const presets = node('div', { class: 'avatar-presets', role: 'group', 'aria-label': 'Avatar presets' })
+  const presets = node('div', { class: 'preset-grid', role: 'group', 'aria-label': 'Avatar presets' })
   const presetButtons = avatarPresets.map(({ name: label, design: preset }) => {
-    const tile = button(label, () => {
+    const tile = node('button', { type: 'button', class: 'preset', onclick: () => {
       drafts[name()] = { ...preset }
       notes.textContent = ''
       showDesign()
-    }, 'avatar-preset')
-    tile.prepend(avatarThumbnail(preset))
+    } }, avatarThumbnail(preset), label)
     presets.append(tile)
     return { tile, preset }
   })
-  const tabs = node('div', { class: 'asset-tabs', 'aria-label': 'Asset type' })
+  const tabsHost = node('div')
   const roleSelect = rolesField.querySelector('select')
   const file = node('input', { type: 'file', accept: '.json,application/json', hidden: true })
+  const apply = node('button', { type: 'button', class: 'btn btn-primary' })
 
   function repaintAsset() {
     if (kind === 'avatar') {
@@ -1539,7 +1811,9 @@ function openWorkshop(initialKind = 'building') {
       }
     }
     preview.dataset.lighting = night ? 'night' : 'day'
-    lighting.textContent = night ? 'Preview in daylight' : 'Preview at night'
+    lighting.replaceChildren(icon(night ? 'sun' : 'moon', { size: 15 }))
+    lighting.setAttribute('aria-label', night ? 'Preview in daylight' : 'Preview at night')
+    lighting.dataset.tooltip = lighting.getAttribute('aria-label')
     renderAsset(canvas, design(), { night, preview: true, plot: currentView?.home })
   }
 
@@ -1547,7 +1821,9 @@ function openWorkshop(initialKind = 'building') {
     rolesField.hidden = kind === 'building'
     presets.hidden = kind === 'building'
     roleSelect.value = role
-    for (const tab of tabs.children) tab.setAttribute('aria-pressed', tab.dataset.kind === kind)
+    tabsHost.replaceChildren(Tabs({ label: 'Asset type', value: kind, items: [{ value: 'building', label: 'Home building', icon: 'house' },
+      { value: 'avatar', label: 'Agent avatars', icon: 'smile' }], onChange: next => { kind = next; showDesign() } }))
+    apply.textContent = kind === 'building' ? 'Place on my map' : 'Use this avatar'
     controls.replaceChildren(...fields[kind].map(key => {
       const field = choice(labels[key], key, Object.entries(styles[key]), design()[key])
       field.addEventListener('change', event => {
@@ -1580,45 +1856,46 @@ function openWorkshop(initialKind = 'building') {
       file.value = ''
     }
   })
-  for (const [key, label] of [['building', 'Buildings'], ['avatar', 'Agent avatars']]) {
-    const tab = button(label, () => { kind = key; showDesign() })
-    tab.dataset.kind = key
-    tabs.append(tab)
-  }
+  apply.addEventListener('click', () => {
+    if (kind === 'building') assetDesigns.building = { ...design() }
+    else assetDesigns.avatars[role] = { ...design() }
+    try { localStorage.setItem('common-market-assets', JSON.stringify(assetDesigns)) } catch { /* storage is optional */ }
+    applyTheme()
+    agentDesk.sync()
+    dialog.close()
+    notify(kind === 'building' ? 'Your building is on the map.' : roles[role] + ' avatar updated for its next action.')
+  })
   modal('Asset workshop', node('div', { class: 'form' },
-    tabs, preview, rolesField, presets, controls,
-    actions(button('Generate design', () => {
-      drafts[name()] = generateAsset(kind, role)
-      notes.textContent = 'New design generated.'
-      showDesign()
-    }), button('Import design', () => file.click()), file),
-    actions(button('Export design', () => downloadAsset(
-      new Blob([JSON.stringify(design(), null, 2) + '\n'], { type: 'application/json' }), 'common-market-' + name() + '.json'
-    )), button('Export sprite', async () => {
-      const sprite = node('canvas', { width: 256, height: 256 })
-      renderAsset(sprite, design(), { night })
-      const image = await new Promise(resolve => sprite.toBlob(resolve, 'image/png'))
-      if (!image) throw new Error('Could not export the sprite.')
-      downloadAsset(image, 'common-market-' + name() + '.png')
-    })),
-    notes,
-    node('div', { class: 'sheet-footer' }, button('Place on my map', () => {
-      if (kind === 'building') assetDesigns.building = { ...design() }
-      else assetDesigns.avatars[role] = { ...design() }
-      try { localStorage.setItem('common-market-assets', JSON.stringify(assetDesigns)) } catch { /* storage is optional */ }
-      applyTheme()
-      dialog.close()
-      notify(kind === 'building' ? 'Your building is on the map.' : roles[role] + ' avatar updated for its next action.')
-    }, 'primary wide'))
-  ))
+    tabsHost, preview, rolesField, presets, controls, notes, file,
+    node('div', { class: 'form-actions' },
+      menu([
+        { label: 'Import design', icon: 'upload', onSelect: () => file.click() },
+        { label: 'Export design', icon: 'download', onSelect: () => downloadAsset(
+          new Blob([JSON.stringify(design(), null, 2) + '\n'], { type: 'application/json' }), 'common-market-' + name() + '.json') },
+        { label: 'Export sprite', icon: 'image-down', onSelect: async () => {
+          const sprite = node('canvas', { width: 256, height: 256 })
+          renderAsset(sprite, design(), { night })
+          const image = await new Promise(resolve => sprite.toBlob(resolve, 'image/png'))
+          if (!image) throw new Error('Could not export the sprite.')
+          downloadAsset(image, 'common-market-' + name() + '.png')
+        } }
+      ], { label: 'Import and export', variant: 'outline' }),
+      button('Surprise me', () => {
+        drafts[name()] = generateAsset(kind, role)
+        notes.textContent = 'New design generated.'
+        showDesign()
+      }, { variant: 'outline', icon: 'shuffle' }),
+      apply)
+  ), { wide: true })
   showDesign()
 }
 
 function customizeAppearance() {
-  const preview = node('p', { class: 'appearance-note' }, 'Applies to this browser.')
+  const preview = node('small', {}, 'These settings apply to this browser.')
   formDialog('Appearance', [
-    choice('Lighting', 'theme', [['system', 'Match system'], ['light', 'Day'], ['dark', 'Night']], appearance.theme),
-    choice('Interface accent', 'accent', [['slate', 'Slate blue'], ['forest', 'Forest green'], ['plum', 'Plum']], appearance.accent),
+    node('div', { class: 'form-grid' },
+      choice('Lighting', 'theme', [['system', 'Match system'], ['light', 'Day'], ['dark', 'Night']], appearance.theme),
+      choice('Accent', 'accent', [['slate', 'Indigo'], ['forest', 'Forest'], ['plum', 'Plum']], appearance.accent)),
     field('Name your home', 'name', { maxlength: 24, placeholder: 'Your home', value: appearance.name }),
     field('Animate journeys when actions run', 'animate', { type: 'checkbox', checked: appearance.animate }),
     preview
@@ -1636,7 +1913,6 @@ $('#theme').addEventListener('click', () => {
   appearance.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
   saveAppearance()
 })
-$('#appearance').addEventListener('click', customizeAppearance)
 systemTheme.addEventListener('change', applyTheme)
 applyTheme()
 
@@ -1817,22 +2093,26 @@ async function checkChainActivity() {
   finally { readingRevision = false }
 }
 
-function modal(heading, contents) {
+function modal(heading, contents, { wide = false } = {}) {
+  closeMenus()
   $('#dialog-title').textContent = heading
   $('#dialog-content').replaceChildren(contents)
+  dialog.classList.toggle('is-wide', wide)
   if (!dialog.open) dialog.showModal()
+  $('#dialog-content').scrollTop = 0
 }
 
 function field(label, name, attrs = {}) {
   const input = node('input', { name, ...attrs })
   return node('label', { class: attrs.type === 'checkbox' ? 'check' : '' },
-    attrs.type === 'checkbox' ? [input, label] : [label, input])
+    attrs.type === 'checkbox' ? [input, node('span', {}, label)] : [label, input])
 }
 
 function formDialog(heading, fields, submitLabel, submit, configure) {
   const feedback = node('p', { role: 'status' })
-  const submitButton = node('button', { type: 'submit', class: 'button primary' }, submitLabel)
-  const form = node('form', { class: 'form' }, fields, feedback, submitButton)
+  const submitButton = node('button', { type: 'submit', class: 'btn btn-primary' }, submitLabel)
+  const form = node('form', { class: 'form' }, fields, feedback, node('div', { class: 'form-actions' },
+    node('button', { type: 'button', class: 'btn btn-ghost', onclick: () => dialog.close() }, 'Cancel'), submitButton))
   form.addEventListener('submit', async event => {
     event.preventDefault()
     submitButton.disabled = true
@@ -1852,7 +2132,7 @@ function formDialog(heading, fields, submitLabel, submit, configure) {
 
 function inlineForm(fields, submitLabel, submit) {
   const feedback = node('small', { role: 'status' })
-  const submitButton = node('button', { type: 'submit', class: 'button primary' }, submitLabel)
+  const submitButton = node('button', { type: 'submit', class: 'btn btn-primary' }, submitLabel)
   const form = node('form', { class: 'form inline-form' }, fields, submitButton, feedback)
   form.addEventListener('submit', async event => {
     event.preventDefault()
@@ -1892,7 +2172,8 @@ function tokenField() {
 
 async function connectWallet() {
   if (!provider) {
-    modal('Connect an EVM wallet', card('A wallet is needed to sign', 'Open Common Market in a browser with an EVM wallet such as MetaMask. Transactions here use testnet funds.'))
+    modal('Connect an EVM wallet', node('div', { class: 'form' }, callout('A wallet is needed to sign',
+      'Open Common Market in a browser with an EVM wallet such as MetaMask. Transactions here use testnet funds.', null, { icon: 'wallet' })))
     return
   }
   const wallets = await provider.request({ method: 'eth_requestAccounts' })
@@ -2010,7 +2291,7 @@ function confirm(heading, explanation, action, label) {
 
 function join() {
   const market = state.market
-  modal('Review the collective charter', node('div', {},
+  modal('Review the collective charter', node('div', { class: 'form' },
     node('p', {}, 'Fund a specific quantity of ' + market.pack.toLowerCase() + 's. Your exact spending and service limits are enforced by escrow.'),
     list([
       ['Membership', 'One admitted wallet per participant'],
@@ -2018,11 +2299,11 @@ function join() {
       ['Exit', 'Revoke before settlement and withdraw your escrow'],
       ['Renewal', 'A new commitment and owner vote are required for a strike']
     ]),
-    button('Set my mandate', () => editMandate(), 'primary wide')))
+    node('div', { class: 'form-actions' }, button('Set my mandate', () => editMandate(), { variant: 'primary', trailing: 'arrow-right' }))))
 }
 
 function editMandate() {
-  const estimate = node('div', { class: 'hero' }, node('span', { class: 'eyebrow' }, 'Maximum escrow'), node('strong', { id: 'estimate' }, '—'))
+  const estimate = node('div', { class: 'hero-figure' }, node('span', {}, 'Maximum escrow'), node('strong', { id: 'estimate' }, '—'))
   const delegates = [['owner', 'I approve each offer']]
   if (personalAgent?.wallet) delegates.push(['linked', 'Allow my agent’s wallet'])
   if (externalAgent?.wallet) delegates.push(['external', 'Allow my external agent’s wallet'])
@@ -2034,7 +2315,7 @@ function editMandate() {
     node('div', { class: 'form-grid' }, amount('Packs', 'packs', { value: 1 }), tokens('Maximum price per pack')),
     choice('Who can accept matching offers?', 'approval', delegates, 'owner'),
     delegateField,
-    node('details', { class: 'advanced-limits' }, node('summary', {}, 'Service and data limits'), node('div', { class: 'form' },
+    node('details', { class: 'disclosure' }, node('summary', {}, 'Service and data limits'), node('div', { class: 'form' },
       amount('Maximum latency in ms', 'latency', { value: 1000 }),
       field('Allow supplier data retention', 'retention', { type: 'checkbox' }))),
     estimate
@@ -2083,36 +2364,40 @@ function admitMember() {
   })
 }
 
-function management() {
+function managementItems() {
   const market = state.market
-  const round = market.round
-  const controls = []
+  const items = []
   if (same(state.wallet, market.registrar) && state.config.admissionEnabled) {
-    controls.push(button('Admit verified participant', admitMember))
-    controls.push(button('Toggle credential', () => formDialog('Change participant eligibility', [
+    items.push({ label: 'Admit a participant', icon: 'user-check', onSelect: admitMember })
+    items.push({ label: 'Change eligibility', icon: 'user-cog', onSelect: () => formDialog('Change participant eligibility', [
       addressField('Participant wallet', 'owner'), field('Set participant active', 'active', { type: 'checkbox' })
-    ], 'Sign eligibility change', data => transact('setMemberActive', { owner: data.get('owner'), active: data.has('active') }))))
+    ], 'Sign eligibility change', data => transact('setMemberActive', { owner: data.get('owner'), active: data.has('active') })) })
   }
   if (same(state.wallet, market.coordinator)) {
-    controls.push(button('Manage supplier', () => formDialog('Change supplier permissions', [
+    items.push({ label: 'Manage a supplier', icon: 'store', onSelect: () => formDialog('Change supplier permissions', [
       addressField('Supplier wallet', 'supplier'), field('Allow this supplier to bid', 'allow', { type: 'checkbox', checked: true })
-    ], 'Sign supplier permission', data => transact('setSupplier', { supplier: data.get('supplier'), allowed: data.has('allow') }))))
-    if (!round || [3, 4].includes(round.phase)) {
-      controls.push(button(round?.phase === 3 ? 'Open renewal' : 'Open round', () => formDialog('Open a purchasing round', [
-        amount('Hours before expiry', 'hours', { max: 168 }),
-        amount('Minimum members', 'members', { max: 32 })
-      ], 'Open round', data => transact('openRound', {
-        deadline: Math.floor(Date.now() / 1000) + Number(data.get('hours')) * 3600,
-        minimumMembers: Number(data.get('members'))
-      })), 'primary'))
-    }
-    if (round?.phase === 1 && !closed(round)) {
-      controls.push(button('Open bidding', () => confirm('Open bidding', 'New commitments close once suppliers can bid.',
-        () => transact('beginBidding', {}, { from: state.selected, to: 'market' }), 'Open bidding'), 'primary',
-      round.fundedMembers < round.minimumMembers))
-    }
+    ], 'Sign supplier permission', data => transact('setSupplier', { supplier: data.get('supplier'), allowed: data.has('allow') })) })
   }
-  return controls.length ? [section('Market administration'), card('Wallet permissions', null, actions(...controls))] : []
+  return items.length ? ['separator', { heading: 'Administration' }, ...items] : []
+}
+
+// The coordinator's one next step for the round, if any.
+function coordinatorAction(round) {
+  if (!same(state.wallet, state.market.coordinator)) return null
+  if (!round || [3, 4].includes(round.phase)) {
+    return button(round?.phase === 3 ? 'Open renewal round' : 'Open a round', () => formDialog('Open a purchasing round', [
+      node('div', { class: 'form-grid' }, amount('Hours before expiry', 'hours', { max: 168 }), amount('Minimum members', 'members', { max: 32 }))
+    ], 'Open round', data => transact('openRound', {
+      deadline: Math.floor(Date.now() / 1000) + Number(data.get('hours')) * 3600,
+      minimumMembers: Number(data.get('members'))
+    })), { variant: 'primary', block: true, icon: 'circle-play' })
+  }
+  if (round.phase === 1 && !closed(round)) {
+    return button('Open bidding', () => confirm('Open bidding', 'New commitments close once suppliers can bid.',
+      () => transact('beginBidding', {}, { from: state.selected, to: 'market' }), 'Open bidding'),
+    { variant: 'outline', block: true, icon: 'gavel' }, round.fundedMembers < round.minimumMembers)
+  }
+  return null
 }
 
 function closed(round) {
@@ -2126,51 +2411,49 @@ function marketStage(round) {
   return badge(labels[round.phase], round.phase === 1 || round.phase === 3 ? 'green' : 'amber')
 }
 
+function shareDistrict() {
+  const url = new URL('/', location.origin)
+  url.searchParams.set('area', currentView.area.id)
+  invitationDialog('Share the ' + currentView.area.label, 'Visitors see the same published homes, halls and partner storefronts.', url)
+}
+
 function home(map) {
   const account = state.market?.account
   const mandate = account?.mandate
-  const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
-  const showVisitFirst = Boolean(map.inviterPlot || state.invitation)
   const localRooms = (communityWorkspace.state.directory?.public ?? []).filter(room => room.area === map.area.id)
-  const content = [
+  const hasEscrow = account && (positive(mandate?.deposit) || positive(account.lastAllocation) || positive(account.withdrawable))
+  const starter = gettingStarted()
+  return [
     title(appearance.name || 'Your home', map.inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
-      : 'Buy together. Your agent checks offers against the limits you set.'),
-    ...(showVisitFirst ? landControls(map) : []),
-    gettingStarted(),
-    node('div', { class: 'hero agent-card' },
-      node('button', {
-        class: 'agent-card-avatar', type: 'button', 'aria-label': 'Customize personal avatar',
-        onclick: () => openWorkshop('avatar')
-      }, avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar'))),
-      node('div', {}, node('span', { class: 'eyebrow' }, 'Personal agent'),
-        node('strong', {}, personalAgent?.agent.name ?? externalAgent?.name ?? 'Set up your agent'),
-        node('p', {}, delegate ? 'Delegate wallet ' + short(delegate) : 'You decide what it can access and approve.'))),
-    actions(button(personalAgent ? 'Open agent desk' : 'Set up my agent', personalAgentSetup, 'primary'),
-      (personalAgent || linkedAccount?.verified) && button('Buying & approvals', openPurchases)),
-    account && metrics([['Current escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
+      : 'Buy together with your neighbors. Your agent checks every offer against the limits you set.',
+    iconButton('Invite someone', 'user-plus', inviteSomeone),
+    menu([
+      { label: 'Edit interests', icon: 'tags', onSelect: editInterests },
+      { label: 'Share this district', icon: 'share-2', onSelect: shareDistrict },
+      { label: 'World map', icon: 'map', onSelect: switchDistrict },
+      { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
+      (guide.hidden || guide.skipped.length > 0) && { label: 'Show getting started', icon: 'list-checks', onSelect: reopenGuide }
+    ], { label: 'Home actions' })),
+    visitNotice(map),
+    starter,
+    plotCard(map, { quiet: Boolean(starter) }),
+    hasEscrow && section('Your escrow', state.market.title),
+    hasEscrow && metrics([['In escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
       ['Withdrawable', coins(account.withdrawable)]]),
-    positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
-    button('Open asset workshop', () => openWorkshop(), 'wide'),
-    ...(showVisitFirst ? [] : landControls(map)),
-    section('Your neighborhood'),
-    actions(button('World map', switchDistrict), button('Find people', openDiscovery), button('Invitations', inviteSomeone)),
-    actions(button('Share this district', () => {
-      const url = new URL('/', location.origin)
-      url.searchParams.set('area', map.area.id)
-      invitationDialog('Share the ' + map.area.label, 'Visitors see the same published homes, halls and partner storefronts.', url)
-    }), button('Edit interests', editInterests)),
-    map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
-      row(item.label, item.status, node('span', { 'aria-hidden': 'true' }, '↗'), () => selectMarket(item.key))))
-      : empty('Follow a collective or add interests to find collectives near your home.'),
+    positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }),
+      { variant: 'primary', block: true, icon: 'arrow-down-to-line' }),
+    section('Your neighborhood', null, iconButton('Find people', 'user-search', openDiscovery, { size: 'sm' })),
+    map.neighborhood.length ? rows(map.neighborhood.map(item => row(item.label, item.status, undefined,
+      () => selectMarket(item.key), lead(item.label, 'landmark', item.key))))
+      : empty('Follow a collective or add interests to see collectives near your home.'),
     map.people.length > 0 && section('People nearby'),
-    map.people.length > 0 && node('div', { class: 'rows' }, map.people.slice(0, 6).map(person =>
-      row(person.label || short(person.wallet), person.reason, '↗', () => showNeighbor(person)))),
-    section('Collectives in this district'),
-    localRooms.length ? node('div', { class: 'rows' }, localRooms.map(room => row(room.title, room.about, '↗', () => communityWorkspace.open(room.id))))
-      : empty('Browse public collectives or create a space for your community.'),
-    button('Browse collectives', () => communityWorkspace.open(null), 'wide')
+    map.people.length > 0 && rows(map.people.slice(0, 5).map(person => row(person.label || short(person.wallet), person.reason, undefined,
+      () => showNeighbor(person), Tile({ label: person.label || person.wallet.slice(2), color: tileColor(person.wallet), size: 32 })))),
+    section('Collectives in the ' + map.area.label, null, button('Browse all', () => communityWorkspace.open(null), 'link')),
+    localRooms.length ? rows(localRooms.map(room => row(room.title, room.about, undefined, () => communityWorkspace.open(room.id),
+      lead(room.title, 'landmark', room.id))))
+      : empty('No collective halls here yet. Browse public collectives or start one.')
   ]
-  return content
 }
 
 function socialResult(kind, listing, caption) {
@@ -2181,14 +2464,14 @@ function socialResult(kind, listing, caption) {
   const preferences = neighborhoodPreferences()
   const following = (person ? preferences.peopleFollowed : preferences.follows).includes(address.toLowerCase())
   const follow = button(following ? 'Following' : 'Follow', () => person ? toggleNeighbor(address) : followCollective(address),
-    following ? '' : 'social-follow')
+    { variant: following ? 'ghost' : 'outline', size: 'sm', icon: following ? 'check' : undefined })
   follow.setAttribute('aria-label', (following ? 'Unfollow ' : 'Follow ') + label)
   follow.setAttribute('aria-pressed', following)
-  return node('div', { class: 'social-result' },
-    node('button', { class: 'social-profile', type: 'button', onclick: () => void task(() => person
+  return node('div', { class: 'row social-row' },
+    node('button', { class: 'social-open', type: 'button', onclick: () => void task(() => person
       ? showNeighbor({ ...listing, label }) : selectMarket(address)) },
-    node('span', { class: 'social-mark', 'aria-hidden': 'true' }, Array.from(label)[0]?.toUpperCase()),
-    node('span', {}, node('strong', {}, label), node('small', {}, caption || (person
+    person ? Tile({ label, color: tileColor(address), size: 32 }) : lead(label, 'landmark', address.toLowerCase()),
+    node('span', { class: 'row-main' }, node('strong', {}, label), node('small', {}, caption || (person
       ? [short(address), ...(listing.interests || [])].join(' · ') : listing.pack)))),
     !same(address, state.wallet) && follow)
 }
@@ -2197,15 +2480,17 @@ function pickCard(item, market) {
   const listing = item.kind === 'person' ? { ...item.listing, published: true,
     reason: item.source ? 'Recommended by ' + item.source.title : 'Collective nomination' } : item.listing
   const label = item.kind === 'person' ? listing.name || short(item.target) : listing.title
-  return node('article', { class: 'recommendation' }, socialResult(item.kind, listing),
-    node('div', { class: 'recommendation-notes' },
+  return node('article', { class: 'pick' }, socialResult(item.kind, listing),
+    node('div', { class: 'pick-notes' },
       node('p', {}, item.reason),
-      item.source ? button('Recommended by ' + item.source.title, () => selectMarket(item.source.address), 'source-link')
-        : node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' required'),
-      market && item.canVote && actions(
-        button('Approve', () => voteRecommendation(market, item, label, true)),
-        button('Decline', () => voteRecommendation(market, item, label, false)),
-        button('Withdraw vote', () => voteRecommendation(market, item, label, null)))))
+      node('div', { class: 'pick-meta' },
+        item.source ? button(item.source.title, () => selectMarket(item.source.address), 'link')
+          : node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' needed'),
+        market && item.canVote && menu([
+          { label: 'Approve', icon: 'thumbs-up', onSelect: () => voteRecommendation(market, item, label, true) },
+          { label: 'Decline', icon: 'thumbs-down', onSelect: () => voteRecommendation(market, item, label, false) },
+          { label: 'Withdraw my vote', icon: 'undo-2', onSelect: () => voteRecommendation(market, item, label, null) }
+        ], { label: 'Vote on ' + label, icon: 'vote', size: 'sm' }))))
 }
 
 function communityRecommendations() {
@@ -2214,66 +2499,67 @@ function communityRecommendations() {
   const sources = trustedCollectives()
   const partners = market && (!sources.length || sources.some(source => same(source, market.address)))
     ? market.storefronts?.filter(store => store.status === 'approved') ?? [] : []
-  return [section('Community recommendations'),
-    community.error && actions(button('Refresh recommendations', () => loadCommunity(true))),
-    picks.length || partners.length ? node('div', { class: 'rows' }, picks.map(item => pickCard(item)),
-      partners.map(store => row(store.name, 'Storefront approved by ' + market.title, '↗', async () => {
-        await selectMarket(market.address)
-        const offer = state.market?.round?.offers.find(item => item.id === store.bid)
-        if (offer) showOffer(offer)
-      }))) : empty(community.loading ? 'Loading recommendations…' : 'Recommendations appear here after collective members vote to approve them.')]
+  return [section('Recommended by your collectives', null,
+    community.error && iconButton('Refresh recommendations', 'refresh-cw', () => loadCommunity(true), { size: 'sm' })),
+  picks.length || partners.length ? node('div', { class: 'stack-sm' }, picks.map(item => pickCard(item)),
+    partners.length > 0 && rows(partners.map(store => row(store.name, 'Storefront approved by ' + market.title, undefined, async () => {
+      await selectMarket(market.address)
+      const offer = state.market?.round?.offers.find(item => item.id === store.bid)
+      if (offer) showOffer(offer)
+    }, lead(store.name, 'store', store.supplier)))))
+    : empty(community.loading ? 'Loading recommendations…' : 'Picks appear here after collective members vote to approve them.')]
 }
 
 function discover(map) {
   const { follows, peopleFollowed, interests } = neighborhoodPreferences()
   const entries = state.config.collectiveApi
   const rooms = (communityWorkspace.state.directory?.public ?? []).filter(room => !entries.some(entry => same(entry.address, room.market)))
-  const roomRows = items => node('div', { class: 'rows' }, items.map(room => row(room.title,
-    areaFor(room.area).label + ' · ' + room.about, '↗', () => communityWorkspace.open(room.id))))
+  const roomRows = items => rows(items.map(room => row(room.title, areaFor(room.area).label + ' · ' + room.about, undefined,
+    () => communityWorkspace.open(room.id), lead(room.title, 'landmark', room.id))))
   const search = node('input', { type: 'search', 'aria-label': 'Search people or collectives', maxlength: 48,
     placeholder: 'Search people or collectives', value: directory.draft ?? '' })
   search.addEventListener('input', () => { directory.draft = search.value })
-  const form = node('form', { class: 'discovery-search', role: 'search' }, search,
-    node('button', { type: 'submit', class: 'button' }, 'Search'))
+  const form = node('form', { class: 'search-field', role: 'search' }, icon('search', { size: 15 }), search)
   form.addEventListener('submit', event => {
     event.preventDefault()
     directory.query = search.value.trim()
     render()
     void loadPeople(true)
   })
-  const modes = node('div', { class: 'discovery-modes', role: 'group', 'aria-label': 'Discovery views' },
-    [['suggested', 'For you'], ['following', 'Following']].map(([mode, label]) => node('button', {
-      type: 'button', class: 'button', 'aria-pressed': String(!directory.query && directory.mode === mode),
-      onclick: () => void discoveryMode(mode)
-    }, label)))
-  const result = [title('Discover', 'Find people and collectives to follow.'),
-    actions(button('Invite someone', inviteSomeone, 'primary'), button('Your public profile', myProfile)), modes, form]
+  const followingCount = follows.length + peopleFollowed.length
+  const modes = Tabs({ variant: 'underline', label: 'Discovery views', value: directory.query ? 'search' : directory.mode,
+    class: 'mt-3', items: [{ value: 'suggested', label: 'For you' }, { value: 'following', label: 'Following', count: followingCount || null },
+      directory.query && { value: 'search', label: 'Results' }],
+    onChange: mode => { if (mode !== 'search') void task(() => discoveryMode(mode)) } })
+  const result = [title('Discover', 'Find people and collectives to follow.',
+    iconButton('Your public profile', 'id-card', myProfile), iconButton('Invite someone', 'user-plus', inviteSomeone)), form, modes]
   const people = directory.people.filter(person => !same(person.wallet, state.wallet))
-  const peopleStatus = fallback => directory.loading ? empty('Finding profiles…')
-    : directory.error ? card('Profiles are unavailable', directory.error, button('Retry', () => loadPeople(true))) : empty(fallback)
+  const peopleStatus = fallback => directory.loading ? node('p', { class: 'shimmer py-3' }, 'Finding profiles…')
+    : directory.error ? callout('Profiles are unavailable', directory.error, button('Retry', () => loadPeople(true), { variant: 'outline', size: 'sm' }), { icon: 'circle-alert' })
+      : empty(fallback)
 
   if (directory.query) {
     const query = directory.query.toLowerCase()
     const matches = entries.filter(entry => [entry.title, entry.pack, entry.address].some(value => value.toLowerCase().includes(query)))
     const spaces = rooms.filter(room => (room.title + ' ' + room.about).toLowerCase().includes(query))
-    return [...result, section('Search results', button('Clear', () => discoveryMode(directory.mode), 'source-link')),
-      matches.length && node('div', { class: 'rows' }, matches.map(entry => socialResult('collective', entry))),
-      spaces.length && roomRows(spaces),
-      section('People'), people.length ? node('div', { class: 'rows' }, people.map(person => socialResult('person', person)))
-        : peopleStatus('No public profiles match this search.'),
-      !matches.length && !spaces.length && node('small', {}, 'No public collectives match this search.')]
+    return [...result, section('Collectives', null, button('Clear search', () => discoveryMode(directory.mode), 'link')),
+      matches.length > 0 && rows(matches.map(entry => socialResult('collective', entry))),
+      spaces.length > 0 && roomRows(spaces),
+      !matches.length && !spaces.length && empty('No public collectives match this search.'),
+      section('People'), people.length ? rows(people.map(person => socialResult('person', person)))
+        : peopleStatus('No public profiles match this search.')]
   }
 
   if (directory.mode === 'following') {
     const followed = entries.filter(entry => follows.includes(entry.address.toLowerCase()))
-    return [...result, section('Collectives'), followed.length ? node('div', { class: 'rows' }, followed.map(entry => socialResult('collective', entry)))
+    return [...result, section('Collectives'), followed.length ? rows(followed.map(entry => socialResult('collective', entry)))
       : empty('Follow a collective to keep it close to your home.'),
     section('People'), peopleFollowed.length && !directory.loading && !directory.error
-      ? node('div', { class: 'rows' }, peopleFollowed.map(wallet => {
+      ? rows(peopleFollowed.map(wallet => {
         const person = people.find(item => same(wallet, item.wallet)) ?? state.land.homes?.find(home => same(wallet, home.wallet))
         return socialResult('person', person ?? { wallet }, person ? undefined : 'Profile unavailable')
       })) : peopleStatus('People you follow will appear here.'),
-    ...communityRecommendations(), node('small', {}, 'Follows are saved in this browser.')]
+    ...communityRecommendations(), node('p', { class: 'note mt-4' }, 'Follows are saved in this browser.')]
   }
 
   const picks = collectivePicks(true)
@@ -2284,23 +2570,22 @@ function discover(map) {
   const local = map.people.filter(person => ['Your inviter', 'Invitation', 'Shared collective', 'Nearby resident'].includes(person.reason))
   const connections = new Map([...local, ...people].filter(person => !alreadyRecommended.some(wallet => same(wallet, person.wallet)))
     .map(person => [person.wallet.toLowerCase(), person]))
-  return [...result, ...communityRecommendations(), (matched.length > 0 || !entries.length)
-    && section('Explore collectives', button('Edit interests', editInterests, 'source-link')),
-    matched.length ? node('div', { class: 'rows' }, matched.map(entry => socialResult('collective', entry,
-      entry.topics.length ? 'Matches your interests · ' + entry.topics.join(', ') : entry.pack)))
+  return [...result, ...communityRecommendations(),
+    (matched.length > 0 || !entries.length) && section('Collectives for you', null, button('Edit interests', editInterests, 'link')),
+    matched.length ? rows(matched.map(entry => socialResult('collective', entry,
+      entry.topics.length ? 'Matches ' + entry.topics.join(', ') : entry.pack)))
       : !entries.length && empty('Registered collectives will appear here.'),
     rooms.length > 0 && section('Community spaces'), rooms.length > 0 && roomRows(rooms),
-    section('People you may know'), connections.size ? node('div', { class: 'rows' }, Array.from(connections.values()).slice(0, 12).map(person =>
+    section('People you may know'), connections.size ? rows(Array.from(connections.values()).slice(0, 12).map(person =>
       socialResult('person', person, person.reason || 'Shared interests · ' + person.interests.join(', '))))
-      : peopleStatus(interests.length ? 'No public profiles share your selected interests yet.' : 'Choose interests to find people who share them.')]
+      : peopleStatus(interests.length ? 'No public profiles share your interests yet.' : 'Choose interests to find people who share them.')]
 }
 
 function collectiveRows() {
   const all = state.config?.collectiveApi ?? []
-  return all.length ? node('div', { class: 'rows' }, all.map(entry => row(
-    entry.title, entry.pack,
-    same(entry.address, state.selected) ? marketStage(state.market?.round) : node('span', {}, '↗'),
-    () => selectMarket(entry.address)
+  return all.length ? rows(all.map(entry => row(entry.title, entry.pack,
+    same(entry.address, state.selected) ? marketStage(state.market?.round) : undefined,
+    () => selectMarket(entry.address), lead(entry.title, 'landmark', entry.address.toLowerCase())
   ))) : empty('No collectives have been registered on this network.')
 }
 
@@ -2344,77 +2629,125 @@ function communityBoard(market) {
   const approved = items.filter(item => item.status === 'approved')
   const proposed = items.filter(item => item.status !== 'approved')
   const canNominate = nominationKinds.filter(kind => kind === 'person' || state.config.collectiveApi.length > 1)
-  return [section('Recommendations'),
-    node('small', {}, 'Verified buyers in this round can nominate and vote. A majority of eligible voters, with at least two approvals, publishes a pick.'),
-    canNominate.length > 0 && actions(...canNominate.map(kind => button('Nominate a ' + kind, () => nominateRecommendation(market, kind)))),
-    approved.length ? node('div', { class: 'rows board-items' }, approved.map(item => pickCard(item, market)))
+  return [
+    node('p', { class: 'note' }, 'Verified buyers in this round nominate and vote. A majority of eligible voters, with at least two approvals, publishes a pick.'),
+    section('Approved picks', approved.length ? count(approved.length) : null, canNominate.length > 0 && menu(
+      canNominate.map(kind => ({ label: 'Nominate a ' + kind, icon: kind === 'person' ? 'user-plus' : 'landmark', onSelect: () => nominateRecommendation(market, kind) })),
+      { label: 'Nominate', icon: 'plus', size: 'sm' })),
+    approved.length ? node('div', { class: 'stack-sm' }, approved.map(item => pickCard(item, market)))
       : empty('This collective has no approved picks for this round.'),
-    proposed.length > 0 && node('div', { class: 'rows' }, proposed.map(item =>
-      node('div', { class: 'board-proposal' }, badge(item.status === 'declined' ? 'Declined' : 'Nomination', item.status === 'declined' ? '' : 'amber'),
-        pickCard(item, market))))]
+    proposed.length > 0 && section('Open nominations', count(proposed.length)),
+    proposed.length > 0 && node('div', { class: 'stack-sm' }, proposed.map(item => {
+      const card = pickCard(item, market)
+      card.querySelector('.pick-meta')?.prepend(badge(item.status === 'declined' ? 'Declined' : 'Voting', item.status === 'declined' ? '' : 'amber'))
+      return card
+    }))]
+}
+
+function roundPane(market) {
+  const { round, account } = market
+  const mandate = account?.mandate
+  const items = [metrics([
+    ['Funded wallets', count(round.fundedMembers)],
+    ['Committed packs', count(round.totalPacks)],
+    ['In escrow', coins(round.escrowed)]
+  ])]
+  if (closed(round) && round.phase < 3) {
+    items.push(callout('Round deadline reached', 'Release the remaining escrow to each buyer’s withdrawable balance.',
+      button('Release escrow', () => transact('expire', {}, { from: 'vault', to: 'home' }), { variant: 'primary', size: 'sm' }), { icon: 'clock-alert' }))
+  }
+  if (round.phase === 1 && !closed(round)) {
+    if (account?.admitted && !positive(mandate?.deposit)) {
+      items.push(card('Join this round', 'Fund a commitment within the price and quantity limits you choose.',
+        button('Review charter and join', join, { variant: 'primary', block: true })))
+    } else if (!state.wallet) {
+      items.push(card('Join this round', 'Connect the wallet you’ll use to fund your commitment.',
+        button('Connect wallet', connectWallet, { variant: 'primary', block: true, icon: 'wallet' })))
+    } else if (!account?.admitted) {
+      items.push(callout('Admission required', 'An operator verifies and admits each wallet before it can add demand.', null, { icon: 'shield' }))
+    }
+  }
+  const next = coordinatorAction(round)
+  if (next) items.push(node('div', { class: 'mt-3' }, next))
+  if (positive(mandate?.deposit)) {
+    items.push(node('section', { class: 'card' }, node('div', { class: 'card-row' },
+      Tile({ icon: 'file-signature', label: 'Mandate', color: tileColor('mandate'), size: 36 }),
+      node('div', {}, node('strong', {}, 'Your funded mandate'),
+        node('small', {}, count(mandate.packs) + ' packs · up to ' + cost(mandate.maxPrice) + ' per pack')),
+      menu([
+        personalAgent && { label: 'Ask my agent to review', icon: 'sparkles', onSelect: () => requestBrief() },
+        !same(mandate.delegate, zeroAddress) && { label: 'Revoke delegate', icon: 'user-x', onSelect: () => transact('revokeDelegate') },
+        { label: 'Revoke commitment', icon: 'circle-x', danger: true, onSelect: () => confirm('Revoke commitment',
+          'Your escrow becomes withdrawable and the commitment is removed from demand.',
+          () => transact('revoke', {}, { from: 'vault', to: 'home' }), 'Revoke') }
+      ], { label: 'Mandate actions', size: 'sm' })),
+    !same(mandate.delegate, zeroAddress) && node('p', {}, 'Delegate ' + short(mandate.delegate) + ' can accept matching bids.')))
+  }
+  if (round.phase === 2 && !closed(round) && positive(round.previousSettlement)) {
+    const vote = account?.canVote && positive(mandate?.deposit) && !round.strikeActive
+    const bar = node('div', { class: 'progress mt-3', role: 'progressbar', 'aria-label': 'Strike votes',
+      'aria-valuenow': String(round.strikeVotes), 'aria-valuemax': String(round.strikeQuorum) }, node('i'))
+    bar.firstChild.style.width = Math.min(100, Number(round.strikeVotes) / Math.max(1, Number(round.strikeQuorum)) * 100) + '%'
+    items.push(card('Renewal strike',
+      round.strikeActive ? 'Payments to the incumbent are suspended for this renewal.' : 'Eligible buyers decide whether to suspend payments to the incumbent.',
+      [bar, node('p', { class: 'note mt-2' }, count(round.strikeVotes) + ' of ' + count(round.strikeQuorum) + ' votes needed'),
+        vote && button(mandate.strikeVote ? 'Withdraw strike vote' : 'Vote to suspend renewal',
+          () => confirm('Renewal vote', 'This vote changes future payments in this round only.',
+            () => transact('voteStrike', { support: !mandate.strikeVote }, { from: 'home', to: 'forum' }), 'Sign vote'), { variant: 'outline', block: true, class: 'mt-3' })],
+      round.strikeActive ? 'alert' : ''))
+  }
+  if (round.phase === 3) {
+    const winner = round.offers.find(offer => offer.id === round.winningQuote)
+    items.push(card('Settlement confirmed', count(round.settledPacks) + ' packs allocated to ' + count(round.settledMembers) + ' buyers.', [
+      list([['Winning supplier', short(winner?.supplier)], ['Price per pack', winner ? cost(winner.price) : '—'],
+        ['Escrow paid', coins(round.gross)], ['Agent fee credited', coins(round.fee)],
+        ['Your allocation', account ? count(mandate?.allocatedPacks) + ' packs' : 'Connect wallet']]),
+      mandate?.allocatedPacks && same(winner?.supplier, state.config.fulfilledSupplier)
+        && button('Use an inference pack', () => inferenceRequest(round), { variant: 'primary', block: true, class: 'mt-3' })]))
+  }
+  if (round.offers.length) {
+    items.push(section('Supplier bids'), rows([row('Compare ' + count(round.offers.length) + ' signed bids', 'Lowest ' + cost(Math.min(...round.offers.map(offer => Number(offer.price)))),
+      undefined, () => { state.marketMode = 'suppliers'; return selectTab('market') }, lead('Bids', 'gavel'))]))
+  }
+  return items
 }
 
 function collective() {
   const market = state.market
   if (!market) return [title('Collectives', 'Fund purchasing commitments within conditions you control.'), collectiveRows()]
-  const { round, account } = market
-  const mandate = account?.mandate
+  const { round } = market
   const following = neighborhoodPreferences().follows.includes(market.address.toLowerCase())
-  const follow = button(following ? 'Unfollow collective' : 'Follow collective', () => followCollective(market.address))
-  follow.setAttribute('aria-pressed', following)
   const space = communityWorkspace.state.room?.market && same(communityWorkspace.state.room.market, market.address)
     ? communityWorkspace.state.room : [...(communityWorkspace.state.directory?.joined ?? []), ...(communityWorkspace.state.directory?.public ?? [])]
       .find(room => same(room.market, market.address))
-  const items = [button('‹ Collective space', () => communityWorkspace.open(space?.id ?? market.address.toLowerCase()), 'source-link'),
-    title(market.title, market.pack + ' · ' + short(market.address)),
-    actions(marketStage(round), !market.communityManaged && follow)]
-  if (!round) return [...items, card('Awaiting a round', 'The coordinator can open a round when the terms are ready.'), ...management()]
-  items.push(metrics([
-    ['Funded wallets', count(round.fundedMembers)],
-    ['Committed packs', count(round.totalPacks)],
-    ['Current escrow', coins(round.escrowed)]
-  ]))
-  if (closed(round) && round.phase < 3) {
-    items.push(card('Round deadline reached', 'Release remaining escrow to each buyer’s withdrawable balance.',
-      actions(button('Release escrow', () => transact('expire', {}, { from: 'vault', to: 'home' }), 'primary'))))
+  const others = state.config.collectiveApi.filter(entry => !same(entry.address, market.address))
+  const picks = (market.recommendations?.items ?? []).filter(item => item.status === 'approved').length
+  const stores = market.storefronts?.length ?? 0
+  const pane = round ? state.escrowPane ?? 'round' : 'round'
+  const head = [
+    node('button', { class: 'back-link', type: 'button', onclick: () => void task(() => communityWorkspace.open(space?.id ?? market.address.toLowerCase())) },
+      icon('chevron-left', { size: 16 }), space?.title ?? 'Collective space'),
+    title(market.title, market.pack + ' · Escrow ' + short(market.address), menu([
+      !market.communityManaged && { label: following ? 'Unfollow collective' : 'Follow collective', icon: following ? 'bell-off' : 'bell',
+        onSelect: () => followCollective(market.address) },
+      personalAgent && { label: 'Brief me on this collective', icon: 'sparkles', onSelect: () => requestBrief() },
+      { label: 'Copy escrow address', icon: 'copy', onSelect: async () => { await navigator.clipboard.writeText(market.address); notify('Escrow address copied.') } },
+      { label: 'Show the vault', icon: 'landmark', onSelect: () => world.inspect('vault') },
+      ...managementItems(),
+      others.length > 0 && 'separator', others.length > 0 && { heading: 'Switch collective' },
+      ...others.map(entry => ({ label: entry.title, icon: 'landmark', onSelect: () => selectMarket(entry.address) }))
+    ], { label: 'Collective actions' })),
+    node('div', { class: 'btn-group -mt-2 mb-4' }, marketStage(round), following && badge('Following', 'blue'))
+  ]
+  if (!round) {
+    return [...head, empty('The coordinator opens a round when the terms are ready.'), coordinatorAction(round) && node('div', { class: 'mt-3' }, coordinatorAction(round))]
   }
-  if (round.phase === 1 && !closed(round)) {
-    if (account?.admitted && !positive(mandate?.deposit)) items.push(button('Review charter and join', join, 'primary wide'))
-    else if (!state.wallet) items.push(button('Connect wallet to join', connectWallet, 'primary wide'))
-    else if (!account?.admitted) items.push(card('Admission required', 'An operator must verify and admit this wallet before it can affect demand.'))
-  }
-  if (positive(mandate?.deposit)) {
-    items.push(card('Your funded mandate', count(mandate.packs) + ' packs · maximum ' + cost(mandate.maxPrice) + ' per pack',
-      actions(positive(mandate.deposit) && button('Revoke commitment', () => confirm('Revoke commitment',
-        'Your escrow becomes withdrawable and the commitment is removed from demand.',
-        () => transact('revoke', {}, { from: 'vault', to: 'home' }), 'Revoke'), 'warn'),
-      !same(mandate.delegate, zeroAddress) && button('Revoke delegate', () => transact('revokeDelegate')))))
-  }
-  if (round.phase === 2 && !closed(round) && positive(round.previousSettlement)) {
-    const vote = account?.canVote && positive(mandate?.deposit) && !round.strikeActive
-    items.push(card('Renewal strike',
-      round.strikeActive ? 'Payments to the incumbent are suspended for this renewal.' : 'Eligible buyers decide whether to suspend payments to the incumbent.',
-      node('div', {},
-        node('progress', { value: round.strikeVotes, max: round.strikeQuorum, 'aria-label': 'Strike votes' }),
-        node('small', {}, count(round.strikeVotes) + ' of ' + count(round.strikeQuorum) + ' votes needed'),
-        vote && actions(button(mandate.strikeVote ? 'Withdraw strike vote' : 'Vote to suspend renewal',
-          () => confirm('Renewal vote', 'This vote changes future payments in this round only.',
-            () => transact('voteStrike', { support: !mandate.strikeVote }, { from: 'home', to: 'forum' }), 'Sign vote'), 'warn'))
-      ), round.strikeActive ? 'alert' : ''))
-  }
-  if (round.phase === 3) {
-    const winner = round.offers.find(offer => offer.id === round.winningQuote)
-    items.push(card('Settlement confirmed', count(round.settledPacks) + ' packs allocated to ' + count(round.settledMembers) + ' buyers.',
-      node('div', {},
-        list([['Winning supplier', short(winner?.supplier)], ['Price per pack', winner ? cost(winner.price) : '—'],
-          ['Escrow paid', coins(round.gross)], ['Agent fee credited', coins(round.fee)],
-          ['Your allocation', account ? count(mandate?.allocatedPacks) + ' packs' : 'Connect wallet']]),
-        mandate?.allocatedPacks && same(winner?.supplier, state.config.fulfilledSupplier)
-          && button('Use an inference pack', () => inferenceRequest(round), 'primary wide'))))
-
-  }
-  return [...items, ...communityBoard(market), ...storefronts(market), ...management(), state.config.collectiveApi.length > 1 && section('Other collectives'),
-    state.config.collectiveApi.length > 1 && collectiveRows()]
+  const tabs = Tabs({ variant: 'underline', label: 'Collective sections', value: pane, class: 'mb-4', items: [
+    { value: 'round', label: 'Round' }, { value: 'picks', label: 'Picks', count: picks || null },
+    { value: 'storefronts', label: 'Storefronts', count: stores || null }
+  ], onChange: value => { state.escrowPane = value; render() } })
+  const body = pane === 'picks' ? communityBoard(market) : pane === 'storefronts' ? storefronts(market) : roundPane(market)
+  return [...head, tabs, ...body]
 }
 
 function signMessage(wallet, message) {
@@ -2482,17 +2815,32 @@ function showOffer(offer) {
   const canAccept = live && !unavailable && offer.review === 1 && positive(account?.mandate?.deposit)
     && account.mandate.acceptedQuote !== offer.id
   const configuredAgent = state.config.agents === 'commons' && state.config.operatorEnabled
+  // The first primary command is shown as a button; everything else moves into the menu.
   const commands = []
-  if (same(state.wallet, market.treasurer) && live) {
-    commands.push(button('Clear bid', () => transact('reviewQuote', { quote: offer.id, approved: true }, { from: 'vault', to: 'forum' }), 'primary', unavailable || offer.review === 1))
-    commands.push(button('Reject bid', () => transact('reviewQuote', { quote: offer.id, approved: false }), 'warn', offer.review === 2))
-  }
   if (canAccept) {
-    commands.push(button('Accept within my mandate', () => transact('acceptQuote', { owner: state.wallet, quote: offer.id }, { from: 'home', to: 'forum' }), 'primary'))
+    commands.push({ primary: true, label: 'Accept within my mandate', icon: 'check',
+      onSelect: () => transact('acceptQuote', { owner: state.wallet, quote: offer.id }, { from: 'home', to: 'forum' }) })
+  }
+  if (canSettle && state.wallet) {
+    commands.push({ primary: true, label: 'Settle accepted commitments', icon: 'badge-check', onSelect: () => confirm('Settle this bid',
+      'Escrow pays the supplier and returns unused funds. Confirm only after checking the funded commitments.',
+      () => transact('settle', { quote: offer.id }, { from: 'vault', to: offer.supplier }), 'Sign settlement') })
+  }
+  if (same(state.wallet, market.treasurer) && live) {
+    if (!unavailable && offer.review !== 1) {
+      commands.push({ primary: true, label: 'Clear bid', icon: 'check-check',
+        onSelect: () => transact('reviewQuote', { quote: offer.id, approved: true }, { from: 'vault', to: 'forum' }) })
+    }
+    if (offer.review !== 2) {
+      commands.push({ label: 'Reject bid', icon: 'x', danger: true, onSelect: () => transact('reviewQuote', { quote: offer.id, approved: false }) })
+    }
+  }
+  if (personalAgent && !unavailable && offer.review === 1) {
+    commands.push({ label: 'Review with my agent', icon: 'sparkles', onSelect: () => requestBrief(offer) })
   }
   if (canAccept && configuredAgent) {
     const allowedToApply = same(account.mandate.delegate, state.config.agentsCanSign?.personal)
-    commands.push(button('Ask personal agent', () => formDialog('Ask your personal agent', [
+    commands.push({ label: 'Ask the operator agent', icon: 'bot', onSelect: () => formDialog('Ask the operator agent', [
       allowedToApply && field('Sign acceptance if the offer fits', 'apply', { type: 'checkbox' }),
       tokenField()
     ], 'Evaluate this bid', async form => {
@@ -2502,23 +2850,22 @@ function showOffer(offer) {
       if (result.transaction) await refresh(false)
       world.journey({ from: 'home', to: 'forum', role: 'personal' })
       notify((result.transaction ? 'Agent signed acceptance. ' : result.accept ? 'Agent accepts. ' : 'Agent declines. ') + result.agent.reason)
-    })))
+    }) })
   }
-  if (personalAgent && !unavailable && offer.review === 1) {
-    commands.push(button('Review with my agent', () => requestBrief(offer)))
-  }
-  if (canSettle && state.wallet) {
-    commands.push(button('Settle accepted commitments', () => confirm('Settle this bid', 'Escrow pays the supplier and returns unused funds. Confirm only after checking the funded commitments.',
-      () => transact('settle', { quote: offer.id }, { from: 'vault', to: offer.supplier }), 'Sign settlement'), 'primary'))
-  }
-  modal('Supplier bid', node('div', {},
-    badge(...offerStatus(offer)),
+  const primary = commands.find(item => item.primary)
+  const rest = commands.filter(item => item !== primary)
+  modal('Supplier bid', node('div', { class: 'form' },
+    node('div', { class: 'card-row' }, lead(supplierLabel(offer), 'store', offer.supplier.toLowerCase()),
+      node('div', {}, node('strong', {}, supplierLabel(offer)), node('small', {}, market.pack)), badge(...offerStatus(offer))),
+    node('div', { class: 'offer-price' }, cost(offer.price), node('small', {}, ' per pack')),
     list([
-      ['Supplier wallet', offer.supplier], ['Price per pack', cost(offer.price)], ['Volume range', count(offer.minPacks) + '–' + count(offer.maxPacks) + ' packs'],
+      ['Supplier wallet', short(offer.supplier)], ['Volume range', count(offer.minPacks) + '–' + count(offer.maxPacks) + ' packs'],
       ['Latency', count(offer.latencyMs) + ' ms'], ['Data retention', offer.retainsData ? 'Required' : 'None'],
       ['Accepted demand', count(packs) + ' packs from ' + count(accepted.length) + ' wallets']
     ]),
-    commands.length ? actions(...commands) : null))
+    commands.length > 0 && node('div', { class: 'form-actions' },
+      rest.length > 0 && menu(rest, { label: 'More bid actions', variant: 'outline' }),
+      primary && button(primary.label, primary.onSelect, { variant: 'primary', icon: primary.icon }))))
 }
 
 function requestSupplierBid() {
@@ -2601,55 +2948,69 @@ function storefronts(market) {
     && !applications.some(item => same(item.supplier, state.wallet))
     ? round.offers.filter(offer => same(offer.supplier, state.wallet) && offerStatus(offer)[1] !== 'red') : []
   return [
-    section('Collective storefronts'),
-    eligibleBids.length > 0 && button('Propose a storefront', () => applyForStorefront(market, eligibleBids), 'primary'),
-    applications.length ? node('div', { class: 'rows' }, applications.map(item => card(item.name, item.benefit,
-      node('div', { class: 'form' },
-        actions(badge(...storefrontStatus[item.status]),
-          node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' approvals required')),
-        node('small', {}, item.sharing === 'demand' ? 'Data terms include a public demand summary.' : 'No demand report.'),
-        item.report && metrics([['Funded wallets', count(item.report.fundedWallets)], ['Committed packs', count(item.report.committedPacks)]]),
-        item.canVote && actions(
-          button(item.myVote === true ? 'Approved by you' : 'Approve storefront', () => voteOnStorefront(market, item, true), '', item.myVote === true),
-          button(item.myVote === false ? 'Declined by you' : 'Decline storefront', () => voteOnStorefront(market, item, false), '', item.myVote === false)
-        )
-      )))) : empty('Storefronts appear near the hall after funded members approve a supplier’s application.')
+    node('p', { class: 'note' }, 'Storefronts open near the hall after funded members approve a supplier’s application.'),
+    eligibleBids.length > 0 && button('Propose a storefront', () => applyForStorefront(market, eligibleBids), { variant: 'primary', block: true, icon: 'store', class: 'mt-3' }),
+    applications.length ? node('div', { class: 'stack mt-3' }, applications.map(item => node('section', { class: 'card' },
+      node('div', { class: 'card-row' }, lead(item.name, 'store', item.supplier),
+        node('div', {}, node('strong', {}, item.name), node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' needed')),
+        badge(...storefrontStatus[item.status])),
+      node('p', {}, item.benefit),
+      node('p', { class: 'note' }, item.sharing === 'demand' ? 'Data terms include a public demand summary.' : 'No demand report.'),
+      item.report && metrics([['Funded wallets', count(item.report.fundedWallets)], ['Committed packs', count(item.report.committedPacks)]]),
+      item.canVote && node('div', { class: 'btn-group mt-3' },
+        button(item.myVote === true ? 'Approved' : 'Approve', () => voteOnStorefront(market, item, true),
+          { variant: item.myVote === true ? 'soft' : 'outline', size: 'sm', icon: 'thumbs-up' }, item.myVote === true),
+        button(item.myVote === false ? 'Declined' : 'Decline', () => voteOnStorefront(market, item, false),
+          { variant: item.myVote === false ? 'soft' : 'ghost', size: 'sm', icon: 'thumbs-down' }, item.myVote === false))
+    ))) : empty('No storefront applications in this round.')
   ]
 }
 
+function openCatalog() {
+  catalog.hidden = false
+  renderCatalog()
+  $('#catalog-search').focus()
+}
+
 function marketView() {
-  const menu = node('nav', { class: 'market-modes', 'aria-label': 'Market sections' },
-    [['suppliers', 'Suppliers'], ['purchases', 'Purchases'], ['organizations', 'Organizations']].map(([mode, label]) =>
-      node('button', { type: 'button', class: 'button', 'aria-pressed': String(state.marketMode === mode), onclick: () => {
-        if (mode === 'purchases') void task(openPurchases)
-        else {
-          state.marketMode = mode
-          void task(() => selectTab('market'))
-        }
-      } }, label)))
-  if (state.marketMode === 'purchases') return [title('Purchases'), menu, purchaseView.error
-    ? card('Purchases unavailable', purchaseView.error, button('Try again', loadPurchases))
-    : purchaseView.data ? purchases.buying(purchaseView.data, purchaseView.drafts, purchaseFocus) : empty('Loading buying proposals and orders…')]
-  if (state.marketMode === 'organizations') return [title('Organizations'), menu, ...organizationWorkspace()]
+  const captions = { suppliers: 'Services and signed bids from suppliers.', purchases: 'Proposals, mandates and orders from your agent.',
+    organizations: 'Offer services to collectives as an organization.' }
+  const tabs = Tabs({ variant: 'underline', label: 'Market sections', value: state.marketMode, class: 'mb-4', items: [
+    { value: 'suppliers', label: 'Suppliers' }, { value: 'purchases', label: 'Purchases' }, { value: 'organizations', label: 'Organizations' }
+  ], onChange: mode => {
+    if (mode === 'purchases') void task(openPurchases)
+    else {
+      state.marketMode = mode
+      void task(() => selectTab('market'))
+    }
+  } })
+  const head = [title('Market', captions[state.marketMode]), tabs]
+  if (state.marketMode === 'purchases') {
+    return [...head, purchaseView.error
+      ? callout('Purchases are unavailable', purchaseView.error, button('Try again', loadPurchases, { variant: 'outline', size: 'sm' }), { icon: 'circle-alert' })
+      : purchaseView.data ? purchases.buying(purchaseView.data, purchaseView.drafts, purchaseFocus) : node('p', { class: 'shimmer' }, 'Loading your purchases…')]
+  }
+  if (state.marketMode === 'organizations') return [...head, ...organizationWorkspace()]
   const market = state.market
   const round = market?.round
   const stores = purchases.marketCards(serviceProducts)
-  if (!round) return [title('Market'), menu, ...stores, !stores.length && empty('No active suppliers yet.')]
+  const services = [section('Services'), stores.length ? node('div', { class: 'product-grid' }, stores) : empty('No services are listed yet.')]
+  if (!round) return [...head, ...services]
   const offers = [...round.offers].sort((a, b) => a.price - b.price)
+  const bidding = round.phase === 2 && !closed(round)
   return [
-    title('Market', market.title),
-    menu,
-    ...stores,
-    button('Browse supplier catalog', () => { catalog.hidden = false; renderCatalog(); $('#catalog-search').focus() }, 'primary wide'),
-    section('Submitted bids', count(offers.length)),
-    round.phase === 2 && !closed(round) && market.account?.supplier && button('Publish a bid', quoteForm, 'wide'),
-    round.phase === 2 && !closed(round) && state.config.operatorEnabled && state.config.agentsCanSign?.supplier
-      && button('Request agent bid', requestSupplierBid, 'wide'),
-    offers.length ? node('div', { class: 'rows' }, offers.map(offer => row(
+    ...head, ...services,
+    section('Signed bids', market.title, offers.length > 0 && iconButton('Open catalog', 'layout-grid', openCatalog, { size: 'sm' }),
+      menu([
+        bidding && market.account?.supplier && { label: 'Publish a bid', icon: 'plus', onSelect: quoteForm },
+        bidding && state.config.operatorEnabled && state.config.agentsCanSign?.supplier && { label: 'Request an agent bid', icon: 'bot', onSelect: requestSupplierBid },
+        state.config?.agents === 'commons' && state.config.operatorEnabled && round.phase === 2 && { label: 'Request bargaining review', icon: 'scale', onSelect: reviewBids }
+      ], { label: 'Bid actions', icon: 'plus', size: 'sm' })),
+    offers.length ? rows(offers.map(offer => row(
       supplierLabel(offer), count(offer.minPacks) + '+ packs · ' + offerStatus(offer)[0],
       node('span', { class: 'price' }, cost(offer.price)),
-      () => showOffer(offer)
-    ))) : empty('Supplier bids will appear after they are signed and published.')
+      () => showOffer(offer), lead(supplierLabel(offer), 'store', offer.supplier.toLowerCase())
+    ))) : empty('Supplier bids appear here once they are signed and published.')
   ]
 }
 
@@ -2662,11 +3023,13 @@ function renderCatalog() {
     .sort((a, b) => a[sort] - b[sort])
   items.replaceChildren(offers.length ? node('div', { class: 'catalog-grid' }, offers.map(offer =>
     node('article', { class: 'offer-card' },
-      node('div', { class: 'offer-top' }, node('small', {}, supplierLabel(offer)), node('h3', {}, state.market.pack)),
-      node('div', { class: 'offer-body' }, node('strong', {}, cost(offer.price)),
-        node('p', { class: 'muted' }, count(offer.minPacks) + '–' + count(offer.maxPacks) + ' packs · ' + offer.latencyMs + ' ms'),
-        badge(...offerStatus(offer)), button('View volume and terms', () => showOffer(offer))))
-  )) : empty('No signed bids match this view.'))
+      node('header', {}, lead(supplierLabel(offer), 'store', offer.supplier.toLowerCase()),
+        node('div', {}, node('strong', {}, supplierLabel(offer)), node('small', {}, state.market.pack)), badge(...offerStatus(offer))),
+      node('div', { class: 'offer-price' }, cost(offer.price), node('small', {}, ' per pack')),
+      node('p', { class: 'note' }, count(offer.minPacks) + '–' + count(offer.maxPacks) + ' packs · ' + offer.latencyMs + ' ms'
+        + (offer.retainsData ? ' · Retains data' : '')),
+      button('View terms', () => showOffer(offer), { variant: 'outline', size: 'sm', block: true })))
+  ) : empty('No signed bids match this view.'))
 }
 
 const events = {
@@ -2714,19 +3077,21 @@ function showActivity(activity) {
   const event = activity.event
   const session = activity.session
   if (event) {
-    const details = Object.entries(event.data).map(([key, value]) => [key.replace(/([A-Z])/g, ' $1'), String(value)])
+    const details = Object.entries(event.data).map(([key, value]) => [key.replace(/([A-Z])/g, ' $1').replace(/^./, letter => letter.toUpperCase()),
+      /^0x[0-9a-f]{40}$/i.test(String(value)) ? short(String(value)) : String(value)])
     const explorer = state.config.chain.explorer
-    modal(activity.heading, node('div', {},
-      list([['Transaction', event.hash], ['Block', event.block], ...details]),
-      explorer && node('a', { class: 'button', href: explorer.replace(/\/$/, '') + '/transaction/' + event.hash,
-        target: '_blank', rel: 'noopener noreferrer' }, 'View transaction')))
+    modal(activity.heading, node('div', { class: 'form' },
+      list([['Transaction', short(event.hash)], ['Block', event.block], ...details]),
+      explorer && node('div', { class: 'form-actions' }, node('a', { class: 'btn btn-outline', href: explorer.replace(/\/$/, '') + '/transaction/' + event.hash,
+        target: '_blank', rel: 'noopener noreferrer' }, 'View transaction', icon('arrow-up-right', { size: 15 })))))
   } else {
     const result = session.report
-    const rows = result.reviewed?.map(item => [short(item.id), item.issue || item.agent.reason]) || []
-    modal(activity.heading, node('div', {},
-      list([['Round', session.round], ['Recorded', activity.note],
-        ...rows, ['Agent response', result.recommendation?.agent.reason || result.agent?.reason || 'No eligible recommendation'],
-        ['Task', result.recommendation?.agent.taskId || result.agent?.taskId || 'See review details']])))
+    const reviewed = result.reviewed?.map(item => [short(item.id), item.issue || item.agent.reason]) || []
+    modal(activity.heading, node('div', { class: 'form' },
+      list([['Round', session.round], ['Recorded', activity.note], ...reviewed]),
+      node('div', { class: 'activity-item' }, node('header', {}, node('strong', {}, 'Agent response')),
+        node('p', {}, result.recommendation?.agent.reason || result.agent?.reason || 'No eligible recommendation'),
+        node('small', {}, 'Task ' + (result.recommendation?.agent.taskId || result.agent?.taskId || 'See review details')))))
   }
 }
 
@@ -2753,44 +3118,126 @@ async function replay(items) {
   for (const item of items) {
     if (active !== playback || state.tab !== 'forum') return
     const duration = world.journey(item)
-    notify('Replay · ' + item.heading)
+    notify('Replay · ' + item.heading, false, { tone: 'info' })
     await sleep(Math.max(1000, duration + 500))
   }
 }
+
+const feedIcons = { purchases: 'shopping-cart', sessions: 'bot', chain: 'link-2' }
 
 function forum() {
   const timeline = state.history
   const tasks = (timeline?.recordings || []).map(sessionRow)
   const logs = (timeline?.logs || []).map(eventRow)
   const replayable = [...logs].slice(0, 6).reverse()
+  const panes = [
+    commerceActivity.length > 0 && { value: 'purchases', label: 'Purchases', count: commerceActivity.length },
+    { value: 'sessions', label: 'Agent sessions', count: tasks.length || null },
+    { value: 'chain', label: 'Chain', count: logs.length || null }
+  ].filter(Boolean)
+  const pane = panes.some(item => item.value === state.forumPane) ? state.forumPane : panes[0].value
+  const feedRow = (item, kind, action) => row(item.heading ?? item.title, item.note ?? item.text, undefined, action, lead(kind, feedIcons[kind], kind))
+  const body = pane === 'purchases'
+    ? rows(commerceActivity.slice(-12).reverse().map(item => feedRow(item, 'purchases', () => world.agentActivities([item], true))))
+    : pane === 'sessions'
+      ? tasks.length ? rows(tasks.map(item => feedRow(item, 'sessions', () => showActivity(item))))
+        : empty('Recorded agent sessions appear after a market task runs.')
+      : logs.length ? rows(logs.map(item => feedRow(item, 'chain', () => showActivity(item))))
+        : empty(timeline ? 'No events in the current history window.' : 'Select a collective to load its events.')
   return [
-    title('Forum', 'Agent decisions and signed actions from the selected collective.'),
-    commerceActivity.length > 0 && section('Collective purchases'),
-    commerceActivity.length > 0 && node('div', { class: 'feed' }, commerceActivity.slice(-7).reverse()
-      .map(item => row(item.title, item.text, '↗', () => world.agentActivities([item], true)))),
-    state.config?.agents === 'commons' && state.config.operatorEnabled && state.market?.round?.phase === 2
-      && button('Request bargaining review', reviewBids, 'primary wide'),
-    section('Agent sessions', tasks.length ? count(tasks.length) : null),
-    tasks.length ? node('div', { class: 'feed' }, tasks.map(item => row(item.heading, item.note, '↗', () => showActivity(item))))
-      : empty('Recorded agent sessions will appear after a market task runs.'),
-    section('Chain activity'),
-    replayable.length > 1 && actions(button('Replay recent actions', () => replay(replayable))),
-    logs.length ? node('div', { class: 'feed' }, logs.map(item => row(item.heading, item.note, '↗', () => showActivity(item))))
-      : empty(timeline ? 'No events in the current history window.' : 'Select a collective to load its events.')
+    title('Forum', state.market ? 'Agent decisions and signed actions in ' + state.market.title + '.' : 'Agent decisions and signed actions.',
+      replayable.length > 1 && iconButton('Replay recent actions on the map', 'play', () => replay(replayable)),
+      menu([state.config?.agents === 'commons' && state.config.operatorEnabled && state.market?.round?.phase === 2
+        && { label: 'Request bargaining review', icon: 'scale', onSelect: reviewBids },
+      { label: 'Show the forum on the map', icon: 'map-pin', onSelect: () => world.inspect('forum') }], { label: 'Forum actions' })),
+    Tabs({ variant: 'underline', label: 'Forum feeds', value: pane, class: 'mb-3', items: panes,
+      onChange: value => { state.forumPane = value; render() } }),
+    body
   ]
+}
+
+function syncTabs() {
+  if (!workspaceTabs) {
+    workspaceTabs = Tabs({ label: 'Workspace views', value: state.tab, items: [
+      { value: 'home', label: 'Home' }, { value: 'discover', label: 'Discover' }, { value: 'collectives', label: 'Collectives' },
+      { value: 'market', label: 'Market' }, { value: 'forum', label: 'Forum' }
+    ], onChange: tab => void task(() => selectTab(tab)) })
+    $('#tabs').append(workspaceTabs)
+  }
+  for (const trigger of workspaceTabs.querySelectorAll('[role=tab]')) {
+    const selected = trigger.dataset.value === state.tab
+    trigger.dataset.state = selected ? 'active' : 'inactive'
+    trigger.setAttribute('aria-selected', String(selected))
+    trigger.tabIndex = selected ? 0 : -1
+  }
+}
+
+function renderWallet() {
+  const wallet = $('#wallet')
+  if (state.wallet) {
+    wallet.className = 'btn btn-outline btn-sm wallet-button'
+    wallet.replaceChildren(node('span', { class: 'wallet-dot' }), node('span', { class: 'wallet-label' }, short(state.wallet)), icon('chevron-down', { size: 14 }))
+    wallet.setAttribute('aria-haspopup', 'menu')
+    wallet.setAttribute('aria-label', 'Wallet ' + short(state.wallet))
+  } else {
+    wallet.className = 'btn btn-primary btn-sm wallet-button'
+    wallet.replaceChildren(icon('wallet', { size: 15 }), node('span', { class: 'wallet-label' }, 'Connect', node('span', { class: 'wallet-label-rest' }, ' wallet')))
+    wallet.removeAttribute('aria-haspopup')
+    wallet.setAttribute('aria-label', 'Connect wallet')
+  }
+}
+
+function renderLauncher() {
+  const idle = $('#agent-launcher .launcher-idle')
+  const design = personalAgent ? JSON.stringify(assetDesigns.avatars.personal ?? 'default') + document.documentElement.dataset.theme : null
+  if (design === launcherDesign) return
+  launcherDesign = design
+  idle.replaceChildren(personalAgent ? avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')) : icon('bot', { size: 24 }))
+  const label = personalAgent ? 'Chat with ' + personalAgent.agent.name : 'Set up your agent'
+  for (const toggle of [$('#agent-launcher'), $('#agent-header')]) {
+    toggle.setAttribute('aria-label', label)
+    toggle.dataset.tooltip = label
+  }
+}
+
+function activityKey() {
+  return [commerceActivity.at(-1)?.id, state.history?.logs?.[0]?.hash, state.history?.recordings?.[0]?._id].join('/')
+}
+
+function renderActivityDot() {
+  const bell = $('#activity')
+  const fresh = activitySeen.key !== null && activityKey() !== activitySeen.key && activityKey() !== '//'
+  let dot = bell.querySelector('.btn-dot')
+  if (fresh && !dot) bell.append(dot = node('span', { class: 'btn-dot' }))
+  else if (!fresh) dot?.remove()
+  if (activitySeen.key === null && (commerceActivity.length || state.history)) activitySeen.key = activityKey()
+}
+
+function openActivity() {
+  const bell = $('#activity')
+  activitySeen.key = activityKey()
+  renderActivityDot()
+  const purchasesFeed = commerceActivity.slice(-4).reverse().map(item => row(item.title, item.text, undefined,
+    () => { sheet.close(); world.agentActivities([item], true) }, lead('purchases', feedIcons.purchases, 'purchases')))
+  const events = (state.history?.logs ?? []).slice(0, 5).map(eventRow).map(item => row(item.heading, item.note, undefined,
+    () => { sheet.close(); showActivity(item) }, lead('chain', feedIcons.chain, 'chain')))
+  const content = node('div', { class: 'contents' },
+    node('div', { class: 'popover-head' }, node('h2', {}, 'Market activity'), state.live && badge('Live', 'green')),
+    node('div', { class: 'popover-body' }, purchasesFeed.length || events.length
+      ? node('div', { class: 'rows' }, purchasesFeed, events) : empty('Purchases and signed actions will show up here.')),
+    node('div', { class: 'popover-foot' }, button('Open the forum', () => { sheet.close(); deskLayout('workspace'); return selectTab('forum') },
+      { variant: 'ghost', block: true, size: 'sm', trailing: 'arrow-right' })))
+  const sheet = popover(bell, content, { label: 'Market activity' })
 }
 
 function render() {
   const views = { home, discover, collectives: state.escrow ? collective : communityWorkspace.view, market: marketView, forum }
-  $('#tabs').querySelectorAll('[data-tab]').forEach(tab => {
-    if (tab.dataset.tab === state.tab) tab.setAttribute('aria-current', 'page')
-    else tab.removeAttribute('aria-current')
-  })
-  $('#wallet').textContent = state.wallet ? short(state.wallet) : 'Connect wallet'
+  syncTabs()
+  renderWallet()
+  renderLauncher()
   if (!state.config) return
   showConnection()
-  $('#footnote').textContent = (state.market ? 'Escrow ' + short(state.market.address) + ' · ' : '')
-    + (state.config.chain.id === 296 ? 'Testnet' : state.config.chain.name)
+  renderActivityDot()
   const map = projectWorld({
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
     wallet: state.wallet ?? state.session, homeLabel: appearance.name, land: state.land,
@@ -2805,7 +3252,9 @@ function render() {
   if (personalAgent && map.home) map.delegated = true
   const drafting = document.activeElement?.id === 'community-draft'
     ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null
+  const scroll = panel.scrollTop
   panel.replaceChildren(...views[state.tab](map).flat().filter(Boolean))
+  panel.scrollTop = scroll
   if (drafting) {
     const field = $('#community-draft')
     field?.focus({ preventScroll: true })
@@ -2817,26 +3266,45 @@ function render() {
   configureLive()
 }
 
-$('#tabs').addEventListener('click', event => {
-  const tab = event.target.closest('[data-tab]')?.dataset.tab
-  if (tab) void task(() => selectTab(tab))
-})
-$('#map-regions').addEventListener('click', switchDistrict)
-$('#wallet').addEventListener('click', () => void task(connectWallet))
-$('#agent-toggle').addEventListener('click', () => {
+function toggleAgent() {
   const workspace = $('.workspace')
-  if ($('.agent-desk-panel').hidden || (workspace.dataset.view === 'workspace' && matchMedia('(max-width: 1120px)').matches)) {
+  if ($('#agent-desk-panel').hidden || (workspace.dataset.view === 'workspace' && matchMedia('(max-width: 1120px)').matches)) {
     void task(personalAgentSetup)
   }
   else agentDesk.close()
+}
+
+$('#map-regions').addEventListener('click', switchDistrict)
+$('#wallet').addEventListener('click', event => {
+  if (!state.wallet) { void task(connectWallet); return }
+  showMenu(event.currentTarget, [
+    { heading: short(state.wallet) + (state.session ? ' · Signed in' : '') },
+    { label: 'Copy address', icon: 'copy', onSelect: async () => { await navigator.clipboard.writeText(state.wallet); notify('Address copied.') } },
+    !state.session && { label: 'Sign in to the market', icon: 'log-in', onSelect: signInToMarket },
+    { label: 'Your public profile', icon: 'id-card', onSelect: myProfile },
+    { label: 'Invite someone', icon: 'user-plus', onSelect: inviteSomeone }
+  ], { label: 'Wallet', onError: error => notify(error.message, true) })
 })
-$('#refresh').addEventListener('click', () => void task(async () => { await refresh(); notify('Market state refreshed.') }))
+$('#settings').addEventListener('click', event => showMenu(event.currentTarget, [
+  { label: 'Appearance', icon: 'palette', onSelect: customizeAppearance },
+  { label: 'Asset workshop', icon: 'paintbrush', onSelect: () => openWorkshop() },
+  { label: 'World map', icon: 'map', onSelect: switchDistrict },
+  { label: document.documentElement.dataset.theme === 'dark' ? 'Day theme' : 'Night theme', icon: document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon',
+    onSelect: () => $('#theme').click() },
+  'separator',
+  { label: 'Refresh market', icon: 'refresh-cw', onSelect: async () => { await refresh(); notify('Market refreshed.') } },
+  { label: 'Agent protocol', icon: 'file-code', onSelect: () => { window.open('/api/agent-protocol', '_blank', 'noopener') } }
+], { label: 'Settings', onError: error => notify(error.message, true) }))
+$('#activity').addEventListener('click', openActivity)
+$('#agent-launcher').addEventListener('click', toggleAgent)
+$('#agent-header').addEventListener('click', toggleAgent)
 $('#dialog-close').addEventListener('click', () => dialog.close())
 $('#catalog-close').addEventListener('click', () => { catalog.hidden = true })
 $('#catalog-search').addEventListener('input', renderCatalog)
 $('#catalog-sort').addEventListener('change', renderCatalog)
+dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close() })
 window.addEventListener('keydown', event => {
-  if (event.key !== 'Escape' || dialog.open) return
+  if (event.key !== 'Escape' || dialog.open || document.querySelector('.menu, .popover')) return
   if (!catalog.hidden) catalog.hidden = true
   else agentDesk.close()
 })
@@ -2869,8 +3337,9 @@ void (async () => {
     }).catch(() => notify('Agent Commons could not restore the linked agent.', true))
   } catch (error) {
     $('#network span').textContent = 'Connection interrupted'
-    $('#network').classList.add('offline')
-    panel.replaceChildren(title('Common Market'), empty(error.message), button('Retry connection', refresh, 'primary wide'))
+    $('#network').dataset.state = 'offline'
+    panel.replaceChildren(title('Common Market', 'The market could not be reached.'), callout('Connection interrupted', error.message,
+      button('Retry connection', refresh, { variant: 'outline', size: 'sm' }), { icon: 'wifi-off' }))
   }
 })()
 

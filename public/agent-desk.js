@@ -1,6 +1,12 @@
+import { cx, icon } from './ui.js'
+
 const locations = {
   home: 'Home', market: 'Supplier quarter', forum: 'Forum', vault: 'Escrow vault',
   collectives: 'Collectives', inference: 'CommonRouter', compute: 'Common OS'
+}
+const whereabouts = {
+  home: 'At home', market: 'At the supplier quarter', forum: 'At the forum', vault: 'At the escrow vault',
+  collectives: 'In the collective district', inference: 'At CommonRouter', compute: 'At Common OS'
 }
 const prompts = ['Walk to the supplier quarter', 'Compare the suppliers', 'Pick a buying plan within 2 USDC']
 
@@ -32,9 +38,9 @@ function asBase64(file) {
   })
 }
 
-export function createDeskUI({ api, node, button, field, actions, notify, formDialog,
-  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onConnect, signWallet,
-  host, toggle, avatar, onLayout, onPresence, onStep, onReference }) {
+export function createDeskUI({ api, node, button, iconButton, menu, field, notify, formDialog, empty: emptyState,
+  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
+  host, toggles, avatar, onLayout, onPresence, onStep, onReference }) {
   let panelName = 'chat'
   let active
   let revision = 0
@@ -49,24 +55,38 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     return '/agents/' + encodeURIComponent(active.agent.id) + '/desk'
   }
 
-  function controls() {
-    return node('nav', { class: 'desk-tabs', 'aria-label': 'Agent desk sections' },
-      ['Chat', 'Sessions', 'Tasks', 'Access'].map(label => node('button', { class: 'button', type: 'button',
-        'aria-pressed': String(label.toLowerCase() === panelName),
-        onclick: () => void open(label.toLowerCase()).catch(error => notify(error.message, true))
-      }, label)))
+  const titles = { sessions: 'Chat history', tasks: 'Tasks and alerts', access: 'Agent settings' }
+
+  function locationLabel() {
+    return [icon('map-pin', { size: 12 }), whereabouts[location] ?? 'In town']
   }
 
-  function display(contents, scroll = false) {
-    host.replaceChildren(node('header', { class: 'desk-head' },
-      currentAgent() && avatar(), node('div', { class: 'desk-heading' },
-        node('h2', { id: 'agent-desk-heading' }, active.agent.name),
-        node('small', { id: 'desk-location' }, currentAgent() ? 'Agent desk · ' + locations[location] : 'Buying and approvals')),
-      button('Map & dashboard', () => onLayout('workspace'), 'desk-workspace-link'),
-      node('button', { type: 'button', class: 'button desk-close', 'aria-label': 'Close agent desk', onclick: close }, '×')),
-    controls(), node('div', { class: scroll ? 'desk-body scrolling' : 'desk-body', 'data-desk-section': panelName }, contents))
+  function header() {
+    const agent = currentAgent()
+    const view = tab => () => open(panelName === tab ? 'chat' : tab)
+    return node('header', { class: 'agent-head' },
+      agent ? avatar() : node('span', { class: 'agent-glyph' }, icon('bot', { size: 18 })),
+      node('div', { class: 'agent-head-text' },
+        node('h2', { id: 'agent-desk-heading' }, agent ? agent.agent.name : 'Your agent'),
+        node('small', { id: 'desk-location' }, agent ? locationLabel() : 'Not connected yet')),
+      node('div', { class: 'agent-head-actions' },
+        agent && [
+          iconButton('New chat', 'square-pen', newChat),
+          iconButton('Chat history', 'history', view('sessions'), { active: panelName === 'sessions' }),
+          iconButton('Tasks and alerts', 'list-todo', view('tasks'), { active: panelName === 'tasks' }),
+          iconButton('Agent settings', 'settings-2', view('access'), { active: panelName === 'access' })
+        ],
+        iconButton('Close', 'x', close)))
+  }
+
+  function display(contents, { padded = false, extra = null } = {}) {
+    const sub = panelName !== 'chat' && currentAgent() && node('div', { class: 'agent-sub' },
+      iconButton('Back to chat', 'arrow-left', () => open('chat'), { size: 'sm' }),
+      node('h3', {}, panelName === 'sessions' && showArchived ? 'Archived chats' : titles[panelName]), extra)
+    host.replaceChildren(...[header(), sub,
+      node('div', { class: cx('agent-body', padded && 'is-padded'), 'data-desk-section': panelName }, contents)].filter(Boolean))
     host.hidden = false
-    toggle.setAttribute('aria-expanded', 'true')
+    for (const toggle of toggles) toggle.setAttribute('aria-expanded', 'true')
     onLayout('desk')
   }
 
@@ -75,16 +95,16 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     revision++
     conversation?.stopRecording()
     host.hidden = true
-    toggle.setAttribute('aria-expanded', 'false')
+    for (const toggle of toggles) toggle.setAttribute('aria-expanded', 'false')
     onLayout('workspace')
-    toggle.focus({ preventScroll: true })
+    toggles.find(toggle => toggle.offsetParent)?.focus({ preventScroll: true })
   }
 
   function setLocation(next) {
     if (!Object.hasOwn(locations, next)) return
     location = next
     const indicator = host.querySelector('#desk-location')
-    if (indicator && currentAgent()) indicator.textContent = 'Agent desk · ' + locations[location]
+    if (indicator && currentAgent()) indicator.replaceChildren(...locationLabel())
   }
 
   function backgroundAction(activity) {
@@ -123,7 +143,12 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
   }
 
   async function open(tab = 'chat', session) {
-    if (!currentAgent()) return onConnect()
+    if (!currentAgent()) {
+      panelName = 'chat'
+      closeDialog()
+      display(onSetup(), { padded: true })
+      return
+    }
     const agent = currentAgent()
     if (active?.agent.id !== agent.agent.id || active?.token !== agent.token) sync()
     active = agent
@@ -133,20 +158,24 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     closeDialog()
     const id = encodeURIComponent(active.agent.id)
     const options = { token: active.token }
-    if (tab === 'access') return display(onAccess(id, options), true)
-    if (tab === 'tasks') return display(onTasks(id, options, runTask), true)
+    if (tab === 'access') return display(onAccess(id, options), { padded: true })
+    if (tab === 'tasks') return display(onTasks(id, options, runTask), { padded: true })
     const path = endpoint()
     if (tab === 'chat') {
       currentSession = session ?? currentSession
       conversation = chats.get(currentSession)
       if (conversation) return openChat()
     }
-    display(node('p', { class: 'desk-loading', role: 'status' }, tab === 'chat' ? 'Opening your conversation…' : 'Loading conversations…'), true)
+    display(node('div', { class: 'agent-loading', role: 'status' }, node('span', { class: 'shimmer' },
+      tab === 'chat' ? 'Opening your conversation…' : 'Loading conversations…')))
     try {
       if (tab === 'sessions') {
         const items = await api(path + '/conversations', options)
         if (current !== revision) return
-        display(sessionList(items, path, options), true)
+        display(sessionList(items, path, options), { padded: true, extra: [
+          iconButton(showArchived ? 'Show recent chats' : 'Show archived chats', 'archive', () => { showArchived = !showArchived; return open('sessions') },
+            { size: 'sm', active: showArchived }),
+          iconButton('New chat', 'plus', newChat, { size: 'sm' })] })
         return
       }
       const thread = await api(path + '?conversation=' + encodeURIComponent(currentSession), options)
@@ -159,8 +188,8 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     } catch (error) {
       if (current !== revision) return
       if (tab === 'chat' && currentSession !== 'default' && error.status === 404) return open('chat', 'default')
-      display(node('div', { class: 'desk-loading' }, node('p', {}, error.message),
-        button('Try again', () => open(tab, session))), true)
+      display(node('div', { class: 'agent-loading' }, node('p', {}, error.message),
+        button('Try again', () => open(tab, session), { variant: 'outline', size: 'sm' })))
     }
   }
 
@@ -184,21 +213,18 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     }
     const visible = items.filter(item => item.archived === showArchived)
     const statuses = { queued: 'Queued', sending: 'Running', review: 'Needs review' }
-    return node('section', { class: 'desk-sessions form' },
-      node('div', { class: 'desk-section-heading' }, node('h3', {}, showArchived ? 'Archived chats' : 'Recent chats'),
-        button('New chat', newChat, 'primary')),
-      visible.length ? visible.map(item => node('article', { class: 'desk-session-item' },
-        node('button', { class: 'desk-session-link', type: 'button', onclick: () => void open('chat', item.id),
-          'aria-current': item.id === currentSession ? 'true' : undefined },
-        node('strong', {}, item.title), node('small', {}, statuses[item.pending] ??
-          (item.updatedAt ? new Date(item.updatedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'No messages yet'))),
-        actions(button('Rename', () => formDialog('Rename chat', [
+    if (!visible.length) return emptyState(showArchived ? 'There are no archived chats.' : 'Your conversations will appear here.')
+    return node('div', { class: 'rows' }, visible.map(item => node('div', { class: 'row', 'aria-current': item.id === currentSession ? 'true' : undefined },
+      node('button', { class: 'social-open', type: 'button', onclick: () => void open('chat', item.id) },
+        node('span', { class: 'row-main' }, node('strong', {}, item.title), node('small', {}, statuses[item.pending] ??
+          (item.updatedAt ? new Date(item.updatedAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'No messages yet')))),
+      menu([
+        { label: 'Rename', icon: 'pencil', onSelect: () => formDialog('Rename chat', [
           field('Chat name', 'title', { value: item.title, maxlength: 76, required: true })
-        ], 'Save name', data => edit(item, { title: data.get('title') })), 'desk-session-action'),
-        button(item.archived ? 'Restore' : 'Archive', () => edit(item, { archived: !item.archived }), 'desk-session-action',
-          ['queued', 'sending'].includes(item.pending)))))
-        : node('p', { class: 'muted' }, showArchived ? 'There are no archived chats.' : 'Your conversations will appear here.'),
-      button(showArchived ? 'Back to recent chats' : 'Archived chats', () => { showArchived = !showArchived; return open('sessions') }, 'source-link'))
+        ], 'Save name', data => edit(item, { title: data.get('title') })) },
+        { label: item.archived ? 'Restore' : 'Archive', icon: item.archived ? 'archive-restore' : 'archive',
+          disabled: ['queued', 'sending'].includes(item.pending), onSelect: () => edit(item, { archived: !item.archived }) }
+      ], { label: 'Chat actions', size: 'sm' }))))
   }
 
   async function runTask(text) {
@@ -231,69 +257,75 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     const seenTools = new Set(messages.flatMap(item => (item.tools ?? []).map(tool => tool.id)))
     const seenReplies = new Set(messages.filter(item => item.role === 'assistant').map(item => item.turn))
     const decisions = new Map()
-    const log = node('div', { class: 'desk-thread', role: 'log', 'aria-label': 'Chat messages', tabindex: '0' })
-    const scroller = node('div', { class: 'desk-scroller' }, log)
-    const input = node('textarea', { name: 'message', rows: 2, maxlength: 2000,
-      placeholder: 'Message your agent…', 'aria-label': 'Message your agent' })
-    const send = node('button', { type: 'submit', class: 'button primary desk-send', 'aria-label': 'Send message', title: 'Send message' }, '↑')
-    const status = node('small', { role: 'status', class: 'desk-status' })
-    const sessionTitle = node('strong', { class: 'desk-chat-title', title: session.title }, session.title)
-    const sessionRow = node('div', { class: 'desk-chat-session' }, sessionTitle, button('New chat', newChat, 'desk-session-action'))
+    const log = node('div', { class: 'chat-log', role: 'log', 'aria-label': 'Chat messages', tabindex: '0' })
+    const scroller = log
+    const input = node('textarea', { name: 'message', rows: 1, maxlength: 2000,
+      placeholder: 'Message ' + name + '…', 'aria-label': 'Message your agent' })
+    const send = node('button', { type: 'submit', class: 'btn btn-primary send', 'aria-label': 'Send message', 'data-tooltip': 'Send' },
+      icon('arrow-up', { size: 16, stroke: 2.25 }))
+    const status = node('small', { role: 'status', class: 'composer-status' })
+    const sessionTitle = node('p', { class: 'chat-title', title: session.title }, session.title)
     const authorization = node('input', { type: 'checkbox', name: 'use-paid' })
     const files = node('input', { type: 'file', multiple: true, hidden: true, accept: '.pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json' })
-    const chips = node('div', { class: 'desk-attachments' })
-    const voice = node('button', { type: 'button', class: 'button desk-composer-action',
-      'aria-label': 'Record voice message', title: 'Record voice message' }, 'Voice')
-    const addFile = node('button', { type: 'button', class: 'button desk-composer-action',
-      'aria-label': 'Attach files', title: 'Attach files', onclick: () => files.click() }, '＋')
-    const form = node('form', { class: 'desk-composer' }, files, chips, input,
-      node('div', { class: 'desk-composer-tools' }, hasAccount() && addFile,
+    const chips = node('div', { class: 'composer-files' })
+    const voice = iconButton('Record voice message', 'mic', () => {}, { size: 'sm' })
+    const addFile = iconButton('Attach files', 'paperclip', () => files.click(), { size: 'sm' })
+    const paid = node('label', { class: 'btn btn-ghost btn-icon btn-sm composer-toggle',
+      'data-tooltip': 'Use one unit from a paid order', 'aria-label': 'Use one unit from a paid order' },
+      authorization, icon('coins', { size: 16 }))
+    const form = node('form', { class: 'composer' }, files, chips, input,
+      node('div', { class: 'composer-bar' }, hasAccount() && addFile,
         hasAccount() && navigator.mediaDevices?.getUserMedia && window.MediaRecorder && voice,
-        hasAccount() && node('label', { class: 'desk-paid', title: 'Allow this message to use one unit from an existing paid order' },
-          authorization, 'Use a paid unit'), send), status)
-    const empty = node('div', { class: 'desk-start' }, avatar(), node('h3', {}, 'What should your agent do?'),
+        hasAccount() && paid, send), status)
+    const empty = node('div', { class: 'chat-empty' }, avatar(), node('h3', {}, 'What should ' + name + ' do?'),
       node('p', {}, 'Ask it to explore the market or put together a proposal.'),
-      prompts.map(prompt => button(prompt, () => {
+      node('div', { class: 'suggestions' }, prompts.map(prompt => button(prompt, () => {
         input.value = prompt
         refreshComposer()
         input.focus()
-      }, 'desk-prompt')))
+      }, { variant: 'outline', size: 'sm' }))))
+    const archived = node('p', { class: 'note chat-archived' }, icon('archive', { size: 14 }), 'This chat is archived. Restore it from chat history to keep going.')
     const elements = new Map()
 
+    function references(refs) {
+      return refs?.length > 0 && node('div', { class: 'refs' }, refs.map(ref => button(ref.label, () => follow(ref), 'link')))
+    }
+
     function activity(tool) {
-      const check = tool.status === 'done' ? '✓' : tool.status === 'failed' ? '!' : '·'
-      return node('div', { class: 'desk-tool', 'data-tool': tool.name, 'data-status': tool.status },
-        node('span', { class: 'desk-tool-status', 'aria-label': tool.status }, check),
-        node('div', {}, node('strong', {}, tool.label), tool.detail && node('small', {}, tool.detail),
-          tool.refs?.length > 0 && node('div', { class: 'desk-references' }, tool.refs
-            .filter(ref => ref.kind !== 'proposal' || !tool.proposal)
-            .map(ref => button(ref.label, () => follow(ref), 'desk-reference')))))
+      const glyph = tool.status === 'done' ? icon('check', { size: 14 })
+        : tool.status === 'failed' ? icon('circle-alert', { size: 14 })
+          : icon('loader-circle', { size: 14, class: 'animate-spin' })
+      return node('div', { class: 'step', 'data-tool': tool.name, 'data-status': tool.status }, glyph,
+        node('div', {}, node('span', { class: 'step-label' }, tool.label), tool.detail && node('small', {}, tool.detail),
+          references(tool.refs?.filter(ref => ref.kind !== 'proposal' || !tool.proposal))))
     }
 
     function entry(item) {
       const user = item.role === 'user'
-      const copy = item.text && !user && !item.live && navigator.clipboard && node('button', {
-        type: 'button', class: 'desk-copy', title: 'Copy reply', 'aria-label': 'Copy reply',
-        onclick: () => void navigator.clipboard.writeText(item.text).then(() => notify('Reply copied.')).catch(() => {})
-      }, 'Copy')
-      return node('article', { class: 'desk-message ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined },
-        node('header', {}, node('strong', {}, user ? 'You' : name), copy),
-        item.tools?.length > 0 && node('div', { class: 'desk-tools' }, item.tools.map(tool => [
-          activity(tool), tool.updates?.length > 0 && node('div', { class: 'desk-updates' }, tool.updates.map(update =>
-            node('article', {}, node('strong', {}, update.title), node('p', {}, update.text),
-              update.ref && button(update.ref.label, () => follow(update.ref), 'desk-reference')))),
+      const latest = item.turn === (pending?.id ?? messages.at(-1)?.turn)
+      const copy = item.text && !user && !item.live && navigator.clipboard && node('div', { class: 'msg-tools' },
+        iconButton('Copy reply', 'copy', () => navigator.clipboard.writeText(item.text).then(() => notify('Reply copied.')).catch(() => {}),
+          { size: 'sm' }))
+      const tools = item.tools ?? []
+      return node('article', { class: 'msg ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined,
+        'aria-label': user ? 'You' : name },
+        tools.length > 0 && node('div', { class: 'steps' }, tools.map(activity)),
+        tools.flatMap(tool => [
+          ...(tool.updates ?? []).map(update => node('div', { class: 'update-note' }, node('strong', {}, update.title), node('p', {}, update.text),
+            update.ref && button(update.ref.label, () => follow(update.ref), 'link'))),
           tool.approval && inlineOrder(tool.approval),
-          tool.action && actionReview(tool.action, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
-          tool.review && proposalCard(tool.review.proposal, tool.review.turn, false, null, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
+          tool.action && actionReview(tool.action, latest),
+          tool.review && proposalCard(tool.review.proposal, tool.review.turn, false, null, latest),
           tool.form === 'check-in' && onCheckIn(),
           tool.form === 'background' && onAutomation(id, tool.suggestion)
-        ]).flat()),
-        item.text && node('div', { class: 'desk-reply' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
-        item.attachments?.length > 0 && node('div', { class: 'desk-attachments' },
-          item.attachments.map(file => node('span', {}, file.name))),
+        ]),
+        item.text && node('div', { class: 'msg-text' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
+        item.attachments?.length > 0 && node('div', { class: 'msg-files' },
+          item.attachments.map(file => node('span', {}, icon('file-text', { size: 12 }), file.name))),
         item.proposal && proposalCard(item.proposal, item.turn),
-        !item.tools?.length && item.queued && button('View queued workload', () => follow({ kind: 'order', id: item.queued })),
-        item.live && !item.text && !item.tools?.length && node('small', { class: 'desk-thinking' }, 'Working on it…'))
+        !tools.length && item.queued && button('View queued workload', () => follow({ kind: 'order', id: item.queued }), 'link'),
+        item.live && !item.text && !tools.length && node('span', { class: 'shimmer' }, 'Working on it…'),
+        copy)
     }
 
     function actionReview(initial, expand) {
@@ -302,28 +334,31 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
         offerTopic: 'Offer topic', text: 'Message', welcome: 'Welcome list', days: 'Days until expiration', wallet: 'Recipient wallet' }
       const path = deskPath + '/actions/' + initial.id
       const summary = node('summary', {}, initial.title)
-      const body = node('div', { class: 'form desk-action-body' })
-      const details = node('details', { class: 'purchase-review desk-action', open: expand || initial.state === 'applied' }, summary, body)
+      const body = node('div', { class: 'stack-sm' })
+      const details = node('details', { class: 'disclosure action-review', open: expand || initial.state === 'applied' }, summary, body)
       let current = decisions.get(initial.id) ?? initial
       let working = false
       const status = node('small', { role: 'status' })
       function paint(action) {
         current = action
-        summary.textContent = action.title + (action.state === 'applied' ? ' · Done' : action.state === 'dismissed' ? ' · Dismissed' : ' · Review')
+        summary.replaceChildren(node('span', {}, action.title),
+          node('span', { class: cx('badge', action.state === 'applied' ? 'badge-success' : action.state === 'dismissed' ? 'badge-neutral' : 'badge-warning') },
+            action.state === 'applied' ? 'Done' : action.state === 'dismissed' ? 'Dismissed' : 'Review'))
         const fields = Object.entries(action.input).flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
           node('dd', {}, typeof value === 'boolean' ? (value ? 'Yes' : 'No') : typeof value === 'object'
             ? Object.entries(value).map(([kind, ids]) => kind + ' · ' + ids.join(', ')).join('\n') : value)])
         const invitation = action.result?.share && new URL('/?' + new URLSearchParams(action.result.share), location.origin).href
-        body.replaceChildren(...[node('dl', {}, fields), action.wallet && node('small', {}, 'Wallet ' + action.wallet),
-          action.state === 'review' && node('div', { class: 'desk-references' },
-            button('Approve action', () => decide('approve'), 'primary'), button('Dismiss', () => decide('dismiss'))),
+        body.replaceChildren(...[node('dl', { class: 'dl' }, fields), action.wallet && node('small', { class: 'note' }, 'Wallet ' + action.wallet),
+          action.state === 'review' && node('div', { class: 'btn-group' },
+            button('Approve', () => decide('approve'), { variant: 'primary', size: 'sm', icon: 'check' }),
+            button('Dismiss', () => decide('dismiss'), { variant: 'ghost', size: 'sm' })),
           action.result?.detail && node('p', {}, action.result.detail),
           invitation && field('Invitation link', 'invitation', { value: invitation, readonly: true }),
           invitation && button('Copy invitation link', async () => {
             await navigator.clipboard.writeText(invitation)
             notify('Invitation link copied.')
-          }),
-          action.result?.refs?.map(ref => button(ref.label, () => follow(ref), 'desk-reference')), status].flat().filter(Boolean))
+          }, { variant: 'outline', size: 'sm', icon: 'copy' }),
+          references(action.result?.refs), status].flat().filter(Boolean))
       }
       async function decide(decision) {
         if (working || current.state !== 'review') return
@@ -391,6 +426,8 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
       send.disabled = !input.value.trim() || uploading || Boolean(recorder) || Boolean(pending && pending.state !== 'review')
       authorization.disabled = Boolean(pending && pending.state !== 'review')
       form.hidden = session.archived
+      sessionTitle.hidden = session.title === 'New chat'
+      archived.hidden = !session.archived
       chips.replaceChildren(...attachments.map(file => node('span', {}, file.name,
         node('button', { type: 'button', 'aria-label': 'Remove ' + file.name, onclick: () => {
           attachments = attachments.filter(item => item.fileId !== file.fileId)
@@ -506,8 +543,10 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
           clearTimeout(recordTimer)
           microphone.getTracks().forEach(track => track.stop())
           recorder = null
-          voice.textContent = 'Voice'
+          voice.replaceChildren(icon('mic'))
+          voice.classList.remove('recording')
           voice.setAttribute('aria-label', 'Record voice message')
+          voice.dataset.tooltip = 'Record voice message'
           if (ended || cancelRecording) { status.textContent = ''; refreshComposer(); return }
           uploading = true
           refreshComposer()
@@ -526,8 +565,10 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
         }
         recording.start()
         recordTimer = setTimeout(() => { if (recording.state === 'recording') recording.stop() }, 90000)
-        voice.textContent = 'Stop'
+        voice.replaceChildren(icon('square'))
+        voice.classList.add('recording')
         voice.setAttribute('aria-label', 'Stop recording')
+        voice.dataset.tooltip = 'Stop recording'
         status.textContent = 'Recording your voice…'
         refreshComposer()
       } catch {
@@ -604,7 +645,7 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     else { paint(true); refreshComposer() }
     pollSoon()
     return {
-      element: node('div', { class: 'desk-chat' }, sessionRow, scroller, form),
+      element: node('div', { class: 'chat' }, sessionTitle, scroller, form, archived),
       scroll,
       ask(text) {
         if (session.archived) { notify('Restore this chat from Sessions before sending a message.'); return }
@@ -635,5 +676,5 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     }
   }
 
-  return { open, close, sync, backgroundAction }
+  return { open, close, sync, backgroundAction, ask: runTask }
 }

@@ -1,10 +1,14 @@
+import { icon } from './ui.js'
+
 const price = amount => new Intl.NumberFormat(undefined, { maximumFractionDigits: 6, minimumFractionDigits: 2 }).format(amount / 1e6) + ' USDC'
+const serviceIcons = { inference: 'brain', compute: 'cpu' }
+const receipt = hash => 'https://sepolia.basescan.org/tx/' + hash
 const labels = {
   open: 'Looking for a group', negotiating: 'Bargaining', ordered: 'Offer accepted by your agent',
   'payment-review': 'Payment needs review', paid: 'Paid', withdrawn: 'Withdrawn', expired: 'Expired', closed: 'Closed'
 }
 export function createPurchases({ api, node, button, field, modal, actions, card, notify, formDialog, inlineForm,
-  select, hasAccount, onMotion, closeDialog, onConnect, connectExternal, onBuying, onReference }) {
+  select, iconButton, menu, callout, section, empty, badge, rows, lead, hasAccount, onMotion, closeDialog, onConnect, connectExternal, onBuying, onReference }) {
   let catalog = []
   async function products() {
     catalog = await api('/commerce/catalog')
@@ -16,40 +20,40 @@ export function createPurchases({ api, node, button, field, modal, actions, card
     const supplier = proposal.supplier ?? product?.name ?? proposal.service
     const unit = proposal.unit ?? product?.unit ?? 'unit'
     const summary = node('summary', {}, saved ? 'View purchase progress' : 'Review buying terms')
-    const review = node('details', { class: 'purchase-review' }, summary)
-    const body = node('div', { class: 'purchase-review-body' })
+    const review = node('details', { class: 'disclosure' }, summary)
+    const body = node('div', { class: 'stack-sm' })
     review.append(body)
-    const link = (kind, id, label) => button(label, () => onReference({ kind, id }))
+    const link = (kind, id, label) => button(label, () => onReference({ kind, id }), 'link')
     function prepared(order) {
       summary.textContent = 'Payment details'
       body.replaceChildren(inlineOrder(order))
     }
     function savedView(mandate, product) {
       summary.textContent = 'View purchase progress'
-      body.replaceChildren(node('div', { class: 'form' },
-        node('p', {}, mandate.status === 'open' && !expired(mandate)
-          ? 'Your agent is waiting for ' + product.minimumBuyers + ' funded buyers.' : mandateStatus(mandate)),
-        actions(convertButton(mandate, product, prepared), link('mandate', mandate.id, 'View mandate'))))
+      body.replaceChildren(node('p', { class: 'note' }, mandate.status === 'open' && !expired(mandate)
+        ? 'Your agent is waiting for ' + product.minimumBuyers + ' funded buyers.' : mandateStatus(mandate)),
+      actions(convertButton(mandate, product, prepared), link('mandate', mandate.id, 'View mandate')))
     }
     review.addEventListener('toggle', async () => {
       if (!review.open || body.childNodes.length) return
       if (!hasAccount()) {
-        body.replaceChildren(node('p', {}, 'Connect your Agent Commons account to approve a purchase.'),
-          button('Connect account', onConnect))
+        body.replaceChildren(node('p', { class: 'note' }, 'Connect your Agent Commons account to approve a purchase.'),
+          button('Connect account', onConnect, { variant: 'primary', size: 'sm' }))
         return
       }
-      body.textContent = 'Loading your buying settings…'
+      body.replaceChildren(node('span', { class: 'shimmer' }, 'Loading your buying settings…'))
       try {
         const snapshot = await api('/commerce/desk')
         const product = snapshot.products.find(item => item.id === proposal.service)
-        if (!product) { body.textContent = 'This supplier is unavailable.'; return }
+        if (!product) { body.replaceChildren(node('p', { class: 'note' }, 'This supplier is unavailable.')); return }
         const saved = snapshot.mandates.find(row => row.sourceTurn === turn) ?? snapshot.mandates.find(row => row.service === product.id
           && ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status) && !expired(row))
         if (saved) {
           const order = snapshot.orders.find(row => row.mandate === saved.id)
           if (order) { prepared(order); return }
           if (saved.mode === 'direct' && saved.status === 'ordered' && !expired(saved) && saved.sourceTurn === turn) {
-            body.replaceChildren(button('Resume checkout', async () => prepared(await submitDirect(product, { sourceTurn: turn })), 'primary'))
+            body.replaceChildren(button('Resume checkout', async () => prepared(await submitDirect(product, { sourceTurn: turn })),
+              { variant: 'primary', size: 'sm' }))
             return
           }
           savedView(saved, product)
@@ -57,23 +61,25 @@ export function createPurchases({ api, node, button, field, modal, actions, card
         }
         showTerms(body, snapshot, product, proposal, turn, prepared, mandate => savedView(mandate, product))
       } catch (error) {
-        body.replaceChildren(node('p', {}, error.message), button('Try again', () => {
+        body.replaceChildren(node('p', { class: 'note' }, error.message), button('Try again', () => {
           body.replaceChildren()
           review.open = false
           requestAnimationFrame(() => { review.open = true })
-        }))
+        }, { variant: 'outline', size: 'sm' }))
       }
     })
     review.open = expanded
-    return node('article', { class: 'desk-proposal', 'data-purchase': turn, tabindex: '-1' },
-      node('header', {}, node('span', { class: 'desk-draft' }, saved ? (saved.mode === 'direct' ? 'Checkout' : 'Mandate') : 'Draft'), node('strong', {}, supplier)),
-      node('div', { class: 'desk-proposal-total' }, node('strong', {}, price(proposal.quantity * proposal.ceiling)), node('small', {}, 'Maximum total')),
-      node('dl', {},
+    const stage = saved ? (saved.mode === 'direct' ? 'Checkout' : 'Group buy') : 'Draft'
+    return node('article', { class: 'proposal', 'data-purchase': turn, tabindex: '-1' },
+      node('header', {}, lead(supplier, serviceIcons[proposal.service] ?? 'shopping-bag', proposal.service),
+        node('strong', {}, supplier), badge(stage, saved ? 'blue' : '')),
+      node('div', { class: 'proposal-total' }, node('strong', {}, price(proposal.quantity * proposal.ceiling)), node('small', {}, 'Maximum total')),
+      node('dl', { class: 'dl' },
         node('dt', {}, 'Quantity'), node('dd', {}, proposal.quantity + ' ' + unit + (proposal.quantity === 1 ? '' : 's')),
         node('dt', {}, 'Cap per unit'), node('dd', {}, price(proposal.ceiling))),
-      inDashboard && proposal.instruction ? node('p', {}, proposal.instruction) : null,
+      inDashboard && proposal.instruction ? node('p', { class: 'note' }, proposal.instruction) : null,
       review,
-      !inDashboard && link('proposal', turn, 'View in Purchases'))
+      !inDashboard && link('proposal', turn, 'View in purchases'))
   }
 
   const expired = row => row.expires && new Date(row.expires) <= new Date()
@@ -83,14 +89,12 @@ export function createPurchases({ api, node, button, field, modal, actions, card
 
   function convertButton(row, product, onOrder) {
     if (row.status !== 'open' || expired(row) || !product || product.listPrice > row.ceiling) return null
-    return button('Buy now instead', async () => onOrder(await submitDirect(product, { mandate: row.id })), 'primary')
+    return button('Buy now instead', async () => onOrder(await submitDirect(product, { mandate: row.id })), { variant: 'primary', size: 'sm' })
   }
 
-  function copyCheckout(order) {
-    return order.checkout && button('Copy x402 checkout URL', async () => {
-      await navigator.clipboard.writeText(order.checkout)
-      notify('Checkout URL copied for your external agent.')
-    })
+  async function copyCheckout(order) {
+    await navigator.clipboard.writeText(order.checkout)
+    notify('Checkout link copied for your external agent.')
   }
 
   async function approveOrder(order) {
@@ -101,17 +105,25 @@ export function createPurchases({ api, node, button, field, modal, actions, card
 
   function usePaid(order) {
     return order.state === 'paid' && order.remaining > 0 && button(order.service === 'inference' ? 'Use a model credit' : 'Run a compute job',
-      () => useOrder(order), 'primary')
+      () => useOrder(order), { variant: 'primary', size: 'sm', icon: 'play' })
+  }
+
+  function orderStatus(row) {
+    if (row.state === 'paid') return ['Paid', 'green']
+    if (row.state === 'waiting') return waiting(row) ? ['Awaiting payment', 'amber'] : ['Expired', '']
+    if (['settling', 'uncertain'].includes(row.state)) return ['Checking payment', 'blue']
+    return [row.state, '']
   }
 
   function inlineOrder(order) {
-    const info = node('div', { class: 'form' })
+    const info = node('div', { class: 'stack-sm' })
     const open = () => onReference({ kind: 'order', id: order.id })
     const supplier = catalog.find(item => item.id === order.service)?.name ?? order.service
+    const element = node('article', { class: 'proposal', 'data-order': order.id })
     function paint(row = order) {
       const unit = catalog.find(item => item.id === row.service)?.unit ?? (row.service === 'compute' ? 'compute minute' : 'model credit')
-      const feedback = node('small', { role: 'status' })
-      const confirm = waiting(row) && !row.external && button('Approve & pay ' + price(row.amount), async () => {
+      const feedback = node('small', { role: 'status', class: 'note' })
+      const confirm = waiting(row) && !row.external && button('Approve and pay ' + price(row.amount), async () => {
         confirm.disabled = true
         feedback.textContent = 'Confirming your wallet payment…'
         try {
@@ -119,112 +131,140 @@ export function createPurchases({ api, node, button, field, modal, actions, card
           paint(payment)
           if (payment.state === 'waiting') info.querySelector('[role=status]').textContent = 'Payment needs review. Check your agent wallet and try again.'
         } catch (error) { confirm.disabled = false; feedback.textContent = error.message }
-      }, 'primary')
-      info.replaceChildren(...[node('p', {}, row.quantity + ' ' + unit + (row.quantity === 1 ? '' : 's') + ' · ' + price(row.amount)),
-        row.state === 'paid'
-          ? node('small', {}, 'Payment confirmed on Base Sepolia · ' + row.remaining + ' units ready to use')
-          : node('small', {}, waiting(row) ? 'Pay the exact total in test USDC on Base Sepolia.'
-            : row.state === 'waiting' ? 'This checkout expired. Start a new purchase from the catalog.' : 'Payment status ' + row.state),
-        waiting(row) && row.payer && node('code', { class: 'desk-wallets' }, row.payer),
-        confirm, waiting(row) && copyCheckout(row), feedback, usePaid(row),
+      }, { variant: 'primary', icon: 'check', block: true })
+      const [status, tone] = orderStatus(row)
+      element.replaceChildren(node('header', {}, lead(supplier, serviceIcons[row.service] ?? 'receipt', row.service),
+        node('strong', {}, supplier), badge(status, tone)), info)
+      info.replaceChildren(...[
+        node('div', { class: 'proposal-total' }, node('strong', {}, price(row.amount)),
+          node('small', {}, row.quantity + ' ' + unit + (row.quantity === 1 ? '' : 's'))),
+        node('p', { class: 'note' }, row.state === 'paid' ? 'Payment confirmed on Base Sepolia. ' + row.remaining + ' units are ready to use.'
+          : waiting(row) ? 'Pay the exact total in test USDC on Base Sepolia.'
+            : row.state === 'waiting' ? 'This checkout expired. Start a new purchase from the catalog.' : 'Payment status: ' + row.state),
+        waiting(row) && row.payer && node('code', { class: 'secret' }, row.payer),
+        confirm, usePaid(row),
         ['settling', 'uncertain'].includes(row.state) && button('Check payment receipt', async () => {
-          const result = await api('/commerce/orders/' + row.id + '/check-payment', { body: {} })
-          paint(result)
-        }),
-        row.transaction && node('a', { class: 'button', href: 'https://sepolia.basescan.org/tx/' + row.transaction,
-          target: '_blank', rel: 'noopener noreferrer' }, 'Onchain receipt'),
-        button('View order in Purchases', open)].filter(Boolean))
+          paint(await api('/commerce/orders/' + row.id + '/check-payment', { body: {} }))
+        }, { variant: 'outline', size: 'sm' }),
+        feedback,
+        actions(button('View order', open, 'link'),
+          waiting(row) && row.checkout && button('Copy x402 checkout link', () => copyCheckout(row), 'link'),
+          row.transaction && node('a', { class: 'btn btn-link btn-sm', href: receipt(row.transaction), target: '_blank', rel: 'noopener noreferrer' },
+            'Onchain receipt'))].filter(Boolean))
     }
     paint()
-    return card('Payment approval · ' + supplier, null, info, 'desk-inline-payment')
+    return element
   }
 
   function buying(details, drafts, focused) {
     const products = details.products
     const hasWallet = details.wallets.length > 0
-    return node('div', { class: 'form' },
-      drafts.length > 0 && node('section', { class: 'desk-purchases' },
-        node('h3', {}, 'Buying proposals'), drafts.slice(0, 8).map(item => proposalCard(item.proposal, item.turn, true,
-          details.mandates.find(row => row.sourceTurn === item.turn), focused?.id === item.turn))),
-      !hasAccount() && card('Connect your account to buy', 'Verified account linking connects your buying agent and its spending permissions.',
-        actions(button('Connect account', onConnect))),
-      hasAccount() && !hasWallet && card('Your agent’s test wallet', 'Create a Base Sepolia wallet for USDC purchases.',
-        actions(button('Create test wallet', async () => { await api('/commerce/wallet', { body: {} }); await onBuying() }))),
-      hasWallet && card('Base Sepolia wallets', 'Fund one of these agent wallets with test USDC before authorizing a purchase.',
-        node('div', { class: 'desk-wallets' }, details.wallets.map(wallet => node('code', {}, wallet.address)))),
-      hasAccount() && card('External agent', details.external ? details.external.name + ' · ' + details.external.wallet
-        : 'Connect a wallet you control to give an external agent access to its market orders.',
-      actions(button(details.external ? 'Rotate connection key' : 'Connect external agent', connectExternal),
-        details.external && button('Revoke', async () => {
-          await api('/commerce/external/revoke', { body: {} }); await onBuying()
-        }))),
-      products.map(product => card(product.name, price(product.listPrice) + ' list price per ' + product.unit,
-        actions(button('Buy or start a group buy', () => newPurchase(details, product), 'primary')))),
-      details.mandates.length > 0 && node('h3', {}, 'Mandates'),
-      details.mandates.map(row => node('article', { class: 'desk-line', 'data-purchase': row.id, tabindex: '-1' },
-        node('div', {}, node('strong', {}, (products.find(item => item.id === row.service)?.name ?? row.service) + ' · ' + row.quantity),
-          node('small', {}, mandateStatus(row) + ' · ' + price(row.quantity * row.ceiling) + ' total cap'),
-          row.instruction && row.id === focused?.id && node('small', {}, row.instruction)),
-        actions(convertButton(row, products.find(item => item.id === row.service), order => onReference({ kind: 'order', id: order.id })),
-        !expired(row) && ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status) && button('Withdraw', async () => {
-          await api('/commerce/mandates/' + row.id + '/withdraw', { body: {} })
-          await onBuying()
-        })))),
-      details.orders.length > 0 && node('h3', {}, 'Orders'),
-      details.orders.map(order => orderCard(order, products)))
+    const productFor = row => products.find(item => item.id === row.service)
+    const live = row => !expired(row) && ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status)
+    const mandates = details.mandates.map(row => {
+      const product = productFor(row)
+      const name = product?.name ?? row.service
+      const convert = row.status === 'open' && !expired(row) && product && product.listPrice <= row.ceiling
+      return node('div', { class: 'row', 'data-purchase': row.id, tabindex: '-1' }, lead(name, serviceIcons[row.service] ?? 'users', row.service),
+        node('span', { class: 'row-main' }, node('strong', {}, name + ' · ' + row.quantity),
+          node('small', { class: row.id === focused?.id ? 'wrap' : '' }, row.id === focused?.id && row.instruction
+            ? row.instruction : mandateStatus(row) + ' · ' + price(row.quantity * row.ceiling) + ' cap')),
+        menu([
+          convert && { label: 'Buy now instead', icon: 'shopping-cart', onSelect: async () => {
+            const order = await submitDirect(product, { mandate: row.id })
+            onReference({ kind: 'order', id: order.id })
+          } },
+          live(row) && { label: 'Withdraw', icon: 'undo-2', danger: true, onSelect: async () => {
+            await api('/commerce/mandates/' + row.id + '/withdraw', { body: {} })
+            await onBuying()
+          } }
+        ], { label: 'Group buy actions', size: 'sm' }))
+    })
+    const nothing = !drafts.length && !details.orders.length && !details.mandates.length
+    return [
+      !hasAccount() && callout('Connect your account to buy', 'Linking your Agent Commons account lets your agent buy within the limits you set.',
+        button('Connect account', onConnect, { variant: 'primary', size: 'sm' }), { icon: 'link' }),
+      hasAccount() && !hasWallet && !details.external && callout('Create a test wallet', 'Your agent pays with test USDC on Base Sepolia.',
+        button('Create test wallet', async () => { await api('/commerce/wallet', { body: {} }); await onBuying() }, { variant: 'primary', size: 'sm' }),
+        { icon: 'wallet' }),
+      nothing && empty('Proposals, group buys and orders from your agent appear here.'),
+      drafts.length > 0 && section('Proposals', String(Math.min(drafts.length, 8))),
+      drafts.length > 0 && node('div', { class: 'stack-sm' }, drafts.slice(0, 8).map(item => proposalCard(item.proposal, item.turn, true,
+        details.mandates.find(row => row.sourceTurn === item.turn), focused?.id === item.turn))),
+      details.orders.length > 0 && section('Orders', String(details.orders.length)),
+      details.orders.length > 0 && node('div', { class: 'stack-sm' }, details.orders.map(order => orderCard(order, products))),
+      mandates.length > 0 && section('Group buys', String(mandates.length)),
+      mandates.length > 0 && rows(mandates),
+      products.length > 0 && section('Start a purchase'),
+      products.length > 0 && rows(products.map(product => row(product.name, price(product.listPrice) + ' per ' + product.unit,
+        () => newPurchase(details, product), serviceIcons[product.id] ?? 'package', product.id))),
+      hasAccount() && node('p', { class: 'note mt-4' }, 'Agent wallets and external agent keys are in ',
+        button('agent settings', () => onReference({ kind: 'desk', id: 'access' }), 'link'), '.')
+    ].filter(Boolean)
+  }
+
+  function row(heading, sub, action, iconName, key) {
+    return node('button', { class: 'row', type: 'button', onclick: () => void Promise.resolve(action()).catch(error => notify(error.message, true)) },
+      lead(heading, iconName, key), node('span', { class: 'row-main' }, node('strong', {}, heading), node('small', {}, sub)),
+      node('span', { class: 'row-end' }, icon('chevron-right', { size: 16 })))
   }
 
   function orderCard(order, products) {
     const product = products.find(item => item.id === order.service)
-    const element = card(product?.name ?? order.service, order.quantity + ' units · ' + price(order.amount), node('div', { class: 'form' },
-      node('small', {}, order.state === 'paid' ? 'Paid on Base Sepolia · ' + order.remaining + ' market units available'
-        : order.state === 'waiting' ? (waiting(order) ? 'Waiting for payment' : 'Checkout expired') : order.state),
-      order.workStatus && node('small', {}, 'Agent workload · ' + order.workStatus),
-      actions(
-        waiting(order) && !order.external && button('Approve & pay ' + price(order.amount), async () => {
-          const result = await approveOrder(order)
-          notify(result.state === 'paid' ? 'USDC payment confirmed.' : 'Payment needs review. Check your agent wallet.')
-          await onBuying()
-        }, 'primary'),
-        waiting(order) && copyCheckout(order), usePaid(order),
-        ['uncertain', 'settling'].includes(order.state) && button('Check payment', async () => {
-          const refreshed = await api('/commerce/orders/' + order.id + '/check-payment', { body: {} })
-          notify(refreshed.state === 'paid' ? 'USDC payment confirmed.' : 'Settlement is still being checked.')
-          await onBuying()
-        }),
-        order.state === 'paid' && order.service === 'inference' && button('Create API key', async () => {
-          const result = await api('/commerce/orders/' + order.id + '/router-key', { body: {} })
-          modal('CommonRouter API key', node('div', { class: 'form' }, node('p', {}, 'This key expires after 24 hours. Copy it now to connect an external agent.'),
-            node('code', { class: 'desk-key' }, result.key),
-            node('small', {}, 'Model API ' + result.endpoint),
-            node('small', {}, 'Use order ' + order.id + ' in the X-Common-Router-Order request header.'),
-            actions(button('Copy key', async () => { await navigator.clipboard.writeText(result.key); notify('API key copied.') }),
-              button('Return to your orders', () => onBuying()))))
-        }),
-        order.transaction && node('a', { class: 'button', href: 'https://sepolia.basescan.org/tx/' + order.transaction,
-          target: '_blank', rel: 'noopener noreferrer' }, 'Onchain receipt')),
-      order.result?.text && node('p', { class: 'desk-result' }, order.result.text)))
-    element.dataset.purchase = order.id
-    element.tabIndex = -1
-    return element
+    const name = product?.name ?? order.service
+    const [status, tone] = orderStatus(order)
+    const createKey = async () => {
+      const result = await api('/commerce/orders/' + order.id + '/router-key', { body: {} })
+      modal('CommonRouter API key', node('div', { class: 'stack' },
+        node('p', {}, 'This key expires after 24 hours. Copy it now to connect an external agent.'),
+        node('code', { class: 'secret' }, result.key),
+        node('dl', { class: 'dl' }, node('dt', {}, 'Model API'), node('dd', {}, result.endpoint),
+          node('dt', {}, 'Order header'), node('dd', {}, 'X-Common-Router-Order: ' + order.id)),
+        node('div', { class: 'form-actions' }, button('Back to orders', () => onBuying(), 'ghost'),
+          button('Copy key', async () => { await navigator.clipboard.writeText(result.key); notify('API key copied.') }, 'primary'))))
+    }
+    const primary = waiting(order) && !order.external
+      ? button('Approve and pay ' + price(order.amount), async () => {
+        const result = await approveOrder(order)
+        notify(result.state === 'paid' ? 'USDC payment confirmed.' : 'Payment needs review. Check your agent wallet.')
+        await onBuying()
+      }, { variant: 'primary', size: 'sm' })
+      : usePaid(order) || (['uncertain', 'settling'].includes(order.state) && button('Check payment', async () => {
+        const refreshed = await api('/commerce/orders/' + order.id + '/check-payment', { body: {} })
+        notify(refreshed.state === 'paid' ? 'USDC payment confirmed.' : 'Settlement is still being checked.')
+        await onBuying()
+      }, { variant: 'outline', size: 'sm' }))
+    const more = menu([
+      waiting(order) && order.checkout && { label: 'Copy x402 checkout link', icon: 'copy', onSelect: () => copyCheckout(order) },
+      order.state === 'paid' && order.service === 'inference' && { label: 'Create API key', icon: 'key-round', onSelect: createKey },
+      order.transaction && { label: 'Onchain receipt', icon: 'external-link', onSelect: () => { window.open(receipt(order.transaction), '_blank', 'noopener') } }
+    ], { label: 'Order actions', size: 'sm' })
+    return node('article', { class: 'card', 'data-purchase': order.id, tabindex: '-1' },
+      node('div', { class: 'card-row' }, lead(name, serviceIcons[order.service] ?? 'receipt', order.service),
+        node('div', {}, node('strong', {}, name), node('small', {}, order.quantity + ' units · ' + price(order.amount))),
+        badge(status, tone), more),
+      order.state === 'paid' && node('p', { class: 'note' }, order.remaining + ' units available'),
+      order.workStatus && node('p', { class: 'note' }, 'Agent workload: ' + order.workStatus),
+      order.result?.text && node('p', { class: 'result' }, order.result.text),
+      primary)
   }
 
   function showTerms(body, snapshot, product, proposed, sourceTurn, onOrder, onMandate) {
     if (!snapshot.wallets.length && !snapshot.external) {
-      body.replaceChildren(node('p', {}, 'Create a Base Sepolia wallet for your agent to pay with test USDC.'),
+      body.replaceChildren(node('p', { class: 'note' }, 'Create a Base Sepolia wallet for your agent to pay with test USDC.'),
         button('Create test wallet', async () => {
           const wallets = await api('/commerce/wallet', { body: {} })
           showTerms(body, { ...snapshot, wallets }, product, proposed, sourceTurn, onOrder, onMandate)
-        }, 'primary'))
+        }, { variant: 'primary', size: 'sm' }))
       return
     }
     const requestId = crypto.randomUUID()
     const withinCap = (proposed.ceiling ?? product.listPrice) >= product.listPrice
     const mode = select('Purchase option', 'purchaseMode', [...(withinCap ? [['direct', 'Buy now at list price']] : []),
       ['group', 'Join a group buy']], withinCap ? 'direct' : 'group')
-    const explanation = node('small', {})
-    const total = node('p', { class: 'desk-mandate-total', role: 'status' })
-    const groupTerms = node('fieldset', { class: 'purchase-group-terms' },
+    const explanation = node('small', { class: 'note' })
+    const total = node('p', { class: 'purchase-total', role: 'status' })
+    const groupTerms = node('fieldset', {},
       field('Maximum USDC per ' + product.unit, 'cap', { type: 'number', min: .000001, max: product.listPrice / 1e6,
         step: .000001, value: (proposed.ceiling ?? product.listPrice) / 1e6, required: true }),
       node('label', {}, 'Buying preferences', node('textarea', { name: 'instruction', rows: 2, maxlength: 600 }, proposed.instruction ?? '')),
@@ -306,28 +346,26 @@ export function createPurchases({ api, node, button, field, modal, actions, card
         prompt: data.get('prompt'), ...(inference ? { model: data.get('model') } : { operation: data.get('operation') })
       } })
       onMotion({ from: order.service, to: 'home', role: 'inference' })
-      modal(inference ? result.model : 'Common OS result', node('div', { class: 'form' },
-        node('p', { class: 'desk-result' }, result.text),
-        result.computer && node('small', {}, 'Runtime ' + result.computer),
-        actions(button('Return to your orders', () => onBuying()), button('Close', closeDialog))))
+      modal(inference ? result.model : 'Common OS result', node('div', { class: 'stack' },
+        node('p', { class: 'result' }, result.text),
+        result.computer && node('small', { class: 'note' }, 'Runtime ' + result.computer),
+        node('div', { class: 'form-actions' }, button('Close', closeDialog, 'ghost'), button('Back to orders', () => onBuying(), 'primary'))))
       return { keepOpen: true }
     })
   }
 
   function marketCards(items) {
-    return items.map(item => {
-      const element = card(item.name, price(item.listPrice) + ' list price per ' + item.unit,
-        actions(button('Buy or start a group buy', async () => {
-          if (!hasAccount()) return onConnect()
-          const snapshot = await api('/commerce/desk')
-          const product = snapshot.products.find(row => row.id === item.id)
-          if (!product) throw new Error('This supplier is unavailable.')
-          return newPurchase(snapshot, product)
-        }, 'primary')))
-      element.id = 'market-service-' + item.id
-      element.tabIndex = -1
-      return element
-    })
+    return items.map(item => node('article', { class: 'offer-card', id: 'market-service-' + item.id, tabindex: '-1' },
+      node('header', {}, lead(item.name, serviceIcons[item.id] ?? 'package', item.id),
+        node('div', {}, node('strong', {}, item.name), node('small', {}, 'Sold per ' + item.unit))),
+      node('div', { class: 'offer-price' }, price(item.listPrice).replace(' USDC', ''), node('small', {}, ' USDC list price')),
+      button('Buy', async () => {
+        if (!hasAccount()) return onConnect()
+        const snapshot = await api('/commerce/desk')
+        const product = snapshot.products.find(row => row.id === item.id)
+        if (!product) throw new Error('This supplier is unavailable.')
+        return newPurchase(snapshot, product)
+      }, { variant: 'outline', size: 'sm', icon: 'shopping-cart', block: true })))
   }
 
   return { products, buying, marketCards, proposalCard, inlineOrder }

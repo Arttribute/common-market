@@ -41,6 +41,8 @@ pnpm local
 
 `pnpm local` starts an isolated Anvil chain and MongoDB instance with a fresh empty collective. It writes test wallet details to the ignored `.env.local-wallets` file. The first account is the registrar and coordinator. The second is the treasurer. Set `LOCAL_MONGODB_URI` to use a running local MongoDB instead.
 
+The page needs no bundler. `pnpm build:ui` compiles `styles/market.css` with Tailwind into `public/market.css` and writes the Lucide icons the page uses to `public/icons.js`. Run it after changing styles or icon names. `pnpm deploy:web` runs it first. Fonts are served from `public/fonts` because the content policy allows no outside sources.
+
 `pnpm smoke` creates its own test chain and database. With an Agent Commons runtime configuration in `.env.market-runtime`, it exercises live supplier, treasurer, bargaining, personal and inference agents. It checks duplicate admission, signed escrow and bids, settlement, and inference redemption replay. The contract tests cover strike quorum, a suspended payment, delegate revocation and refunds.
 
 ### Runtime

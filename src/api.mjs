@@ -50,6 +50,11 @@ const publicFiles = {
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/buildings.js': ['buildings.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
+  '/ui.js': ['ui.js', 'text/javascript; charset=utf-8'],
+  '/icons.js': ['icons.js', 'text/javascript; charset=utf-8'],
+  '/fonts/space-grotesk.woff2': ['fonts/space-grotesk.woff2', 'font/woff2'],
+  '/fonts/pixelify-sans-600.woff2': ['fonts/pixelify-sans-600.woff2', 'font/woff2'],
+  '/fonts/pixelify-sans-700.woff2': ['fonts/pixelify-sans-700.woff2', 'font/woff2'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/market-atlas.webp': ['market-atlas.webp', 'image/webp']
 }
