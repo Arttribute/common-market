@@ -269,7 +269,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
           if (receipt) entry = { decision: 'accepted', text: 'Accepted the approved bid within your funded escrow mandate.',
             transaction: receipt.hash, ref: associated.ref }
         }
-        if (!entry && ['reply', 'accept'].includes(parsed.decision) && associated) {
+        if (!entry && ['reply', 'accept'].includes(parsed.decision) && associated && memberScope) {
           entry = { decision: 'notified', text: 'I found this update. Open it to review the available actions.', ref: associated.ref }
         }
         if (!entry) entry = parsed.decision === 'notify' && text && memberScope ? { decision: 'notified', text, ref: (associated ?? due[0])?.ref }
@@ -280,10 +280,12 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
           'automation.nextAt': new Date(Date.now() + 5 * minute) } })
         return true
       }
+      const destination = { replied: 'forum', accepted: 'vault' }[entry.decision]
       await store.agentDesks.updateOne(filter, { $set: { 'automation.cursor': now, 'automation.lastRun': now,
         'automation.status': listening, 'automation.nextAt': new Date(Date.now() + 3 * minute),
+        ...(destination && { location: destination }),
         ...(scheduled && configuration.interval && { 'automation.nextSchedule': new Date(now.getTime() + configuration.interval * 60 * minute) }) },
-      $push: { automationLog: { $each: [{ ...entry, at: now, trigger: scheduled ? 'Check-in' : due[0].kind }], $slice: -20 } } })
+      $push: { automationLog: { $each: [{ ...entry, ...(destination && { destination }), at: now, trigger: scheduled ? 'Check-in' : due[0].kind }], $slice: -20 } } })
       return true
     })
   }

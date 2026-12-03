@@ -1286,7 +1286,10 @@ async function checkAgentOffers() {
   if (alert) seenAgentUpdates.set(id, latest.at)
   toggle.classList.toggle('has-offers', Boolean(fresh || alert) || ((live.length > 0 || latest) && toggle.classList.contains('has-offers')))
   if (fresh) notify(personalAgent.agent.name + ' found an offer from ' + fresh.supplier + '. Open Tasks to review it.')
-  if (alert) notify(personalAgent.agent.name + ' has an update. Open Tasks to review it.')
+  if (alert) {
+    if (latest.destination) agentDesk.backgroundAction(latest)
+    if (latest.decision !== 'replied') notify(personalAgent.agent.name + ' has an update. Open Tasks to review it.')
+  }
 }
 
 function editInterests() {

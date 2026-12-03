@@ -319,7 +319,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     if (actor && actor.agent !== request.params.id) fail('Choose this agent from your account before opening its alerts.', 403)
     const [offers, background] = await Promise.all([desk.offerAlerts(owner, request.params.id, authorization, actor ? await sessions.proof(request) : null),
       actor ? agentAutomation.state(actor.id, request.params.id) : null])
-    return { ...offers, background: background?.activity.filter(item => ['notified', 'accepted'].includes(item.decision)).at(-1) ?? null }
+    return { ...offers, background: background?.activity.filter(item => item.decision !== 'quiet').at(-1) ?? null }
   })
   app.post('/api/agents/:id/desk/media', { bodyLimit: 2800000 }, async request => {
     const actor = await commonsAccount.delegate(request)

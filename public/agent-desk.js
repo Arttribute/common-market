@@ -43,6 +43,7 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
   let currentSession = 'default'
   let showArchived = false
   let location = 'home'
+  let lastWalkAt = 0
 
   function endpoint() {
     return '/agents/' + encodeURIComponent(active.agent.id) + '/desk'
@@ -86,6 +87,15 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     if (indicator && currentAgent()) indicator.textContent = 'Agent desk · ' + locations[location]
   }
 
+  function backgroundAction(activity) {
+    const at = Date.parse(activity.at)
+    if (!Object.hasOwn(locations, activity.destination) || !at || at < lastWalkAt || Date.now() - at > 180000) return
+    lastWalkAt = at
+    onStep({ kind: 'walk', to: activity.destination })
+    onStep({ kind: 'speak', text: activity.text })
+    setLocation(activity.destination)
+  }
+
   function sync() {
     const agent = currentAgent()
     if (active?.agent.id !== agent?.agent.id || active?.token !== agent?.token) {
@@ -94,6 +104,7 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
       conversation = null
       currentSession = 'default'
       showArchived = false
+      lastWalkAt = 0
       active = agent
       if (agent) {
         try { currentSession = sessionStorage.getItem('market-conversation-' + agent.agent.id) || 'default' } catch {}
@@ -393,7 +404,10 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
       for (const tool of tools) {
         if (tool.status !== 'done' || seenTools.has(tool.id)) continue
         seenTools.add(tool.id)
-        if (tool.scene) onStep(tool.scene)
+        if (tool.scene) {
+          if (tool.scene.kind === 'walk') lastWalkAt = Date.now()
+          onStep(tool.scene)
+        }
       }
       if (assistant && !seenReplies.has(assistant.turn)) {
         seenReplies.add(assistant.turn)
@@ -621,5 +635,5 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     }
   }
 
-  return { open, close, sync }
+  return { open, close, sync, backgroundAction }
 }
