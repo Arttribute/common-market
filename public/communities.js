@@ -7,7 +7,7 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
 export function createCommunityWorkspace(ui, initial) {
   const { node, title, section, card, row, actions, button, badge, field, choice, formDialog, empty,
     api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
-    draftOrganizationOffer, regionOptions } = ui
+    draftOrganizationOffer, regionOptions, onReference, invitationFields, invitationValues } = ui
   const state = { id: initial.id, access: initial.access, organization: initial.organization, directory: null, room: null, channel: 'discussion',
     pane: 'overview', posts: [], error: null, loading: false, draft: '', session: null }
   let directoryRequest
@@ -89,7 +89,34 @@ export function createCommunityWorkspace(ui, initial) {
   }
 
   function settings(room) {
-    const toggle = field('Accept organization applications', 'organizations', { type: 'checkbox', checked: room?.organizations ?? true })
+    const partnerPolicy = choice('Who can apply as an organization', 'partnerPolicy', [
+      ['open', 'Any organization'], ['selected', 'Welcomed or invited organizations'], ['closed', 'Applications closed']
+    ], room?.organizations === false ? 'closed' : room?.partnerPolicy ?? 'open')
+    const welcome = node('div', { class: 'form', role: 'group', 'aria-label': 'Welcome list' }, node('small', {}, 'Loading the supplier and service directory…'))
+    function choices(title, key, items) {
+      const previous = new Set(room?.welcome?.[key]?.map(row => row.id))
+      const current = new Set(items.map(item => item.id))
+      const all = [...items, ...(room?.welcome?.[key] ?? []).filter(item => !current.has(item.id))]
+      return all.length > 0 && node('details', { class: 'purchase-review', open: key === 'products' },
+        node('summary', {}, title + (previous.size ? ' · ' + previous.size + ' selected' : '')),
+        node('div', { class: 'welcome-options' }, all.map(item => field(item.name + (item.supplier ? ' · ' + item.supplier : ''),
+          'welcome-' + key, { type: 'checkbox', value: item.id, checked: previous.has(item.id) }))))
+    }
+    let loaded = false
+    async function loadChoices() {
+      welcome.replaceChildren(node('small', {}, 'Loading the supplier and service directory…'))
+      try {
+        const [products, directory] = await Promise.all([api('/commerce/catalog'), api('/organizations')])
+        const services = directory.public.flatMap(org => org.services.map(item => ({ ...item, supplier: org.name })))
+        welcome.replaceChildren(choices('Market services', 'products', products) || '', choices('Organizations', 'organizations', directory.public) || '',
+          choices('Published services', 'services', services) || '')
+        if (!products.length && !directory.public.length) welcome.textContent = 'No services or organizations are currently listed.'
+        loaded = true
+      } catch (error) {
+        welcome.replaceChildren(node('small', {}, error.message), button('Reload welcome choices', loadChoices))
+      }
+    }
+    void loadChoices()
     const sharing = field('Allow members to delegate discussion reading to their agents', 'agentReads', {
       type: 'checkbox', checked: room?.agentReads ?? true
     })
@@ -103,12 +130,18 @@ export function createCommunityWorkspace(ui, initial) {
       choice('District', 'area', regionOptions().map(area => [area.id, areaFor(area.id).label]),
         room?.area ?? (district() === 'square' ? 'east' : district())),
       node('label', {}, 'Charter', node('textarea', { name: 'rules', rows: 4, minlength: 12, maxlength: 3000, required: true }, room?.rules ?? '')),
-      toggle,
+      partnerPolicy, node('strong', {}, 'Welcome list'),
+      node('small', {}, 'Choose the services you want neighbors to discover and the organizations you’d welcome. Founders review organization applications before they can set up shop.'),
+      welcome,
       sharing,
+      field('Allow agents with permission to act without a separate approval', 'agentWrites', { type: 'checkbox', checked: room?.agentWrites ?? true }),
       node('small', {}, 'Private collectives require a link to preview the charter. Membership is required to read conversations.')
     ], room ? 'Save rules' : 'Create collective', async data => {
-      const body = { ...Object.fromEntries(data), visibility: room?.visibility ?? data.get('visibility'),
-        organizations: data.has('organizations'), agentReads: data.has('agentReads') }
+      const audience = data.get('partnerPolicy')
+      const body = { ...Object.fromEntries(data.entries()), visibility: room?.visibility ?? data.get('visibility'),
+        organizations: audience !== 'closed', partnerPolicy: audience === 'selected' ? 'selected' : 'open', agentReads: data.has('agentReads'),
+        agentWrites: data.has('agentWrites'),
+        ...(loaded && { welcome: Object.fromEntries(['products', 'organizations', 'services'].map(key => [key, data.getAll('welcome-' + key)])) }) }
       if (room) { await update(path() + '/settings', body); notify('Collective rules saved.'); return }
       const created = await api('/communities', { body })
       await loadDirectory()
@@ -123,6 +156,18 @@ export function createCommunityWorkspace(ui, initial) {
       privacy.addEventListener('change', sync)
       sync()
     })
+  }
+
+  function welcomeCard(room) {
+    const { products = [], organizations = [], services = [] } = room.welcome ?? {}
+    const heading = room.organizations ? (room.partnerPolicy === 'selected' ? 'Welcomed or invited organizations can apply.'
+      : 'Organizations can apply for founder approval.') : 'Organization applications are closed.'
+    return card('Organizations and services', heading, actions(
+      ...products.map(item => button(item.name, () => onReference({ kind: 'supplier', id: item.id }))),
+      ...organizations.map(item => button(item.name, () => onReference({ kind: 'organization', id: item.id }))),
+      ...services.map(item => button(item.name + ' · ' + item.supplier, () => onReference({ kind: 'organization', id: item.organization }))),
+      room.organizations && room.partnerPolicy === 'selected' && !room.viewer.organization && !room.viewer.staff
+        && button('Open Organizations', () => onReference({ kind: 'dashboard', id: 'organizations' }))))
   }
 
   function join(room, kind) {
@@ -147,14 +192,14 @@ export function createCommunityWorkspace(ui, initial) {
   function issue(room) {
     formDialog('Invite to ' + room.title, [
       choice('Invitation for', 'audience', [['person', 'Personal member'], ...(room.organizations ? [['organization', 'Organization']] : [])], 'person'),
-      field('Recipient wallet (optional)', 'wallet', { placeholder: '0x…', maxlength: 42 }),
-      node('small', {}, 'The link expires after seven days. Set a wallet to restrict who can use it.')
+      ...invitationFields(),
+      node('small', {}, 'Invitees review the charter before joining or applying.')
     ], 'Create invitation link', async data => {
-      const { token } = await update(path() + '/invites', Object.fromEntries(data))
+      const { token, expires } = await update(path() + '/invites', { audience: data.get('audience'), ...invitationValues(data) })
       const url = new URL('/?tab=collectives', location.origin)
       url.searchParams.set('room', room.id)
       url.searchParams.set('access', token)
-      shareInvitation('Invite to ' + room.title, 'Share this link directly with the person or organization you want to invite.', url)
+      shareInvitation('Invite to ' + room.title, 'The link expires on ' + new Date(expires).toLocaleDateString() + '.', url)
       return { keepOpen: true }
     })
   }
@@ -230,8 +275,10 @@ export function createCommunityWorkspace(ui, initial) {
         node('div', { class: 'form' }, node('small', {}, short(item.wallet)), item.note && node('p', {}, item.note),
           item.benefit && node('p', {}, item.benefit), actions(button(item.status === 'removed' ? 'Restore access' : 'Approve', () => decision(item, 'approve'), 'primary'),
             item.status === 'pending' && button('Decline', () => decision(item, 'decline')))))) : empty('There are no requests to review.'),
-      section('Active invitations'), room.invites.length ? room.invites.map(invite => card(invite.audience === 'organization' ? 'Organization invitation' : 'Member invitation',
-        (invite.wallet ? short(invite.wallet) + ' · ' : '') + 'Expires ' + new Date(invite.expires).toLocaleDateString(),
+      section('Active invitations'), button('Invite to collective', () => issue(room), 'primary'),
+      room.invites.length ? room.invites.map(invite => card(invite.label || (invite.audience === 'organization' ? 'Organization invitation' : 'Member invitation'),
+        (invite.audience === 'organization' ? 'Organization' : 'Personal member') + ' · '
+        + (invite.wallet ? short(invite.wallet) + ' · ' : '') + 'Expires ' + new Date(invite.expires).toLocaleDateString(),
         button('Revoke invitation', () => update(path() + '/invites/' + invite._id + '/revoke', {}), 'warn')))
         : empty('Active links appear here after you create an invitation.')]
   }
@@ -249,6 +296,7 @@ export function createCommunityWorkspace(ui, initial) {
     if (viewer.staff && state.pane === 'moderation') return [...header, ...moderation(room)]
     return [...header, section('Charter', areaFor(room.area).label), node('p', { class: 'community-charter' }, room.rules),
       button('Visit ' + areaFor(room.area).label, () => visit(room.area), 'source-link'),
+      welcomeCard(room),
       viewer.role === 'organization' && room.visibility === 'public' && viewer.acceptsRules &&
         card('Public storefront', viewer.storefront ? 'Your storefront is visible in ' + areaFor(room.area).label + '.'
           : 'Publish a storefront on an available plot in this collective’s district.',
@@ -309,5 +357,10 @@ export function createCommunityWorkspace(ui, initial) {
     }
   }
 
-  return { state, view, open, openPartnerDesk: openConversation, openConversation, load, loadDirectory, sessionChanged }
+  async function manageInvitations(id) {
+    await open(id)
+    if (state.room?.viewer.staff) { state.pane = 'moderation'; render() }
+  }
+
+  return { state, view, open, openPartnerDesk: openConversation, openConversation, manageInvitations, load, loadDirectory, sessionChanged }
 }

@@ -110,6 +110,9 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
       fail('Settlement is being checked. Use the existing order before trying another payment.', 409)
     }
     if (order.expires <= new Date()) fail('This offer has expired.', 410)
+    if (order.external && !await store.externalPermits.exists({ group: order.group, owner: order.owner, wallet: order.payer, expires: { $gt: new Date() } })) {
+      fail('This order needs its authorized external wallet connection.', 403)
+    }
     const required = terms(order)
     const header = request.headers['payment-signature']
     if (!header) {

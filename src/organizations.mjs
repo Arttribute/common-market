@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { withMarketLock } from './automation.mjs'
+import { invitationRules } from './invitations.mjs'
 
 const idPattern = /^[a-f0-9-]{36}$/
 const digest = token => createHash('sha256').update(token).digest('hex')
@@ -42,44 +43,63 @@ export function createOrganizations({ group, store, fail }) {
       public: listed.map(org => ({ id: org._id, name: org.name, about: org.about, services: org.services.filter(service => service.published) }))
     }
   }
-  async function create(wallet, input) {
+  async function create(wallet, input, id = randomUUID()) {
     const owner = signIn(wallet)
     const name = text(input.name, 'Organization name', 2, 64)
     const about = text(input.about, 'Organization description', 12, 650)
     return withMarketLock(store, 'organization:new:' + group + ':' + owner, 'Your organization is being created.', async () => {
+      const existing = await store.organizations.findOne({ _id: id, group, owners: owner }).lean()
+      if (existing) return view(existing)
       if (await store.organizations.countDocuments({ group, owners: owner }) >= 12) fail('This wallet already manages 12 organizations.', 409)
-      return view(await store.organizations.create({ _id: randomUUID(), group, name, about, owners: [owner] }))
+      return view(await store.organizations.create({ _id: id, group, name, about, owners: [owner] }))
     })
   }
-  async function service(id, wallet, input) {
+  async function service(id, wallet, input, newId = randomUUID()) {
     const owner = signIn(wallet)
     await owned(id, owner)
     return withMarketLock(store, 'organization:' + id, 'This service catalog is being updated.', async () => {
       const org = await owned(id, owner)
+      const existing = !input.id && org.services.find(row => row.id === newId)
+      if (existing) return existing
       const name = text(input.name, 'Service name', 2, 60)
       const about = text(input.about, 'Service description', 12, 500)
       const terms = text(input.terms, 'Pricing and availability', 0, 250)
       if (input.id && !org.services.some(row => row.id === input.id)) fail('This service is unavailable.', 404)
       if (!input.id && org.services.length >= 20) fail('This organization already lists 20 services.', 409)
-      const updated = { id: input.id || randomUUID(), name, about, terms, published: input.published === true }
+      const updated = { id: input.id || newId, name, about, terms, published: input.published === true }
       const services = input.id ? org.services.map(row => row.id === input.id ? updated : row) : [...org.services, updated]
       await store.organizations.updateOne({ _id: id, group, owners: owner }, { $set: { services } })
       return updated
     })
   }
-  async function invite(id, wallet) {
+  async function invite(id, wallet, input = {}) {
     const owner = signIn(wallet)
     await owned(id, owner)
+    const rules = invitationRules(input, fail)
+    if (await store.organizationInvites.countDocuments({ group, organization: id, claimedBy: { $exists: false },
+      revoked: { $ne: true }, expires: { $gt: new Date() } }) >= 20) fail('Revoke an unused invitation to issue another.', 409)
     const code = randomBytes(24).toString('base64url')
-    await store.organizationInvites.create({ _id: digest(code), group, organization: id, issuer: owner,
-      expires: new Date(Date.now() + 7 * 86400000) })
-    return { code }
+    await store.organizationInvites.create({ _id: digest(code), group, organization: id, issuer: owner, ...rules })
+    return { code, expires: rules.expires }
+  }
+  async function invitations(id, wallet) {
+    await owned(id, wallet)
+    return store.organizationInvites.find({ group, organization: id, expires: { $gt: new Date() }, revoked: { $ne: true } },
+      { label: 1, wallet: 1, expires: 1, claimedBy: 1 }).sort({ createdAt: -1 }).limit(20).lean()
+  }
+  async function revokeInvitation(id, wallet, key) {
+    await owned(id, wallet)
+    if (!/^[a-f0-9]{64}$/.test(key ?? '')) fail('Choose a valid invitation.', 400)
+    const changed = await store.organizationInvites.updateOne({ _id: key, group, organization: id, claimedBy: { $exists: false } },
+      { $set: { revoked: true } })
+    if (!changed.matchedCount) fail('The invitation has already been used or removed.', 409)
+    return { revoked: true }
   }
   async function accept(wallet, code) {
     const owner = signIn(wallet)
     if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(code)) fail('This invitation is invalid.', 400)
-    const filter = { _id: digest(code), group, expires: { $gt: new Date() },
-      $or: [{ claimedBy: { $exists: false } }, { claimedBy: owner }] }
+    const filter = { _id: digest(code), group, expires: { $gt: new Date() }, revoked: { $ne: true },
+      $and: [{ $or: [{ wallet: null }, { wallet: owner }] }, { $or: [{ claimedBy: { $exists: false } }, { claimedBy: owner }] }] }
     const invite = await store.organizationInvites.findOneAndUpdate(filter, { $set: { claimedBy: owner } }, { returnDocument: 'after' }).lean()
     if (!invite) fail('This invitation has expired or already been used.', 404)
     const org = await store.organizations.findOneAndUpdate({ _id: invite.organization, group, owners: invite.issuer },
@@ -87,5 +107,5 @@ export function createOrganizations({ group, store, fail }) {
     if (!org) fail('This organization invitation is no longer valid.', 404)
     return view(org)
   }
-  return { owned, list, create, service, invite, accept }
+  return { owned, list, create, service, invite, invitations, revokeInvitation, accept }
 }

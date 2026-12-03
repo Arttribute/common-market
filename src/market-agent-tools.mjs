@@ -15,6 +15,8 @@ const reference = (kind, id, label) => ({ kind, id, label })
 const marketTool = (name, description, properties, required) => ({
   name, description, parameters: { type: 'object', properties, required, additionalProperties: false }
 })
+const canPrepareCheckout = text => /\b(?:buy|purchase|order)\b.{0,80}\b(?:now|right away|at (?:the )?list price)\b/i.test(text)
+  && !/\b(?:don['’]t|do not|never|can we|can i|should we|should i|already|if)\b/i.test(text)
 
 function marketTools(usePaid, products) {
   const quantity = { type: 'integer', minimum: 1, maximum: Math.max(1, ...products.map(item => item.maxQuantity)),
@@ -24,10 +26,14 @@ function marketTools(usePaid, products) {
       { place: enumOf(Object.keys(places)) }, ['place']),
     marketTool('open_market_view', 'Link the user to a view and read its relevant live information. Use market for supplier prices, or forum for what bargaining and supplier agents actually said.',
       { view: enumOf(Object.keys(views)), service: enumOf(['inference', 'compute']) }, ['view']),
+    marketTool('catch_up', 'Read recent Common Market chats, collective discussions, or activity. For Common Market conversation history use this tool. Scope all includes chats, discussions and recent market activity. Optionally select a chat ID or a topic.',
+      { scope: enumOf(['all', 'chats', 'collectives', 'town']), conversation: string, query: string }, ['scope']),
     marketTool('draft_mandate', 'Prepare a buying mandate draft for human review. Pass the owner’s total budget in USDC when given. Otherwise a small starter draft is available. Omit quantity when the owner lets you choose. Only pass maxUnitPrice if the owner gave a separate per-unit cap.',
       { service: enumOf(['inference', 'compute']), budget: money, quantity, maxUnitPrice: money, instruction: string }, ['service']),
-    marketTool('review_purchase', 'Open a recorded draft, saved mandate, or order for the owner. Omit the ID for the latest matching item. Use this when asked to show a previous proposal, approval, mandate, or receipt.',
-      { kind: enumOf(['proposal', 'mandate', 'order']), id: string, service: enumOf(['inference', 'compute']) }, ['kind']),
+    marketTool('review_purchase', 'Read a Common OS or CommonRouter purchase. Use next_step to check whether it was bought, continue a draft, or show the next checkout action. Use proposal, mandate, or order to open a specific record. Omit ID for the latest matching purchase.',
+      { kind: enumOf(['next_step', 'proposal', 'mandate', 'order']), id: string, service: enumOf(['inference', 'compute']) }, ['kind']),
+    marketTool('prepare_service_checkout', 'Prepare an exact-price checkout from an existing draft when the owner explicitly asks to buy now at list price. The owner approves the resulting payment card.',
+      { id: string, service: enumOf(['inference', 'compute']) }, []),
     marketTool('show_check_in_form', 'Show the real schedule picker. Use when the owner wants your agent to check in on this collective automatically.',
       {}, []),
     ...(usePaid ? [marketTool('queue_paid_work', 'Queue at most one workload from the owner’s paid order in this turn, when explicitly requested. Supply an inference model ID or choose a compute operation, based on the order type.',
@@ -59,8 +65,9 @@ export function purchaseDraft(product, floor, args) {
 
 function explicitWalk(text) {
   const value = text.toLowerCase()
-  if (!/\b(?:walk|move|go|head)\s+(?:over\s+)?(?:to|towards)\b/.test(value) ||
-    /\b(?:don['’]t|do not|instead of|never)\s+(?:walk|move|go|head)\b/.test(value)) return null
+  if (/\b(?:don['’]t|do not|instead of|never)\s+(?:walk|move|go|head|return)\b/.test(value)) return null
+  if (/\b(?:walk|move|go|head|return)\s+(?:back\s+)?(?:(?:to|towards)\s+)?(?:(?:my|our|your)\s+)?home\b/.test(value)) return 'home'
+  if (!/\b(?:walk|move|go|head)\s+(?:over\s+)?(?:to|towards)\b/.test(value)) return null
   if (/\bcommon\s*router\b/.test(value)) return 'inference'
   if (/\bcommon\s*os\b/.test(value)) return 'compute'
   if (/\b(?:supplier|market|bazaar)\b/.test(value)) return 'market'
@@ -71,26 +78,42 @@ function explicitWalk(text) {
   return null
 }
 
-export function marketCommand(text, drafts) {
+export function marketCommand(text, drafts, snapshot) {
   const place = explicitWalk(text)
   if (place) return { tool: 'visit_place', args: { place } }
   const value = text.toLowerCase()
+  if (/\b(?:catch (?:me|us) up|up to date|what(?:'s| has| is) (?:generally )?(?:been )?happening)\b/.test(value)
+    && !/\b(?:about|regarding|on [^ ]+ in)\b/.test(value)) {
+    if (/\b(?:town|market activity|around here)\b/.test(value)) return { tool: 'catch_up', args: { scope: 'town' } }
+    if (/\b(?:chats?|conversations?|discussions?|collectives?)\b/.test(value)) return { tool: 'catch_up', args: { scope: 'all' } }
+  }
   if (drafts.length && /\b(?:where|show|open|view|review)\b.*\b(?:proposal|draft)\b/.test(value)) {
     return { tool: 'review_purchase', args: { kind: 'proposal' } }
   }
-  if (!/\b(?:draft|propose|prepare)\b/.test(value)) return null
   const service = /\b(?:common\s*router|inference|model credits)\b/.test(value) ? 'inference'
-    : /\b(?:common\s*os|compute minutes)\b/.test(value) ? 'compute' : null
+    : /\b(?:common\s*os|compute)\b/.test(value) ? 'compute' : null
   const budget = value.match(/\b(\d+(?:\.\d{1,6})?)\s*(?:usdc|usd|dollars?)\b|\$(\d+(?:\.\d{1,6})?)/)
+  const hasPurchase = drafts.some(item => !service || item.proposal.service === service)
+    || snapshot?.mandates.some(row => !service || row.service === service)
+    || snapshot?.orders.some(row => !service || row.service === service)
+  if (hasPurchase && !budget && canPrepareCheckout(value)) return { tool: 'prepare_service_checkout', args: { ...(service && { service }) } }
+  if (hasPurchase && !budget && !/\b(?:escrow|vault|new draft|another|again)\b/.test(value) && (
+    /\b(?:proceed|continue|finish|complete|go ahead)\b.*\b(?:draft|proposal|purchase|order|checkout|payment)\b/.test(value)
+    || /^(?:has|have|was|did|is)\b.*\b(?:bought|purchased|paid)\b/.test(value)
+    || /\b(?:can we|let us|let['’]?s|how do (?:we|i))\b.*\b(?:buy something|checkout|check out|buy it|pay for (?:it|this|the order))\b/.test(value)
+    || /\b(?:check|status of)\b.*\b(?:purchase|payment|order)\b/.test(value))) {
+    return { tool: 'review_purchase', args: { kind: 'next_step', ...(service && { service }) } }
+  }
+  if (!/\b(?:draft|propose|prepare)\b/.test(value)) return null
   if (!service || !budget) return null
   const quantity = value.match(/\b(\d+)\s+(?:(?:model|inference|compute)\s+)?(?:credits?|minutes?)\b/)
   return { tool: 'draft_mandate', args: { service, budget: budget[1] ?? budget[2], ...(quantity && { quantity: Number(quantity[1]) }) } }
 }
 
-const productView = ({ id, name, unit, listPrice, maxQuantity }) =>
-  ({ id, name, unit, priceUSDC: usd(listPrice), maxQuantity })
-const mandateView = ({ id, service, quantity, ceiling, status }) =>
-  ({ id, service, quantity, ceilingUSDC: usd(ceiling), status })
+const productView = ({ id, name, unit, listPrice, maxQuantity, minimumBuyers }) =>
+  ({ id, name, unit, priceUSDC: usd(listPrice), maxQuantity, minimumBuyers })
+const mandateView = ({ id, service, quantity, ceiling, status, mode }) =>
+  ({ id, service, quantity, ceilingUSDC: usd(ceiling), status, mode })
 const orderView = ({ id, service, quantity, amount, state, remaining }) =>
   ({ id, service, quantity, totalUSDC: usd(amount), state, remaining })
 const proposalView = ({ service, supplier, quantity, ceiling, budget }) =>
@@ -100,15 +123,17 @@ export function marketToolLabel(name, args = {}) {
   switch (name) {
     case 'visit_place': return 'Walk to ' + (Object.hasOwn(places, args.place) ? places[args.place] : 'a market location')
     case 'open_market_view': return 'Open ' + (Object.hasOwn(views, args.view) ? views[args.view] : 'market view')
+    case 'catch_up': return 'Read recent Common Market updates'
     case 'draft_mandate': return 'Prepare buying proposal'
     case 'review_purchase': return 'Look up purchase'
+    case 'prepare_service_checkout': return 'Prepare checkout'
     case 'show_check_in_form': return 'Open check-in scheduler'
     case 'queue_paid_work': return 'Queue paid workload'
     default: return name.replace(/[_-]+/g, ' ').slice(0, 90)
   }
 }
 
-export function createMarketTools({ commerce, snapshot, proposals, pending, actor, reader }) {
+export function createMarketTools({ commerce, snapshot, proposals, pending, actor, reader, catchUp, platform }) {
   const productFor = id => snapshot.products.find(item => item.id === id)
   const context = {
     location: pending.location,
@@ -119,10 +144,42 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
   }
   const blocked = error => ({ result: { error }, detail: error })
   const done = (detail, result, refs, extra) => ({ detail, result, refs, ...extra })
-  const available = [...marketTools(pending.usePaid && Boolean(actor), snapshot.products), ...(reader?.tools ?? [])]
+  const available = [...marketTools(pending.usePaid && Boolean(actor), snapshot.products), ...(reader?.tools ?? []), ...(platform?.tools ?? [])]
+  const review = item => ({ review: { turn: item.turn, proposal: item.proposal } })
+
+  function showOrder(order) {
+    const expired = order.state === 'waiting' && order.expires && new Date(order.expires) <= new Date()
+    const waiting = order.state === 'waiting' && !expired
+    const view = orderView(order)
+    const refs = [reference('order', order.id, order.state === 'paid' ? 'View receipt and use service' : 'View order')]
+    const supplier = productFor(order.service)?.name ?? 'The supplier'
+    if (order.state === 'paid') return done(supplier + ' received ' + view.totalUSDC + ' USDC. '
+      + (view.remaining ? 'You have ' + view.remaining + ' units available to use.' : 'The receipt is ready in Purchases.'), view, refs)
+    if (waiting) return done(view.quantity + ' units from ' + supplier + ' are ready for payment of ' + view.totalUSDC + ' USDC on Base Sepolia.', view, refs,
+      { approval: { id: order.id, service: order.service, quantity: order.quantity, amount: order.amount, expires: order.expires,
+        external: order.external, checkout: order.checkout, payer: order.payer } })
+    if (['uncertain', 'settling'].includes(order.state)) return done('The payment is being verified. Check the receipt in Purchases.', view, refs)
+    return done(expired ? 'This checkout expired. Open the supplier catalog to start a new purchase.' : 'This order is ' + order.state + '.',
+      expired ? { ...view, state: 'expired' } : view, refs)
+  }
+
+  function showMandate(row) {
+    const product = productFor(row.service)
+    const expired = row.expires && new Date(row.expires) <= new Date()
+    const directAvailable = !expired && row.status === 'open' && row.ceiling >= product?.listPrice
+    const detail = expired ? 'This buying mandate expired. Open the supplier catalog to start a new purchase.'
+      : row.status === 'open' ? 'This group buy is waiting for ' + (product?.minimumBuyers ?? 2) + ' funded buyers.'
+        + (directAvailable ? ' You can buy at list price now from the mandate in Purchases.' : '')
+      : row.status === 'negotiating' ? 'Your agent is bargaining with the supplier. Open the mandate to track progress.'
+      : row.mode === 'direct' && row.status === 'ordered' ? 'Open your proposal in Purchases to finish preparing checkout.'
+      : 'Your buying mandate is ' + row.status + '.'
+    return done(detail, { ...mandateView(row), ...(expired && { status: 'expired' }), directAvailable }, [reference('mandate', row.id, 'View mandate')])
+  }
 
   async function execute(name, args) {
     if (!available.some(tool => tool.name === name)) return blocked('This action is unavailable in this chat.')
+    if (name === 'catch_up') return catchUp(args)
+    if (platform?.includes(name)) return platform.execute(name, args)
     if (reader?.includes(name)) return reader.read(name, args)
     if (name === 'visit_place') {
       const id = args.place
@@ -146,23 +203,56 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
         ...(args.quantity === undefined && proposal.quantity === product.maxQuantity && { quantityLimit: product.maxQuantity }) },
       [reference('proposal', pending.id, 'Review proposal'), reference('place', product.id, product.name)], { proposal })
     }
+    if (name === 'prepare_service_checkout') {
+      const progress = await execute('review_purchase', { ...args, kind: 'next_step' })
+      if (!actor || !canPrepareCheckout(pending.text)) return progress
+      const draft = proposals.find(item => (!args.id || item.turn === args.id) && (!args.service || item.proposal.service === args.service))
+      if (!draft) return progress
+      const product = productFor(draft.proposal.service)
+      const saved = snapshot.mandates.find(row => row.sourceTurn === draft.turn)
+      if (!product || product.listPrice > draft.proposal.ceiling || (saved && (saved.status !== 'open' || saved.ceiling < product.listPrice))) return progress
+      if (!saved && !progress.review) return progress
+      try {
+        const input = { service: product.id, price: product.listPrice, requestId: pending.id, sourceTurn: draft.turn }
+        if (saved) return showOrder(await commerce.directOrder(actor, { ...input, mandate: saved.id }))
+        const wallets = await commerce.wallets(actor)
+        if (wallets.length !== 1) return progress
+        return showOrder(await commerce.directOrder(actor, { ...input, quantity: draft.proposal.quantity, wallet: wallets[0].id }))
+      } catch (error) {
+        return { ...progress, detail: error.statusCode && error.statusCode < 500 ? error.message : 'Open the proposal to finish preparing checkout.' }
+      }
+    }
     if (name === 'review_purchase') {
       const matches = row => (!args.service || row.service === args.service) && (!args.id || row.id === args.id)
+      const draft = proposals.find(item => matches({ id: item.turn, service: item.proposal.service }))
       if (args.kind === 'proposal') {
-        const item = proposals.find(item => matches({ id: item.turn, service: item.proposal.service }))
-        return item ? done('Found your proposal.', proposalView(item.proposal), [reference('proposal', item.turn, 'Review proposal')])
+        return draft ? done('Found your proposal.', proposalView(draft.proposal), [reference('proposal', draft.turn, 'Review proposal')], review(draft))
           : blocked('There is no matching draft in this conversation.')
       }
-      const isOrder = args.kind === 'order'
-      if (!isOrder && args.kind !== 'mandate') return blocked('Choose a proposal, mandate, or order.')
-      const row = (isOrder ? snapshot.orders : snapshot.mandates).find(matches)
+      if (args.kind === 'next_step') {
+        const row = draft && (snapshot.mandates.find(item => item.sourceTurn === draft.turn)
+          ?? snapshot.mandates.find(item => item.service === draft.proposal.service
+            && ['open', 'negotiating', 'ordered', 'payment-review'].includes(item.status) && new Date(item.expires) > new Date()))
+        const order = row ? snapshot.orders.find(item => item.mandate === row.id) : !draft && snapshot.orders.find(matches)
+        if (order) return showOrder(order)
+        if (row && !(row.sourceTurn === draft.turn && row.mode === 'direct' && row.status === 'ordered')) return showMandate(row)
+        if (draft) {
+          const product = productFor(draft.proposal.service)
+          const directAvailable = product?.listPrice <= draft.proposal.ceiling
+          const detail = 'You have a ' + draft.proposal.supplier + ' draft for ' + draft.proposal.quantity + ' ' + draft.proposal.unit
+            + (draft.proposal.quantity === 1 ? '.' : 's.') + ' Review it to '
+            + (directAvailable ? 'buy now at list price or join a group buy.' : 'join a group buy within your price cap.')
+          return done(detail, { ...proposalView(draft.proposal), status: 'draft', directAvailable },
+            [reference('proposal', draft.turn, 'Review proposal')], review(draft))
+        }
+        const mandate = snapshot.mandates.find(matches)
+        if (mandate) return showMandate(mandate)
+        return done('Choose a service to start a purchase.', { status: 'none' }, [reference('dashboard', 'market', 'View suppliers')])
+      }
+      if (args.kind !== 'order' && args.kind !== 'mandate') return blocked('Choose a proposal, mandate, or order.')
+      const row = (args.kind === 'order' ? snapshot.orders : snapshot.mandates).find(matches)
       if (!row) return blocked('There is no matching ' + args.kind + '.')
-      const approval = isOrder && row.state === 'waiting' && !row.external ? {
-        id: row.id, service: row.service, quantity: row.quantity, amount: row.amount, expires: row.expires
-      } : null
-      return done(approval ? 'This order is ready for your approval.' : isOrder ? 'Found your order.' : 'Found your mandate.',
-        isOrder ? orderView(row) : mandateView(row), [reference(args.kind, row.id, isOrder ? 'View order' : 'View mandate')],
-        approval && { approval })
+      return args.kind === 'order' ? showOrder(row) : showMandate(row)
     }
     if (name === 'queue_paid_work') {
       if (pending.tools.some(item => item.name === name && item.status === 'done')) return blocked('A workload already used this turn’s allowance.')

@@ -93,8 +93,9 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
   const plotOptions = localOptions.length ? localOptions : rankedPlots
   const publicHome = parcels.find(record => address(record.wallet) === viewer)
   const selectedPlot = plotOptions.find(plot => plot.plotId === (invitation ? invitePlot : previewPlot))
-  const owned = residenceFor(land.owned)
+  const owned = residenceFor(publicHome?.plotId ?? (land.wallet && address(land.wallet) !== viewer ? null : land.owned))
   const home = selectedPlot ?? (invitation || (area && areaForPlot(owned) !== area) ? plotOptions[0] : owned ?? plotOptions[0])
+  const agentHome = { ...(owned ?? home ?? buildings.home), label: publicHome?.label || homeLabel || buildings.home.label, claimed: Boolean(owned) }
   const focus = areaFor(inviterPlot && localOptions.length ? areaForPlot(inviterPlot) : area ?? areaForPlot(home)) ?? areaFor('square')
   const people = rankNeighbors(parcels, { ...relationships, around: home })
   const residentLots = parcels.flatMap(record => {
@@ -128,12 +129,12 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     return site ? [{ ...site, key: 'partner/' + partner.id, label: partner.name, status: 'Collective partner',
       tab: 'community', communityId: partner.community, kind: site.kind || 'glasshouse', sign: 'glass' }] : []
   })
-  const preview = home?.plotId !== land.owned
+  const preview = home?.plotId !== owned?.plotId
   const homePreview = preview && home && areaForPlot(home) === focus.id && { ...home, key: 'home', tab: 'home', preview,
     label: homeLabel || publicHome?.label || buildings.home.label, status: 'Home preview' }
   return {
     context: [current, round?.id, viewer, home?.gate, focus.id].join('/'),
-    neighborhood, people, home, plotOptions, inviterPlot, focus, area: focus, preview, serviceLandmarks, regions,
+    neighborhood, people, home, agentHome, plotOptions, inviterPlot, focus, area: focus, preview, serviceLandmarks, regions,
     delegated: collectives.some(item => memberships.get(item.key)?.delegated),
     landmarks: [
       { ...buildings.vault, key: 'vault', tab: 'collectives' },

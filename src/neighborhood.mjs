@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { parseAsset } from '../public/assets.js'
 import { neighborhoodMessage, residenceFor, worldRegions } from '../public/neighborhood.js'
+import { invitationRules } from './invitations.mjs'
 
 const lower = value => value?.toLowerCase()
 const isInvitation = value => typeof value === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value)
@@ -16,17 +17,19 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
     return worldRegions(claims, locations)
   }
 
-  async function invitationFor(code) {
+  async function invitationFor(code, verifiedWallet) {
     if (!isInvitation(code)) return null
-    return homes.findOne({ group, inviteCode: code, plotId: { $type: 'string' } }).lean()
+    const host = await homes.findOne({ group, inviteCode: code, plotId: { $type: 'string' } },
+      { wallet: 1, plotId: 1, inviteExpires: 1, inviteRecipient: 1 }).lean()
+    return host && (!host.inviteExpires || host.inviteExpires > new Date()) && (!host.inviteRecipient || host.inviteRecipient === lower(verifiedWallet)) ? host : null
   }
 
-  async function view(wallet, invitation) {
+  async function view(wallet, invitation, verifiedWallet) {
     const parcels = await homes.find({ group, plotId: { $type: 'string' } },
-      { _id: 0, wallet: 1, plotId: 1, invitedBy: 1, design: 1, label: 1, inviteCode: 1 }).sort({ plotId: 1 }).lean()
+      { _id: 0, wallet: 1, plotId: 1, invitedBy: 1, design: 1, label: 1 }).sort({ plotId: 1 }).lean()
     const owner = wallet && (parcels.find(record => lower(record.wallet) === lower(wallet))
       ?? await homes.findById(key(wallet), { plotId: 1, invitedBy: 1 }).lean())
-    const host = isInvitation(invitation) ? parcels.find(record => record.inviteCode === invitation) : null
+    const host = await invitationFor(invitation, verifiedWallet)
     const interests = parcels.length ? await profiles.find({ group, wallet: { $in: parcels.map(record => record.wallet) } },
       { _id: 0, wallet: 1, interests: 1 }).lean() : []
     const byWallet = new Map(interests.map(record => [lower(record.wallet), record.interests]))
@@ -62,13 +65,13 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
     if (plot && !current?.plotId && !commonsAccount && !await markets.isAdmitted(wallet)) {
       fail('Connect a verified Agent Commons account or use an admitted market wallet to publish a home.', 403)
     }
-    const host = plot && invite ? await invitationFor(invite) : null
+    const host = plot && invite ? await invitationFor(invite, wallet) : null
     if (plot && invite && !host) fail('This invitation no longer points to an occupied plot.', 409)
     const invitedBy = host && lower(host.wallet) !== lower(wallet) ? host.wallet : current?.invitedBy ?? null
     try {
       const identity = plot && (current?.commonsAccount || commonsAccount)
       const update = { $set: { group, wallet, plotId: plot, invitedBy, signedAt, label: plot ? label : '', design,
-        ...(identity ? { commonsAccount: identity } : {}) }, ...(plot ? {} : { $unset: { inviteCode: 1, commonsAccount: 1 } }) }
+        ...(identity ? { commonsAccount: identity } : {}) }, ...(plot ? {} : { $unset: { inviteCode: 1, commonsAccount: 1, inviteExpires: 1, inviteRecipient: 1, inviteLabel: 1 } }) }
       await homes.updateOne({ _id, signedAt: { $lt: signedAt } }, update, { upsert: true })
     } catch (error) {
       if (error.code === 11000) {
@@ -93,5 +96,24 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
     return { invite: existing.inviteCode }
   }
 
-  return { view, regions, place, invite }
+  async function manageInvitation(wallet, input) {
+    if (!wallet) fail('Sign in with your home wallet to manage invitations.', 401)
+    const filter = { _id: key(wallet), plotId: { $type: 'string' } }
+    if (input?.revoke === true) {
+      await homes.updateOne(filter, { $unset: { inviteCode: 1, inviteExpires: 1, inviteRecipient: 1, inviteLabel: 1 } })
+      return { invitation: null }
+    }
+    const projection = { inviteCode: 1, inviteExpires: 1, inviteRecipient: 1, inviteLabel: 1 }
+    let home
+    if (input) {
+      const rules = invitationRules(input, fail)
+      home = await homes.findOneAndUpdate(filter, { $set: { inviteCode: randomBytes(16).toString('base64url'),
+        inviteExpires: rules.expires, inviteRecipient: rules.wallet, inviteLabel: rules.label } }, { projection, returnDocument: 'after' }).lean()
+      if (!home) fail('Claim a home plot to invite someone nearby.', 409)
+    } else home = await homes.findOne(filter, projection).lean()
+    return { invitation: home?.inviteCode && (!home.inviteExpires || home.inviteExpires > new Date())
+      ? { code: home.inviteCode, expires: home.inviteExpires, wallet: home.inviteRecipient, label: home.inviteLabel } : null }
+  }
+
+  return { view, regions, place, invite, manageInvitation }
 }

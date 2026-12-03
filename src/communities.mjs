@@ -2,6 +2,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { encodeDeployData, getAddress, isAddress, isAddressEqual } from 'viem'
 import { storefrontsFor } from '../public/town-map.js'
 import { normalizeInterests } from '../public/interests.js'
+import { withMarketLock } from './automation.mjs'
+import { invitationRules } from './invitations.mjs'
 
 const digest = value => createHash('sha256').update(value).digest('hex')
 const lower = value => value?.toLowerCase()
@@ -12,7 +14,7 @@ const searchTerm = value => typeof value === 'string' ? value.trim().slice(0, 10
 
 const releasePlot = { storefrontKey: 1, storefrontGate: 1, storefrontArea: 1 }
 
-export function createCommunities({ group, store, connection, markets, organizations, publish, fail, regions }) {
+export function createCommunities({ group, store, connection, markets, organizations, publish, fail, regions, catalog = () => [] }) {
   const roomKey = id => group + ':' + id
   const memberKey = (room, wallet) => room._id + ':' + lower(wallet)
   const organizationKey = (room, organization) => room._id + ':organization:' + organization
@@ -24,6 +26,37 @@ export function createCommunities({ group, store, connection, markets, organizat
     if (trimmed.length < min || trimmed.length > max) fail(label + ' needs ' + min + ' to ' + max + ' characters.', 400)
     return trimmed
   }
+  async function welcomeList(input) {
+    function selected(key, pattern) {
+      const items = input?.[key] ?? []
+      if (!Array.isArray(items) || items.length > 12 || items.some(id => typeof id !== 'string' || !pattern.test(id))) {
+        fail('Choose up to 12 entries from each welcome list.', 400)
+      }
+      return [...new Set(items)]
+    }
+    const products = selected('products', /^[a-z-]{2,30}$/)
+    const providers = selected('organizations', /^[a-f0-9-]{36}$/)
+    const services = selected('services', /^[a-f0-9-]{36}$/)
+    const matchingProducts = catalog().filter(item => products.includes(item.id)).map(({ id, name }) => ({ id, name }))
+    const published = providers.length || services.length ? await store.organizations.find({ group, 'services.published': true,
+      $or: [{ _id: { $in: providers } }, { 'services.id': { $in: services } }] }, { name: 1, services: 1 }).lean() : []
+    const matchingProviders = published.filter(org => providers.includes(org._id)).map(org => ({ id: org._id, name: org.name }))
+    const matchingServices = published.flatMap(org => org.services.filter(service => service.published && services.includes(service.id))
+      .map(service => ({ id: service.id, name: service.name, organization: org._id, supplier: org.name })))
+    if (matchingProducts.length !== products.length || matchingProviders.length !== providers.length || matchingServices.length !== services.length) {
+      fail('A selected organization or service is no longer listed. Refresh the directory to update your choices.', 409)
+    }
+    return { products: matchingProducts, organizations: matchingProviders, services: matchingServices }
+  }
+
+  function acceptsPartner(room, profile, invitation) {
+    if (!room.organizations || !inviteAllowed(room, invitation, 'organization')) return false
+    if (room.partnerPolicy !== 'selected' || invitation?.audience === 'organization') return true
+    return Boolean(profile && (room.welcome?.organizations?.some(org => org.id === profile._id)
+      || room.welcome?.services?.some(service => service.organization === profile._id
+        && profile.services.some(item => item.id === service.id && item.published))))
+  }
+
   async function policy(input, current) {
     if (!['public', 'private'].includes(input.visibility) || !['open', 'approval', 'invite'].includes(input.joinPolicy)) {
       fail('Choose a visibility and a joining rule.', 400)
@@ -31,10 +64,14 @@ export function createCommunities({ group, store, connection, markets, organizat
     if (input.visibility === 'private' && input.joinPolicy === 'open') fail('Private collectives use approval or invitations.', 400)
     if (!['west', 'east'].includes(input.area) && !(current?.area && input.area === current.area) &&
       !(regions && (await regions()).some(region => region.id === input.area))) fail('Choose an open district for the collective hall.', 400)
+    const partnerPolicy = input.partnerPolicy ?? current?.partnerPolicy ?? 'open'
+    if (!['open', 'selected'].includes(partnerPolicy)) fail('Choose an organization application rule.', 400)
+    const welcome = Object.hasOwn(input, 'welcome') ? await welcomeList(input.welcome) : current?.welcome
     return { title: text(input.title, 'Collective name', 3, 64), about: text(input.about, 'Description', 0, 500),
       rules: text(input.rules, 'Charter', 12, 3000), area: input.area, visibility: input.visibility,
-      joinPolicy: input.joinPolicy, organizations: input.organizations === true,
-      agentReads: typeof input.agentReads === 'boolean' ? input.agentReads : current?.agentReads !== false }
+      joinPolicy: input.joinPolicy, organizations: input.organizations === true, partnerPolicy, ...(welcome && { welcome }),
+      agentReads: typeof input.agentReads === 'boolean' ? input.agentReads : current?.agentReads !== false,
+      agentWrites: typeof input.agentWrites === 'boolean' ? input.agentWrites : current?.agentWrites !== false }
   }
   async function get(id) {
     if (typeof id !== 'string' || !/^(?:[a-f0-9-]{36}|0x[a-f0-9]{40})$/.test(id)) fail('Collective unavailable.', 404)
@@ -75,7 +112,8 @@ export function createCommunities({ group, store, connection, markets, organizat
   }
   const summary = room => ({ id: publicId(room), title: room.title, about: room.about, area: room.area,
     visibility: room.visibility, joinPolicy: room.joinPolicy, organizations: room.organizations,
-    agentReads: room.agentReads !== false, market: room.market ?? null })
+    partnerPolicy: room.partnerPolicy ?? 'open', welcome: room.welcome ?? { products: [], organizations: [], services: [] },
+    agentReads: room.agentReads !== false, agentWrites: room.agentWrites !== false, market: room.market ?? null })
   const participant = record => ({ wallet: record.wallet, kind: record.kind, name: record.name,
     note: record.note, benefit: record.benefit, status: record.status, organization: record.organization })
 
@@ -105,6 +143,7 @@ export function createCommunities({ group, store, connection, markets, organizat
       .map(room => {
         const viewer = status.get(room._id)
         return { ...summary(room), membership: owned.has(room._id) ? 'active' : viewer?.status,
+          canInvite: owned.has(room._id) || (viewer?.status === 'active' && room.moderators.includes(lower(wallet))),
           ...(viewer?.kind === 'organization' && { organization: { name: viewer.name, services: viewer.note,
             benefit: viewer.benefit, storefront: viewer.storefrontGate ?? null, acceptsRules: room.rulesVersion === viewer.rulesVersion } }) }
       })
@@ -119,22 +158,28 @@ export function createCommunities({ group, store, connection, markets, organizat
     }) }
   }
 
+  async function recentPublic() {
+    const rooms = await store.communities.find({ group, visibility: 'public',
+      createdAt: { $gt: new Date(Date.now() - 7 * 86400000) } }, { title: 1, area: 1, about: 1, createdAt: 1 })
+      .sort({ createdAt: -1 }).limit(4).lean()
+    return rooms.map(room => ({ id: publicId(room), title: room.title, area: room.area, about: room.about, at: room.createdAt }))
+  }
+
   async function detail(id, wallet, token, organization) {
     const room = await get(id)
     const [viewer, invitation] = await Promise.all([identity(room, wallet, organization), inviteAccess(room, token, wallet)])
     if (room.visibility === 'private' && !viewer.role && !invitation && viewer.member?.status !== 'pending') fail('Collective unavailable.', 404)
     const canJoin = !viewer.role && !['removed', 'declined', 'pending'].includes(viewer.member?.status)
     const permitted = inviteAllowed(room, invitation, 'person')
-    const partnerAllowed = inviteAllowed(room, invitation, 'organization')
     const members = viewer.role ? await store.memberships.find({ communityId: room._id,
       status: viewer.staff ? { $in: ['active', 'pending', 'declined', 'removed'] } : 'active',
       ...(viewer.role === 'organization' ? { kind: 'organization' } : {}) }).sort({ updatedAt: -1, _id: 1 }).limit(100).lean() : []
     const invites = viewer.staff ? await store.communityInvites.find({ communityId: room._id, revoked: false,
-      expires: { $gt: since() } }, { audience: 1, expires: 1, wallet: 1 }).sort({ createdAt: -1 }).limit(20).lean() : []
+      expires: { $gt: since() } }, { audience: 1, expires: 1, wallet: 1, label: 1 }).sort({ createdAt: -1 }).limit(20).lean() : []
     return { ...summary(room), rules: room.rules, rulesVersion: room.rulesVersion, owner: viewer.role ? room.owner : undefined,
       viewer: { role: viewer.role, status: viewer.member?.status ?? null, staff: viewer.staff,
         acceptsRules: viewer.staff || viewer.member?.rulesVersion === room.rulesVersion,
-        canJoin: !organization && canJoin && permitted, canApply: canJoin && room.organizations && partnerAllowed,
+        canJoin: !organization && canJoin && permitted, canApply: canJoin && acceptsPartner(room, viewer.profile, invitation),
         organization: viewer.profile ? { id: viewer.profile._id, name: viewer.profile.name, about: viewer.profile.about } : null,
         storefront: viewer.role === 'organization' && viewer.member.storefrontArea === room.area ? viewer.member.storefrontGate : null },
       market: viewer.role || room.visibility === 'public' ? room.market ?? null : null,
@@ -171,13 +216,17 @@ export function createCommunities({ group, store, connection, markets, organizat
     return required ? invite?.audience === kind : !invite || invite.audience === kind
   }
 
-  async function create(wallet, body) {
+  async function create(wallet, body, id = randomUUID()) {
     const actor = signIn(wallet)
-    const settings = await policy(body)
-    if (await store.communities.countDocuments({ group, owner: actor }) >= 8) fail('This wallet already manages eight collectives.', 409)
-    const room = await store.communities.create({ _id: roomKey(randomUUID()), group, owner: actor, ...settings })
-    await announce(room, 'land')
-    return summary(room)
+    return withMarketLock(store, 'community:new:' + group + ':' + actor, 'Your collective is being created.', async () => {
+      const existing = await store.communities.findOne({ _id: roomKey(id), group, owner: actor }).lean()
+      if (existing) return summary(existing)
+      const settings = await policy(body)
+      if (await store.communities.countDocuments({ group, owner: actor }) >= 8) fail('This wallet already manages eight collectives.', 409)
+      const room = await store.communities.create({ _id: roomKey(id), group, owner: actor, ...settings })
+      await announce(room, 'land')
+      return summary(room)
+    })
   }
 
   async function settings(id, wallet, body) {
@@ -209,10 +258,13 @@ export function createCommunities({ group, store, connection, markets, organizat
     }
     const invitation = await inviteAccess(room, body.invite, actor)
     if (!inviteAllowed(room, invitation, kind)) fail('A valid invitation for this role is needed.', 403)
-    if (kind === 'organization' && !room.organizations) fail('Organization applications are closed.', 403)
     if (member && member.status !== 'left') {
       if (member.kind === kind && member.status === 'pending') return detail(id, wallet, body.invite, organization)
       fail('A moderator already has a decision or request for this wallet.', 409)
+    }
+    if (kind === 'organization' && !acceptsPartner(room, profile, invitation)) {
+      fail(room.organizations ? 'This collective welcomes selected organizations and published services. Ask the founder for an invitation.'
+        : 'Organization applications are closed.', 403)
     }
     const status = kind === 'organization' || room.joinPolicy === 'approval' ? 'pending' : 'active'
     const form = kind === 'organization' ? { name: profile?.name ?? text(body.name, 'Organization name', 2, 64),
@@ -239,16 +291,14 @@ export function createCommunities({ group, store, connection, markets, organizat
     await staff(room, wallet)
     if (!['person', 'organization'].includes(body.audience)) fail('Choose who this invitation is for.', 400)
     if (body.audience === 'organization' && !room.organizations) fail('Open organization applications first.', 409)
-    if (body.wallet && (typeof body.wallet !== 'string' || !isAddress(body.wallet))) fail('Use a valid recipient wallet address.', 400)
-    const recipient = body.wallet ? lower(body.wallet) : null
-    const expires = new Date(Date.now() + 7 * 86400000)
+    const rules = invitationRules(body, fail)
     if (await store.communityInvites.countDocuments({ communityId: room._id, revoked: false, expires: { $gt: since() } }) >= 20) {
       fail('Revoke an unused invitation to create another.', 409)
     }
     const token = randomBytes(24).toString('base64url')
     await store.communityInvites.create({ _id: digest(token), communityId: room._id, issuedBy: lower(wallet),
-      audience: body.audience, wallet: recipient, expires })
-    return { token, expires }
+      audience: body.audience, ...rules })
+    return { token, expires: rules.expires }
   }
 
   async function revokeInvite(id, wallet, key) {
@@ -362,15 +412,40 @@ export function createCommunities({ group, store, connection, markets, organizat
       name: post.name, role: post.role, text: post.text, at: post.createdAt
     })), ...(posts.length > 16 && { before: String(posts[15]._id) }) }
   }
-  async function offers(wallet, topics = []) {
+  async function readableRooms(wallet) {
     const actor = signIn(wallet)
     const owned = organizations ? await store.organizations.distinct('_id', { group, owners: actor }) : []
     const memberships = await store.memberships.find({ status: 'active', $or: [
       { wallet: actor, organization: { $exists: false } }, { organization: { $in: owned } }
-    ] }, { communityId: 1, organization: 1 }).lean()
+    ] }, { communityId: 1, organization: 1, kind: 1 }).lean()
     const rooms = await store.communities.find({ group, agentReads: { $ne: false }, $or: [
       { owner: actor }, { _id: { $in: memberships.map(item => item.communityId) } }
-    ] }, { title: 1, rulesVersion: 1 }).lean()
+    ] }, { title: 1, owner: 1, rulesVersion: 1 }).lean()
+    return { rooms, memberships, actor }
+  }
+
+  async function recentPosts(wallet, query) {
+    const { rooms, memberships, actor } = await readableRooms(wallet)
+    const access = new Map(rooms.map(room => {
+      const member = memberships.find(item => item.communityId === room._id && item.kind === 'person')
+        ?? memberships.find(item => item.communityId === room._id)
+      return [room._id, { title: room.title, personal: room.owner === actor || member?.kind === 'person', organization: member?.organization }]
+    }))
+    if (!access.size) return []
+    const personalRooms = [...access.keys()].filter(id => access.get(id).personal)
+    const term = searchTerm(query)
+    const posts = await store.messages.find({ $or: [{ communityId: { $in: [...access.keys()] }, channel: 'partners' },
+      { communityId: { $in: personalRooms }, channel: 'discussion' }], ...(term && { text: { $regex: term, $options: 'i' } }) },
+    { name: 1, text: 1, createdAt: 1, communityId: 1, channel: 1 }).sort({ _id: -1 }).limit(8).lean()
+    return posts.map(post => {
+      const room = access.get(post.communityId)
+      return { id: String(post._id), room: publicId({ _id: post.communityId }), channel: post.channel, title: room.title,
+        name: post.name, text: post.text, at: post.createdAt, organization: room.personal ? undefined : room.organization }
+    })
+  }
+
+  async function offers(wallet, topics = []) {
+    const { rooms, memberships } = await readableRooms(wallet)
     const eligible = new Map(rooms.map(room => [room._id, room]))
     const records = await store.messages.find({ communityId: { $in: [...eligible.keys()] },
       channel: 'partners', offerTopic: topics.length ? { $in: topics } : { $type: 'string' },
@@ -388,10 +463,11 @@ export function createCommunities({ group, store, connection, markets, organizat
     }).slice(0, 16)
   }
 
-  async function post(id, wallet, channel, value, organization, topic) {
+  async function post(id, wallet, channel, value, organization, topic, actionId) {
     const room = await get(id)
     const viewer = await active(room, wallet, channelName(channel), organization)
     if (!viewer.staff && viewer.member.rulesVersion !== room.rulesVersion) fail('Accept the latest charter to post.', 403)
+    if (actionId && await store.messages.exists({ actionId, communityId: room._id, wallet: lower(wallet) })) return { posted: true }
     const content = text(value, 'Message', 1, 1500)
     let offerTopic
     if (topic !== undefined) {
@@ -401,12 +477,13 @@ export function createCommunities({ group, store, connection, markets, organizat
     try {
       await store.messages.create({ communityId: room._id, channel, wallet: lower(wallet), role: viewer.role,
         name: viewer.profile?.name ?? viewer.member?.name ?? 'Collective owner', text: content, bucket: Math.floor(Date.now() / 3000),
-        ...(offerTopic && { offerTopic }), ...(organization && { organization }) })
+        ...(offerTopic && { offerTopic }), ...(organization && { organization }), ...(actionId && { actionId }) })
     } catch (error) {
       if (error.code !== 11000) throw error
       fail('Give the conversation a moment before posting again.', 429)
     }
     await announce(room)
+    if (actionId) return { posted: true }
     return conversation(id, wallet, channel, undefined, organization)
   }
   async function removePost(id, wallet, postId, organization) {
@@ -454,6 +531,6 @@ export function createCommunities({ group, store, connection, markets, organizat
     return detail(id, wallet)
   }
 
-  return { seedMarket, directory, create, get, byMarket, detail, settings, join, issue, revokeInvite, decide, leave,
-    conversation, agentDirectory, agentMessages, offers, post, removePost, deployment, attach, identity, storefront }
+  return { seedMarket, directory, recentPublic, create, get, byMarket, detail, settings, join, issue, revokeInvite, decide, leave,
+    conversation, agentDirectory, agentMessages, recentPosts, offers, post, removePost, deployment, attach, identity, storefront }
 }

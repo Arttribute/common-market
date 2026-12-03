@@ -18,6 +18,7 @@ import { createOrganizations } from './organizations.mjs'
 import { createCommonsAccount } from './commons-account.mjs'
 import { createPersonalAgents } from './personal-agents.mjs'
 import { createAgentDesk } from './agent-desk.mjs'
+import { createPlatformActions } from './market-actions.mjs'
 import { createMarketReader } from './market-knowledge.mjs'
 import { createCommerce } from './commerce.mjs'
 import { createDelivery } from './service-delivery.mjs'
@@ -113,7 +114,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const sessions = createSessions({ store, group, chain: chainId, verify: verifyWalletMessage, fail })
   const organizations = createOrganizations({ group, store, fail })
   const communities = createCommunities({ group, store, connection, markets, organizations, publish: live.publish, fail,
-    regions: () => neighborhood.regions() })
+    regions: () => neighborhood.regions(), catalog: () => commerce.catalog() })
   const commonsAccount = createCommonsAccount({ env, store, group, fail })
   const agentCredential = request => /^Bearer csk_[A-Za-z0-9_-]{20,120}$/.test(request.headers.authorization ?? '')
     ? request.headers.authorization : commonsAccount.authorization(request)
@@ -133,8 +134,9 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, ...commerceOptions })
   const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
-  const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, fail,
-    offers: communities.offers, walletProof: sessions.walletProof,
+  const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, walletProof: sessions.walletProof, fail })
+  const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, platformActions, fail,
+    offers: communities.offers, recentCollectives: communities.recentPublic, walletProof: sessions.walletProof,
     origin: new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin })
   async function deskOwner(request, progressOnly = false) {
     const authorization = request.headers.authorization
@@ -231,8 +233,9 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     }
   })
 
-  app.get('/api/world/neighborhood', request =>
-    neighborhood.view(request.query.wallet ? address(request.query.wallet) : null, request.query.invite))
+  app.get('/api/world/neighborhood', async request =>
+    neighborhood.view(request.query.wallet ? address(request.query.wallet) : null, request.query.invite,
+      request.query.invite ? await sessions.current(request) : null))
 
   app.post('/api/world/neighborhood/home', async request => {
     const body = request.body || {}
@@ -244,6 +247,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const body = request.body || {}
     return neighborhood.invite(address(body.wallet), body)
   })
+  app.get('/api/world/neighborhood/invitation', async request => neighborhood.manageInvitation(await sessions.current(request)))
+  app.post('/api/world/neighborhood/invitation', async request => neighborhood.manageInvitation(await sessions.current(request), request.body ?? {}))
 
   app.get('/api/session', async request => ({ wallet: await sessions.current(request) }))
   app.post('/api/session', async (request, reply) => {
@@ -325,6 +330,14 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const { owner, authorization, actor } = await deskOwner(request)
     return desk.settings(owner, request.params.id, authorization, request.body ?? {}, actor ? await sessions.proof(request) : null)
   })
+  app.get('/api/agents/:id/desk/actions/:action', async request => {
+    const actor = await commonsAccount.delegate(request)
+    return platformActions.get(actor.id, request.params.id, request.params.action)
+  })
+  app.post('/api/agents/:id/desk/actions/:action', async request => {
+    const actor = await commonsAccount.delegate(request)
+    return platformActions.decide(actor.id, request.params.id, request.params.action, await sessions.proof(request), request.body?.decision)
+  })
   app.post('/api/agents/:id/desk/tools/:tool', async request =>
     personalAgents.toggleTool(await agentCredential(request), request.params.id, request.params.tool, request.body?.enabled))
   app.get('/api/agents/:id/check-ins/:task', async request =>
@@ -365,6 +378,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   })
   app.post('/api/commerce/mandates', async request => commerce.mandate(await commonsAccount.delegate(request), request.body ?? {}))
   app.post('/api/commerce/mandates/:id/withdraw', async request => commerce.withdraw(await commonsAccount.delegate(request), request.params.id))
+  app.post('/api/commerce/orders', async request => commerce.directOrder(await commonsAccount.delegate(request), request.body ?? {}))
   app.post('/api/commerce/orders/:id/approve', async request => commerce.approve(await commonsAccount.delegate(request), request.params.id))
   app.post('/api/commerce/orders/:id/check-payment', async request => commerce.checkPayment(await commonsAccount.delegate(request), request.params.id))
   app.post('/api/commerce/orders/:id/use', async request => commerce.use(await commonsAccount.delegate(request), request.params.id, request.body ?? {}))
@@ -391,7 +405,10 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.post('/api/organizations', async request => organizations.create(await sessions.current(request), request.body ?? {}))
   app.post('/api/organizations/:id/services', async request =>
     organizations.service(request.params.id, await sessions.current(request), request.body ?? {}))
-  app.post('/api/organizations/:id/invitations', async request => organizations.invite(request.params.id, await sessions.current(request)))
+  app.post('/api/organizations/:id/invitations', async request => organizations.invite(request.params.id, await sessions.current(request), request.body ?? {}))
+  app.get('/api/organizations/:id/invitations', async request => organizations.invitations(request.params.id, await sessions.current(request)))
+  app.post('/api/organizations/:id/invitations/:key/revoke', async request =>
+    organizations.revokeInvitation(request.params.id, await sessions.current(request), request.params.key))
   app.post('/api/organizations/invitations/accept', async request => organizations.accept(await sessions.current(request), request.body?.code))
   app.get('/api/communities/:id', async request =>
     communities.detail(request.params.id, await sessions.current(request), request.query.access, request.query.organization))

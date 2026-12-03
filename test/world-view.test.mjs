@@ -61,6 +61,19 @@ test('approved partner storefronts stay fixed when viewers select different escr
   assert.equal(projectWorld({ ...defaults, partners, district: 'west' }).landmarks.some(item => item.key === site.key), false)
 })
 
+test('the agent returns to the named owned home while the viewer browses or visits another district', () => {
+  const homes = [{ wallet, plotId: 'residence-2', label: 'Cedar house' }, { wallet: bidder, plotId: 'residence-13' }]
+  const land = { wallet, owned: homes[0].plotId, homes, invitation: { wallet: bidder, plotId: homes[1].plotId } }
+  const visit = projectWorld({ ...defaults, wallet, district: 'east', land })
+  assert.notEqual(visit.home.plotId, land.owned)
+  assert.equal(visit.agentHome.plotId, land.owned)
+  assert.equal(visit.agentHome.label, 'Cedar house')
+  assert.equal(visit.agentHome.claimed, true)
+  const guest = projectWorld({ ...defaults, district: 'east' })
+  assert.equal(guest.agentHome.plotId, guest.home.plotId)
+  assert.equal(guest.agentHome.label, 'Your home')
+})
+
 test('community recommendations bring real residences and halls ahead of interest matches', () => {
   const homes = [{ wallet: bidder, plotId: 'residence-7', interests: [] },
     { wallet: incumbent, plotId: 'residence-8', interests: ['energy'] }]

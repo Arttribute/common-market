@@ -8,7 +8,7 @@ import { createLiveConnection } from './live.js'
 import { createCommunityWorkspace } from './communities.js'
 import { createDeskUI } from './agent-desk.js'
 import { createPurchases } from './purchases.js'
-import { areas, areaFor } from './areas.js'
+import { areas, areaFor, areaForPlot } from './areas.js'
 import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
@@ -73,6 +73,7 @@ const purchases = createPurchases({ api, node, button, field, modal, actions, ca
 const agentDesk = createDeskUI({ api, node, button, field, actions, notify, formDialog,
   currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess,
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
+  signWallet: signInToMarket,
   host: $('#agent-desk-panel'), toggle: $('#agent-toggle'),
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
   onPresence: (agent, location) => world.agentPresence(agent, location),
@@ -298,7 +299,7 @@ async function loadPurchases() {
 }
 
 async function openDeskReference(reference) {
-  if (reference.kind === 'organization') {
+  if (reference.kind === 'organization' || reference.id === 'organizations') {
     deskLayout('workspace')
     state.marketMode = 'organizations'
     await selectTab('market')
@@ -368,6 +369,21 @@ async function openDeskReference(reference) {
 const world = createWorld({
   stage: $('#stage'), canvas: $('#terrain'), layer: $('#landmarks'), speechLayer: $('#world-speech'),
   openAgent: () => void task(() => agentDesk.open('chat')),
+  onArrival(_destination, following) {
+    const home = currentView?.agentHome
+    if (!following || !home?.claimed) return
+    const district = areaForPlot(home)
+    if (currentView.area.id === district && currentView.home?.plotId === home.plotId) return
+    state.district = district
+    if (neighborhoodPreferences().previewPlot) {
+      try { localStorage.setItem(preferencesKey(), JSON.stringify({ ...neighborhoodPreferences(), previewPlot: null })) }
+      catch { /* The agent still arrives at the owned plot. */ }
+    }
+    if (state.invitation || state.invitePreview) leaveNeighborhoodVisit()
+    else render()
+    rememberView()
+    world.focus(currentView.agentHome)
+  },
   async select(place) {
     await task(async () => {
       if (place.tab === 'neighbor') { showNeighbor(place.person); return }
@@ -389,6 +405,7 @@ const world = createWorld({
 
 const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, actions, button, badge, field, choice,
   formDialog, empty, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow, draftOrganizationOffer,
+  onReference: openDeskReference,
   async enableSupplier(market, wallet) {
     await selectMarket(market)
     if (!same(state.wallet, state.market?.coordinator)) throw new Error('Connect the escrow coordinator wallet.')
@@ -402,7 +419,7 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
     rememberView()
     render()
   },
-  shareInvitation: invitationDialog, notify, district: () => currentView?.area.id ?? 'east',
+  shareInvitation: invitationDialog, invitationFields, invitationValues, notify, district: () => currentView?.area.id ?? 'east',
   regionOptions: () => currentView?.regions ?? worldRegions([]), activate() {
     state.escrow = false
     state.tab = 'collectives'
@@ -572,14 +589,42 @@ async function publishHome(plot, visit = false) {
 }
 
 async function inviteNeighbor() {
-  const wallet = state.wallet
-  const signedAt = Date.now()
-  const message = neighborhoodMessage({ action: 'invite', chain: state.config.chain.id, wallet, signedAt })
-  const signature = await signMessage(wallet, message)
-  const { invite } = await api('/world/neighborhood/invite', { body: { wallet, signedAt, signature } })
-  const url = new URL('/', location.origin)
-  url.searchParams.set('invite', invite)
-  invitationDialog('Invite a neighbor', 'The link suggests a vacant plot near your home.', url)
+  if (!state.land.owned) return invitePreviewNeighbor()
+  if (!await signInToMarket()) return
+  const path = '/world/neighborhood/invitation'
+  const { invitation } = await api(path)
+  function share(invite) {
+    const url = new URL('/', location.origin)
+    url.searchParams.set('invite', invite.code)
+    const detail = 'Visitors can see your neighborhood and choose an available plot nearby.'
+      + (invite.wallet ? ' This link is restricted to ' + short(invite.wallet) + '.' : '')
+      + (invite.expires ? ' Expires ' + new Date(invite.expires).toLocaleDateString() + '.' : '')
+    invitationDialog(invite.label || 'Invite a neighbor', detail, url, actions(button('Replace link', () => configure(invite)),
+      button('Revoke link', () => confirm('Revoke neighborhood invitation', 'Anyone with this link will lose access to the invitation.',
+        async () => { await api(path, { body: { revoke: true } }); notify('Neighborhood link revoked.') }, 'Revoke link'), 'warn')))
+  }
+  function configure(existing) {
+    formDialog(existing ? 'Replace neighborhood link' : 'Invite a neighbor', [
+      node('p', {}, existing ? 'Replacing this invitation ends access through the old link.' : 'Choose who can visit your neighborhood and how long the link lasts.'),
+      ...invitationFields(existing)
+    ], 'Create invitation link', async data => {
+      const saved = await api(path, { body: invitationValues(data) })
+      share(saved.invitation)
+      return { keepOpen: true }
+    })
+  }
+  if (invitation) share(invitation)
+  else configure()
+}
+
+function invitationFields(existing) {
+  return [field('Invitation label (optional)', 'label', { maxlength: 64, value: existing?.label }),
+    choice('Link expires', 'days', [['1', 'In one day'], ['7', 'In seven days'], ['30', 'In 30 days']], '7'),
+    field('Recipient wallet (optional)', 'wallet', { placeholder: '0x…', pattern: '0x[0-9a-fA-F]{40}', maxlength: 42, value: existing?.wallet })]
+}
+
+function invitationValues(data) {
+  return { days: Number(data.get('days') || 7), wallet: data.get('wallet'), label: data.get('label') }
 }
 
 function invitationDialog(heading, description, url, alternate) {
@@ -605,8 +650,7 @@ function invitationDialog(heading, description, url, alternate) {
     })), feedback, alternate))
 }
 
-function inviteSomeone() {
-  if (state.land.owned) return inviteNeighbor()
+function invitePreviewNeighbor() {
   const plot = currentView?.home
   if (!plot) throw new Error('Choose a home preview to create a neighborhood invitation.')
   const url = new URL('/', location.origin)
@@ -615,15 +659,39 @@ function inviteSomeone() {
   invitationDialog('Invite someone', 'This link shows your home preview and suggests the closest vacant plot by road.', url)
 }
 
+async function inviteSomeone() {
+  const signed = Boolean(state.session)
+  const [directory, organizations] = signed ? await Promise.all([communityWorkspace.loadDirectory(), api('/organizations')]) : [null, null]
+  const rooms = (directory?.joined ?? []).filter(room => room.canInvite)
+  const orgs = organizations?.mine ?? []
+  modal('Invitations', node('div', { class: 'form invitation-center' },
+    card('Neighborhood', 'Share your home and help a visitor find a nearby plot.',
+      button(state.land.owned ? 'Manage neighborhood link' : 'Share home preview', inviteNeighbor, 'primary')),
+    signed ? card('Collectives', 'Invite people and organizations under each collective’s charter.',
+      rooms.length ? actions(...rooms.map(room => button(room.title, async () => {
+        dialog.close()
+        await communityWorkspace.manageInvitations(room.id)
+      }))) : node('small', {}, 'Collectives you moderate appear here.'))
+      : card('Collective and organization invitations', 'Sign in to manage the groups and organizations you represent.',
+        button('Sign in', async () => { if (await signInToMarket()) await inviteSomeone() })),
+    signed && card('Organization co-owners', 'Invite someone to manage services and represent a shared organization.',
+      orgs.length ? actions(...orgs.map(org => button(org.name, () => organizationInvites(org))))
+        : node('small', {}, 'Organizations you co-own appear here.'))))
+}
+
 function landControls(map) {
   const owned = state.land.owned
   return [
     section('Your plot', map.home && (map.preview ? 'Preview' : 'Published')),
     map.home && node('small', {}, plotLabel(map.home) + ' · ' + map.area.label),
     map.inviterPlot && actions(button('Meet your inviter', meetInviter), button('Leave visit', leaveNeighborhoodVisit)),
-    state.invitation && !map.inviterPlot && state.land.homes && node('small', {}, 'This neighborhood invitation is unavailable.'),
+    state.invitation && !map.inviterPlot && state.land.homes && node('small', {}, state.session ? 'This neighborhood invitation is unavailable to this wallet.'
+      : 'Sign in to open a neighborhood link sent to your wallet.'),
+    state.invitation && !map.inviterPlot && !state.session && button('Sign in to open invitation', async () => {
+      if (await signInToMarket()) { await loadLand(); render() }
+    }),
     state.invitation && !map.inviterPlot && state.land.homes && button('Dismiss invitation', leaveNeighborhoodVisit),
-    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), button('Invite a neighbor', inviteSomeone, '', !map.home)),
+    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), button('Invite a neighbor', inviteNeighbor, '', !map.home)),
     owned && actions(button('Publish home updates', () => publishHome(owned)), button('Release plot', () => confirm(
       'Release your home plot', 'This makes the land available for another neighbor to claim.',
       () => publishHome(null), 'Release plot'
@@ -787,13 +855,29 @@ function personalAgentAccess(id, options) {
             ...(linkedAccount?.verified ? [['wallet', 'Public information and my collective access']] : [])], reading?.scope ?? 'public'),
           linkedAccount?.verified && field('Offer alert topics', 'topics', { maxlength: 396,
             placeholder: 'AI, compute', value: reading?.topics?.join(', ') }),
+          field('Recall past Common Market chats', 'chatMemory', { type: 'checkbox', checked: reading?.chatMemory !== false }),
           reading?.wallet && node('small', {}, 'Membership wallet ' + short(reading.wallet)),
           node('small', {}, 'Collectives can disable agent reading. Access to member discussions expires with your wallet sign-in.')
         ], 'Save access', async data => {
           if (data.get('reading') === 'wallet' && !await signInToMarket()) return { keepOpen: true }
           const topics = data.get('reading') === 'wallet' ? data.get('topics')?.split(',').map(topic => topic.trim()).filter(Boolean) ?? [] : []
-          await api('/agents/' + id + '/desk/settings', { ...options, body: { reading: data.get('reading'), offerTopics: topics } })
+          await api('/agents/' + id + '/desk/settings', { ...options, body: { reading: data.get('reading'), offerTopics: topics, chatMemory: data.has('chatMemory') } })
           notify('Agent reading permissions saved.')
+        })
+      })),
+    linkedAccount?.verified && card('Market action permissions', 'Review actions in chat or let your agent act under your signed-in wallet.',
+      button('Manage actions', async () => {
+        const { permissions } = await api('/agents/' + id + '/desk', options)
+        formDialog('Agent action permissions', [
+          ...permissions.scopes.map(([scope, label]) => choice(label, scope,
+            [['review', 'Ask me to approve'], ['allow', 'Allow while my wallet is signed in'], ['off', 'Disable']], permissions.modes[scope] ?? 'review')),
+          permissions.wallet && node('small', {}, 'Delegated wallet ' + short(permissions.wallet)),
+          node('small', {}, 'Charter acceptance, moderation decisions and payment approvals stay with you. Your agent follows the same collective and supplier rules as your account.')
+        ], 'Save permissions', async data => {
+          const actionModes = Object.fromEntries(permissions.scopes.map(([scope]) => [scope, data.get(scope)]))
+          if (Object.values(actionModes).includes('allow') && !await signInToMarket()) return { keepOpen: true }
+          await api('/agents/' + id + '/desk/settings', { ...options, body: { actionModes } })
+          notify('Agent action permissions saved.')
         })
       })),
     card('Tools and connected apps',
@@ -887,10 +971,27 @@ function updateOrganizationService(org, service) {
 }
 
 async function inviteCoOwner(org) {
-  const { code } = await api('/organizations/' + org.id + '/invitations', { body: {} })
-  const url = new URL('/', location.origin)
-  url.searchParams.set('orgInvite', code)
-  invitationDialog('Invite a co-owner to ' + org.name, 'The link can be used once within seven days. Co-owners can manage services and represent the organization.', url)
+  formDialog('Invite a co-owner to ' + org.name, [node('p', {}, 'Co-owners can manage services and represent the organization.'),
+    ...invitationFields()], 'Create invitation link', async data => {
+    const { code, expires } = await api('/organizations/' + org.id + '/invitations', { body: invitationValues(data) })
+    const url = new URL('/', location.origin)
+    url.searchParams.set('orgInvite', code)
+    invitationDialog('Invite a co-owner to ' + org.name, 'One wallet can accept this link before ' + new Date(expires).toLocaleDateString() + '.',
+      url, button('Manage invitations', () => organizationInvites(org)))
+    return { keepOpen: true }
+  })
+}
+
+async function organizationInvites(org) {
+  const path = '/organizations/' + org.id + '/invitations'
+  const invitations = await api(path)
+  modal(org.name + ' invitations', node('div', { class: 'form' }, button('Invite co-owner', () => inviteCoOwner(org), 'primary'),
+    invitations.length ? invitations.map(invite => card(invite.label || 'Co-owner invitation', [invite.wallet && short(invite.wallet),
+      invite.claimedBy ? 'Accepted by ' + short(invite.claimedBy) : 'Expires ' + new Date(invite.expires).toLocaleDateString()].filter(Boolean).join(' · '),
+    !invite.claimedBy && button('Revoke', async () => {
+      await api(path + '/' + invite._id + '/revoke', { body: {} })
+      await organizationInvites(org)
+    }, 'warn'))) : node('small', {}, 'There are no active links.')))
 }
 
 async function acceptCoOwner() {
@@ -907,7 +1008,9 @@ async function acceptCoOwner() {
 function organizationCard(org, directory) {
   function chooseCollective() {
     const previous = new Set(org.affiliations.map(room => room.id))
-    const available = directory.public.filter(room => room.organizations && !previous.has(room.id))
+    const available = directory.public.filter(room => room.organizations && !previous.has(room.id) && (room.partnerPolicy !== 'selected'
+      || room.welcome?.organizations?.some(item => item.id === org.id)
+      || room.welcome?.services?.some(item => item.organization === org.id && org.services.some(service => service.id === item.id && service.published))))
     formDialog('Find a collective for ' + org.name, [
       available.length > 0 && choice('Public collective', 'collective', [['', 'Choose a collective'], ...available.map(room => [room.id, room.title])]),
       field('Or paste an organization invitation', 'invite', { type: 'url' })
@@ -927,6 +1030,7 @@ function organizationCard(org, directory) {
   return card(org.name, org.about, node('div', { class: 'form' },
     node('small', {}, org.owners.length + (org.owners.length === 1 ? ' owner' : ' co-owners')),
     actions(button('Add a service', () => updateOrganizationService(org)), button('Invite co-owner', () => inviteCoOwner(org)),
+      button('Manage invitations', () => organizationInvites(org)),
       button('Find a collective', chooseCollective, 'primary')),
     org.services.map(service => row(service.name, service.published ? 'Public listing' : 'Private draft', 'Edit', () => updateOrganizationService(org, service))),
     org.affiliations.map(room => row(room.title, room.status === 'pending' ? 'Awaiting collective approval'
@@ -1501,7 +1605,8 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
 async function loadLand() {
   const generation = ++landGeneration
   const params = new URLSearchParams()
-  if (state.wallet) params.set('wallet', state.wallet)
+  const viewer = state.wallet ?? state.session
+  if (viewer) params.set('wallet', viewer)
   if (state.invitation) params.set('invite', state.invitation)
   const result = await api('/world/neighborhood?' + params).catch(() => null)
   if (generation !== landGeneration || !result || JSON.stringify(result) === JSON.stringify(state.land)) return false
@@ -1962,7 +2067,7 @@ function home(map) {
     button('Open asset workshop', () => openWorkshop(), 'wide'),
     ...(showVisitFirst ? [] : landControls(map)),
     section('Your neighborhood'),
-    actions(button('World map', switchDistrict), button('Find people', openDiscovery)),
+    actions(button('World map', switchDistrict), button('Find people', openDiscovery), button('Invitations', inviteSomeone)),
     actions(button('Share this district', () => {
       const url = new URL('/', location.origin)
       url.searchParams.set('area', map.area.id)
@@ -2602,7 +2707,7 @@ function render() {
     + (state.config.chain.id === 296 ? 'Testnet' : state.config.chain.name)
   const map = projectWorld({
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
-    wallet: state.wallet, homeLabel: appearance.name, land: state.land,
+    wallet: state.wallet ?? state.session, homeLabel: appearance.name, land: state.land,
     invitePreview: state.invitePreview, invitePlot: state.invitePlot, seed: state.wallet?.toLowerCase() || guestSeed,
     district: state.district, communities: communityWorkspace.state.directory?.public,
     partners: communityWorkspace.state.directory?.partners, communityId: communityWorkspace.state.id, serviceProducts,

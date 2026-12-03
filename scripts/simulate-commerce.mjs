@@ -3,7 +3,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import Fastify from 'fastify'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
@@ -23,6 +23,7 @@ import { connectStore } from '../src/store.mjs'
 import { createRouter } from '../../common-router/src/app.mjs'
 
 const live = process.argv.includes('--base-sepolia')
+const solo = process.argv.includes('--solo')
 const productToRun = process.env.COMMERCE_SIM_PRODUCT
 const rounds = Number(process.env.COMMERCE_SIM_ROUNDS || '2')
 const firstRound = Number(process.env.COMMERCE_SIM_FIRST_ROUND || '1')
@@ -111,10 +112,12 @@ async function pay(row, order, checkout) {
   assert.equal(httpClient.getPaymentSettleResponse(header => replay.headers.get(header)).transaction, body.transaction)
 }
 
-try {
+async function simulate() {
   const client = await chain()
   if (live) {
-    for (const payer of payerAccounts) assert.ok(await balance(client, payer.address) >= 300_000n, 'Fund both designated Base Sepolia simulation wallets.')
+    for (const payer of solo ? payerAccounts.slice(0, 1) : payerAccounts) {
+      assert.ok(await balance(client, payer.address) >= 300_000n, 'Fund the designated Base Sepolia simulation wallet.')
+    }
   }
   const mongo = await MongoMemoryServer.create({ binary: { version: '8.0.14' }, instance: { ip: '127.0.0.1' } })
   resources.push(() => mongo.stop())
@@ -139,6 +142,34 @@ try {
   resources.push(() => market.close())
   const marks = engine.catalog().filter(item => !productToRun || item.id === productToRun)
   assert.ok(marks.length > 0)
+  if (solo) {
+    const product = marks.find(item => item.id === 'compute')
+    assert.ok(product)
+    const actor = { id: 'solo-simulation' }
+    const permit = await engine.externalKey(actor, payerAccounts[0].address, 'Solo test agent')
+    const mandate = await engine.mandate(actor, { service: product.id, external: true, automatic: false,
+      quantity: 10, ceiling: product.listPrice, sourceTurn: randomUUID() })
+    const result = await engine.tick({ scheduled: false })
+    assert.equal(result.find(item => item.service === product.id).state, 'waiting-for-buyers')
+    const terms = { service: product.id, mandate: mandate.id, price: product.listPrice, requestId: randomUUID() }
+    const order = await engine.directOrder(actor, terms)
+    assert.equal(order.amount, 150000)
+    assert.equal(order.state, 'waiting')
+    assert.equal((await engine.directOrder(actor, terms)).id, order.id)
+    const external = await engine.externalActor('Bearer ' + permit.token)
+    const ready = (await engine.externalState(external)).orders[0]
+    assert.equal(ready.checkout, engine.checkout.url(order.id))
+    const record = await store.commerceOrders.findById(order.id).lean()
+    await pay({ payer: permit.wallet }, record, engine.checkout)
+    const paid = (await engine.context(actor)).orders[0]
+    assert.equal(paid.state, 'paid')
+    assert.equal(paid.remaining, 10)
+    const service = await engine.use(actor, paid.id, { operation: 'statistics', prompt: '7,19,31' })
+    assert.ok(service.text)
+    assert.equal((await engine.context(actor)).orders[0].remaining, 9)
+    console.log(JSON.stringify({ product: product.id, mode: paid.mode, transaction: paid.transaction, amount: paid.amount, service }))
+    return
+  }
   const startingBalances = new Map(await Promise.all(marks.map(async product => [product.id, await balance(client, product.payTo)])))
   const records = []
   for (let number = firstRound; number <= rounds; number++) {
@@ -250,6 +281,10 @@ try {
   assert.equal(new Set(transfers.map(item => item.transaction)).size, transfers.length)
   console.log(JSON.stringify({ verified: records.length, payments: transfers.length,
     rail: live ? 'Base Sepolia Circle USDC' : 'isolated Anvil EIP-3009 with a test token' }))
+}
+
+try {
+  await simulate()
 } finally {
   for (const cleanup of resources.reverse()) await cleanup()
 }

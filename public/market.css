@@ -481,6 +481,16 @@ button.world-bubble { pointer-events: auto; }
 .purchase-review summary { cursor: pointer; color: var(--accent-ink); overflow-wrap: anywhere; font-size: 12px; font-weight: 670; }
 .purchase-review[open] summary { margin-bottom: 8px; }
 .purchase-review-body, .inline-form { min-width: 0; }
+.purchase-group-terms { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.purchase-group-terms[hidden] { display: none; }
+.welcome-options { display: grid; gap: 6px; max-height: 210px; overflow: auto; padding: 1px; }
+.desk-updates { display: grid; gap: 6px; }
+.desk-updates article { padding: 8px 10px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.desk-updates p { margin: 4px 0; overflow-wrap: anywhere; }
+.desk-action-body dl { display: grid; grid-template-columns: minmax(65px, auto) 1fr; gap: 4px 8px; margin: 0; font-size: 12px; }
+.desk-action-body dt { color: var(--muted); }
+.desk-action-body dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.desk-inline-payment code { overflow-wrap: anywhere; }
 .inline-form { gap: 7px; }
 .inline-form label { font-size: 12px; }
 .inline-form small[role=status]:empty { display: none; }

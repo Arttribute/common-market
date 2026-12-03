@@ -6,6 +6,7 @@ import { baseSepoliaUSDC, createCheckout } from './checkout.mjs'
 
 const key = () => randomBytes(16).toString('hex')
 const limit = 6
+const minimumBuyers = 2
 const grantHours = 12
 const maxMandateQuantity = 12
 const same = (a, b) => a?.toLowerCase() === b?.toLowerCase()
@@ -45,7 +46,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       ? [{ ...product, payTo, supplierAgent }] : []
   })
   const catalog = () => suppliers.map(({ id, name, unit, listPrice, payTo }) => ({
-    id, name, unit, listPrice, maxQuantity: maxMandateQuantity, payTo
+    id, name, unit, listPrice, maxQuantity: maxMandateQuantity, minimumBuyers, payTo
   }))
   const operator = 'Bearer ' + env.AGENT_COMMONS_API_KEY
   const balance = readBalance ?? (address => fundsClient.readContract({
@@ -54,10 +55,12 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   const walletPath = agent => '/v1/wallets/agent/' + agent
   const viewMandate = row => ({ id: row._id, service: row.product, quantity: row.quantity, ceiling: row.ceiling, agent: row.name,
     instruction: row.instruction, automatic: row.automatic, status: row.status, round: row.round, expires: row.expires, external: row.external,
-    sourceTurn: row.sourceTurn })
+    sourceTurn: row.sourceTurn, mode: row.mode ?? 'group', wallet: row.walletId })
   const viewOrder = row => ({ ...checkout.receipt(row), price: row.price, round: row.round, state: row.state,
+    mandate: row.mandate, mode: row.mode ?? 'group', payer: row.payer,
     expires: row.expires, remaining: row.state === 'paid' ? row.quantity - (row.redeemed ?? 0) : 0,
     delivery: row.delivery, result: row.result, external: row.external,
+    ...(row.external && row.state === 'waiting' && { checkout: checkout.url(row._id) }),
     workStatus: row.queuedWork?.state ?? null })
 
   async function viewOrders(rows, owner) {
@@ -91,7 +94,12 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     return wallets(actor)
   }
 
-  async function mandate(actor, input) {
+  const mandateLock = (actor, product, task) => withMarketLock(store, 'mandate:' + group + ':' + actor.id + ':' + product,
+    'Your purchase is being updated. Try again in a moment.', task)
+  const bargainingLock = (product, task) => withMarketLock(store, 'commerce:' + group + ':' + product,
+    'This supplier is already bargaining. Try again in a moment.', task)
+
+  async function buyingTerms(actor, input, direct = false) {
     const product = productFor(input.service)
     const external = input.external === true && await store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
     if (input.external === true && !external) fail('Connect an external agent wallet first.', 409)
@@ -100,33 +108,95 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       || typeof input.automatic !== 'boolean') fail('Choose a quantity and a valid per-unit USDC cap.', 400)
     const wallet = external ? { address: external.wallet } : (await wallets(actor)).find(item => item.id === input.wallet)
     if (!wallet) fail('Choose a Base Sepolia wallet controlled by this agent.', 400)
-    const expires = new Date(Date.now() + grantHours * 3600000)
     const id = key()
     const sourceTurn = typeof input.sourceTurn === 'string' && /^[0-9a-f-]{36}$/i.test(input.sourceTurn) ? input.sourceTurn : null
-    const row = {
+    return {
       _id: id, group, owner: actor.id, agent: external ? null : actor.agent, name: external ? external.name : actor.name || 'Member agent', link: actor.link,
       product: product.id, quantity: input.quantity, ceiling: input.ceiling, walletId: wallet.id, payer: wallet.address,
       runtime: 'common-market:' + id, external: Boolean(external), automatic: input.automatic && !external,
       instruction: typeof input.instruction === 'string' ? input.instruction.trim().slice(0, 600) : '',
-      expires, status: 'open', createdAt: new Date(), ...(sourceTurn && { sourceTurn })
+      expires: new Date(Date.now() + (direct ? 1 : grantHours) * 3600000), status: direct ? 'ordered' : 'open',
+      createdAt: new Date(), ...(sourceTurn && { sourceTurn })
     }
-    return withMarketLock(store, 'mandate:' + group + ':' + actor.id + ':' + product.id, 'Your buying mandate is being updated.', async () => {
-      if (sourceTurn) {
-        const prior = await store.commerceMandates.findOne({ group, owner: actor.id, product: product.id, sourceTurn }).lean()
+  }
+
+  async function ensureVacant(scope) {
+    const now = new Date()
+    await store.commerceMandates.updateMany({ ...scope, status: 'open', expires: { $lte: now } }, { $set: { status: 'expired' } })
+    const active = await store.commerceMandates.find({ ...scope, status: { $in: ['open', 'negotiating', 'ordered', 'payment-review'] } }).lean()
+    if (active.some(row => row.expires > now) || await store.commerceOrders.exists({ ...scope,
+      state: { $in: ['settling', 'uncertain'] } })) fail('Open your existing purchase to finish it or withdraw it before buying again.', 409)
+  }
+
+  async function mandate(actor, input) {
+    const row = await buyingTerms(actor, input)
+    const product = productFor(row.product)
+    const scope = { group, owner: actor.id, product: row.product }
+    return mandateLock(actor, row.product, async () => {
+      if (row.sourceTurn) {
+        const prior = await store.commerceMandates.findOne({ ...scope, sourceTurn: row.sourceTurn }).lean()
         if (prior) return viewMandate(prior)
       }
-      await store.commerceMandates.updateMany({ group, owner: actor.id, product: product.id, status: 'open', expires: { $lte: new Date() } },
-        { $set: { status: 'expired' } })
-      if (await store.commerceMandates.exists({ group, owner: actor.id, product: product.id,
-        status: { $in: ['open', 'negotiating', 'ordered'] }, expires: { $gt: new Date() } })) {
-        fail('Withdraw or complete the existing mandate before creating another.', 409)
-      }
+      await ensureVacant(scope)
       if (row.automatic) row.grant = await grantFor(row, product, row.quantity * row.ceiling)
       try { await store.commerceMandates.create(row) } catch (error) {
         if (row.grant) await revokeGrant(row).catch(() => {})
         throw error
       }
       return viewMandate(row)
+    })
+  }
+
+  async function prepareOrder(row, product, price, round) {
+    const now = new Date()
+    return store.commerceOrders.findOneAndUpdate({ mandate: row._id }, { $setOnInsert: {
+      _id: key(), group, owner: row.owner, product: product.id, round,
+      mode: row.mode, quantity: row.quantity, price, amount: price * row.quantity, payTo: product.payTo,
+      payer: row.payer, state: 'waiting', external: row.external,
+      expires: new Date(Math.min(row.expires.getTime(), now.getTime() + 3600000)), redeemed: 0, createdAt: now
+    } }, { upsert: true, returnDocument: 'after' }).lean()
+  }
+
+  async function directOrder(actor, input) {
+    const product = productFor(input.service)
+    if (input.price !== product.listPrice) fail('The list price changed. Review the current price before creating a checkout.', 409)
+    if (typeof input.requestId !== 'string' || !/^[a-f0-9-]{36}$/i.test(input.requestId)) fail('Choose a valid checkout request.', 400)
+    if (input.mandate && !/^[a-f0-9]{32}$/.test(input.mandate)) fail('Choose a saved buying mandate.', 400)
+    const scope = { group, owner: actor.id, product: product.id }
+    return mandateLock(actor, product.id, async () => {
+      // Reuse the same checkout after a lost response and recover an interrupted order insert.
+      const prior = await store.commerceMandates.findOne({ ...scope, mode: 'direct', $or: [
+        { requestId: input.requestId }, ...(/^[a-f0-9-]{36}$/i.test(input.sourceTurn ?? '') ? [{ sourceTurn: input.sourceTurn }] : []),
+        ...(input.mandate ? [{ _id: input.mandate }] : [])
+      ] }).lean()
+      if (prior) {
+        const order = await store.commerceOrders.findOne({ mandate: prior._id }).lean()
+        if (order) return viewOrder(order)
+        if (prior.status !== 'ordered' || prior.expires <= new Date()) fail('This checkout expired. Start a new purchase.', 410)
+        return viewOrder(await prepareOrder(prior, product, prior.ceiling))
+      }
+      if (input.mandate) {
+        return bargainingLock(product.id, async () => {
+          const query = { ...scope, _id: input.mandate, status: 'open', expires: { $gt: new Date() } }
+          const waiting = await store.commerceMandates.findOne(query).lean()
+          if (!waiting) fail('This group purchase has moved on. Open Purchases to see its current status.', 409)
+          if (product.listPrice > waiting.ceiling) fail('The list price is above your saved cap. Review your buying terms before purchasing.', 409)
+          if (waiting.external && !await store.externalPermits.exists({ group, owner: actor.id, wallet: waiting.payer, expires: { $gt: new Date() } })) {
+            fail('Reconnect the external agent’s wallet to continue.', 409)
+          }
+          await revokeGrant(waiting)
+          const row = await store.commerceMandates.findOneAndUpdate(query, { $set: { mode: 'direct', status: 'ordered',
+            requestId: input.requestId, automatic: false, ceiling: product.listPrice, expires: new Date(Date.now() + 3600000),
+            runtime: 'common-market:direct:' + waiting._id }, $unset: { grant: 1 } }, { returnDocument: 'after' }).lean()
+          if (!row) fail('This mandate has already changed. Refresh Purchases to continue.', 409)
+          return viewOrder(await prepareOrder(row, product, row.ceiling))
+        })
+      }
+      const row = { ...await buyingTerms(actor, { ...input, ceiling: product.listPrice, automatic: false }, true),
+        mode: 'direct', requestId: input.requestId }
+      await ensureVacant(scope)
+      await store.commerceMandates.create(row)
+      return viewOrder(await prepareOrder(row, product, row.ceiling))
     })
   }
 
@@ -152,12 +222,23 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   async function withdraw(actor, id) {
-    const old = await store.commerceMandates.findOneAndUpdate({ _id: id, group, owner: actor.id,
-      status: { $in: ['open', 'negotiating', 'ordered', 'payment-review'] } }, { $set: { status: 'withdrawn' } }, { returnDocument: 'before' }).lean()
-    if (!old) fail('This mandate has already changed.', 409)
-    await store.commerceOrders.updateOne({ mandate: id, state: 'waiting' }, { $set: { state: 'cancelled', expires: new Date() } })
-    await revokeGrant(old).catch(() => {})
-    return { withdrawn: true }
+    const query = { _id: id, group, owner: actor.id }
+    const row = await store.commerceMandates.findOne(query).lean()
+    if (!row) fail('This mandate has already changed.', 409)
+    const cancel = async () => {
+      const current = await store.commerceMandates.findOne(query).lean()
+      if (current.status === 'withdrawn') return { withdrawn: true }
+      if (!['open', 'negotiating', 'ordered', 'payment-review'].includes(current.status)) fail('This mandate has already changed.', 409)
+      const order = await store.commerceOrders.findOne({ mandate: id }).lean()
+      if (order && order.state !== 'cancelled') {
+        const cancelled = await store.commerceOrders.updateOne({ _id: order._id, state: 'waiting' }, { $set: { state: 'cancelled', expires: new Date() } })
+        if (!cancelled.matchedCount) fail('This order has a payment in progress or a confirmed receipt. Check the payment first.', 409)
+      }
+      await store.commerceMandates.updateOne(query, { $set: { status: 'withdrawn' } })
+      await revokeGrant(current).catch(() => {})
+      return { withdrawn: true }
+    }
+    return mandateLock(actor, row.product, () => row.mode === 'direct' ? cancel() : bargainingLock(row.product, cancel))
   }
 
   async function context(actor, limit = 6) {
@@ -191,7 +272,9 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
 
   async function recordPayment(order) {
     const updated = await store.commerceMandates.updateOne({ _id: order.mandate, status: { $ne: 'paid' } }, { $set: { status: 'paid' } })
-    if (updated.modifiedCount) await event({ _id: order.round, product: order.product }, {}, { role: 'treasurer',
+    if (!updated.modifiedCount) return
+    if (!order.round) return publish('commerce', 'agent')
+    await event({ _id: order.round, product: order.product }, {}, { role: 'treasurer',
       title: 'USDC payment confirmed', text: usd(order.amount) + ' to ' + productFor(order.product).name,
       from: 'vault', to: order.product })
   }
@@ -236,9 +319,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         return round && row.status === 'negotiating' && row.externalDecision === undefined
           ? [{ mandate: row._id, round: row.round, quantity: row.quantity, amountPerUnit: round.price, maximumPerUnit: row.ceiling }] : []
       }),
-      orders: (await viewOrders(orders.filter(order => keys.has(order.mandate)), actor.id)).map(order => ({
-        ...order, ...(order.state === 'waiting' ? { checkout: checkout.url(order.id) } : {})
-      })) }
+      orders: await viewOrders(orders.filter(order => keys.has(order.mandate)), actor.id) }
   }
 
   async function respondExternal(actor, input) {
@@ -287,7 +368,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   async function start(product) {
     const available = await store.commerceMandates.find({ group, product: product.id, status: 'open',
       expires: { $gt: new Date(Date.now() + 240000) } }).sort({ createdAt: 1 }).limit(30).lean()
-    if (available.length < 2) return null
+    if (available.length < minimumBuyers) return null
     const funded = await Promise.all(available.slice(0, 12).map(async row =>
       await balance(row.payer).catch(() => 0n) >= BigInt(row.quantity * row.ceiling) ? row : null))
     const matched = []
@@ -295,7 +376,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       if (!matched.some(item => item.owner === row.owner || same(item.payer, row.payer))) matched.push(row)
       if (matched.length === limit) break
     }
-    if (matched.length < 2) return null
+    if (matched.length < minimumBuyers) return null
     const now = new Date()
     const round = { _id: key(), group, product: product.id, step: 'admission', members: matched.map(row => row._id),
       quantity: matched.reduce((sum, row) => sum + row.quantity, 0), cursor: 0, decisions: [], createdAt: now, updatedAt: now }
@@ -309,7 +390,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   async function step(product) {
-    return withMarketLock(store, 'commerce:' + group + ':' + product.id, 'This supplier is already bargaining.', async () => {
+    return bargainingLock(product.id, async () => {
       const round = await store.commerceRounds.findOne({ group, product: product.id, finished: null }).sort({ createdAt: 1 }).lean()
         ?? await start(product)
       if (!round) return { service: product.id, state: 'waiting-for-buyers' }
@@ -318,10 +399,10 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         return { service: product.id, state: 'expired' }
       }
       const members = await store.commerceMandates.find({ _id: { $in: round.members } }).lean()
-      const active = members.filter(row => ['open', 'negotiating', 'ordered'].includes(row.status) && row.expires > new Date())
+      const active = members.filter(row => row.mode !== 'direct' && ['open', 'negotiating', 'ordered'].includes(row.status) && row.expires > new Date())
       const demand = { product: product.name, unit: product.unit, totalQuantity: active.reduce((sum, row) => sum + row.quantity, 0),
         buyerCount: active.length, listPrice: product.listPrice, currency: 'Base Sepolia USDC atomic units (millionths of one USDC)' }
-      if (round.step !== 'pay' && active.length < 2) {
+      if (round.step !== 'pay' && active.length < minimumBuyers) {
         await finish(round, 'Collective order closed', 'The two-buyer requirement was no longer met.')
         return { service: product.id, state: 'closed' }
       }
@@ -378,19 +459,12 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       } else if (round.step === 'orders') {
         const accepted = active.filter(row => round.decisions.some(choice => choice.id === row._id && choice.accept))
         const acceptedQuantity = accepted.reduce((sum, row) => sum + row.quantity, 0)
-        if (accepted.length < 2 || (demand.totalQuantity >= 6 && acceptedQuantity < 6 && round.price < Math.ceil(product.listPrice * 0.72))) {
+        if (accepted.length < minimumBuyers || (demand.totalQuantity >= 6 && acceptedQuantity < 6 && round.price < Math.ceil(product.listPrice * 0.72))) {
           await finish(round, 'No deal reached', 'The required group demand did not accept the final offer.')
           return { service: product.id, state: 'no-deal' }
         }
         for (const row of accepted) {
-          const order = {
-            _id: key(), group, owner: row.owner, product: product.id, mandate: row._id, round: round._id, quantity: row.quantity,
-            price: round.price, amount: round.price * row.quantity, payTo: product.payTo, payer: row.payer, state: 'waiting',
-            external: row.external,
-            expires: new Date(Math.min(row.expires.getTime(), Date.now() + 3600000)), redeemed: 0, createdAt: new Date()
-          }
-          const { _id, ...values } = order
-          await store.commerceOrders.updateOne({ mandate: row._id }, { $setOnInsert: { _id, ...values } }, { upsert: true })
+          await prepareOrder(row, product, round.price, round._id)
           await store.commerceMandates.updateOne({ _id: row._id, status: 'negotiating' }, { $set: { status: 'ordered' } })
         }
         await event(round, { step: 'pay' }, { role: 'treasurer', title: 'Collective orders prepared',
@@ -445,16 +519,20 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     if (!order) fail('This order is no longer available.', 409)
     if (order.state === 'paid') return viewOrder(order)
     if (['settling', 'uncertain'].includes(order.state)) return viewOrder(await checkout.reconcile(order))
-    if (order.expires <= new Date()) fail('This order is no longer available.', 409)
+    if (order.state !== 'waiting' || order.expires <= new Date()) fail('This order is no longer available.', 409)
     const row = await store.commerceMandates.findOne({ _id: order.mandate,
       status: { $in: ['ordered', 'payment-review'] }, expires: { $gt: new Date() } }).lean()
     if (!row) fail('This buying mandate is no longer active.', 409)
     if (row.external) fail('Pay this order using the connected external agent wallet.', 409)
+    const funds = await balance(order.payer).catch(() => null)
+    if (funds === null) fail('The testnet balance could not be checked. Try payment again shortly.', 503)
+    if (funds < BigInt(order.amount)) fail('This agent wallet has ' + usd(Number(funds)) + ' on Base Sepolia. Fund it with test USDC to pay ' + usd(order.amount) + '.', 409)
     await withMarketLock(store, 'commerce-approve:' + id, 'This approval is already in progress.', async () => {
       const current = await store.commerceMandates.findById(row._id).lean()
       if (!current.grant && ['ordered', 'payment-review'].includes(current.status)) {
         const grant = await grantFor(current, productFor(current.product), order.amount)
-        await store.commerceMandates.updateOne({ _id: current._id, status: current.status }, { $set: { grant } })
+        const saved = await store.commerceMandates.updateOne({ _id: current._id, status: current.status }, { $set: { grant } })
+        if (!saved.matchedCount) await revokeGrant({ ...current, grant }).catch(() => {})
       }
     })
     return payOrder(row, order)
@@ -517,7 +595,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     }
   }
 
-  return { catalog, purchaseFloor: id => productFor(id).floor, context, state, mandate, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
+  return { catalog, purchaseFloor: id => productFor(id).floor, context, state, mandate, directOrder, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
     externalKey, externalActor, externalState, respondExternal, disableExternal, queueWork,
     async tick({ scheduled = false } = {}) {
       const work = await runQueuedWork()

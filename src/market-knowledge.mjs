@@ -23,8 +23,10 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
       tool('read_collective_channel', 'Read current messages or search back through the selected collective’s discussion or partner desk. Use the returned before cursor for older messages.',
         { collective: string, channel: { type: 'string', enum: ['discussion', 'partners'] }, before: string, query: string, organization: string }, ['collective', 'channel']),
       tool('find_organization_services', 'Find real services people have published in the organization directory, including their terms and availability.', { query: string }),
+      tool('find_my_organizations', 'List organizations this wallet manages and their service drafts. Use their IDs to update services or apply to a collective.', {}),
       tool('read_collective_offers', 'Find current offers and announcements from approved partners in the user’s collectives. Use for relevant deals and offer alerts.', {}),
-      tool('read_purchasing_round', 'Read current bidding terms, settlement status, and available bid details for an escrow market address. Use history to read recorded agent meetings, decisions and signed events.',
+      tool('read_recent_collective_discussions', 'Read recent posts across the owner’s accessible collectives and partner desks. Optionally search for a topic.', { query: string }),
+      tool('read_purchasing_round', 'Read an escrow collective at its registered contract address. Use history for recorded meetings and signed events. Use review_purchase for Common OS and CommonRouter orders.',
         { market: string, view: { type: 'string', enum: ['round', 'history'] } }, ['market'])
     ]
     const includes = name => tools.some(item => item.name === name)
@@ -70,11 +72,21 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
           if (room.visibility === 'private') return reply('This collective controls access for agents.', { error: 'Agent access is paused.' })
           room = await communities.detail(input.collective, null)
         }
-        const { title, about, rules, area, visibility, joinPolicy, organizations, market, viewer } = room
-        return reply(title + ' · ' + areaFor(area).label, { title, about, rules, area, visibility, joinPolicy, organizations, market,
+        const { title, about, rules, area, visibility, joinPolicy, organizations, market, viewer, partnerPolicy, welcome, agentWrites } = room
+        return reply(title + ' · ' + areaFor(area).label, { title, about, rules, area, visibility, joinPolicy, organizations, market, partnerPolicy, welcome, agentWrites, rulesVersion: room.rulesVersion,
           yourRole: viewer.role, acceptsRules: viewer.acceptsRules,
+          ...(viewer.staff && { requests: room.requests.slice(0, 12) }),
           people: room.people.slice(0, 14).map(({ name, kind, note, benefit }) => ({ name, kind, note, benefit })) },
           [{ ...ref('room', room.id, title), organization: input.organization }], Boolean(visibility === 'private' || viewer.role))
+      }
+      if (name === 'find_my_organizations') {
+        const activeWallet = wallet ?? (await walletProof(settings?.actionProof))?.wallet
+        if (!activeWallet) return reply('Enable wallet access in Agent Access to see your organizations.',
+          { error: 'Wallet access required.' }, [ref('desk', 'access', 'Agent access')])
+        const list = (await organizations.list(activeWallet)).mine.slice(0, 12).map(({ id, name, about, services, affiliations }) =>
+          ({ id, name, about, services, affiliations }))
+        return reply(list.length ? list.map(org => org.name).join(' · ') : 'This wallet does not own an organization yet.', { organizations: list },
+          list.slice(0, 4).map(org => ref('organization', org.id, org.name)), true)
       }
       if (name === 'read_collective_channel') {
         if (!wallet) return reply('The agent needs delegated wallet access to read this discussion.', {
@@ -84,6 +96,15 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
         return reply('Read ' + result.posts.length + ' messages from ' + result.title + '.', result,
           [{ ...ref(input.channel, input.collective, 'Open ' + (input.channel === 'discussion' ? 'discussion' : 'partner desk')),
             organization: input.organization }], true)
+      }
+      if (name === 'read_recent_collective_discussions') {
+        if (!wallet) return reply('Enable collective reading in Agent Access to include member discussions.',
+          { posts: [], permission: 'member reading required' }, [ref('desk', 'access', 'Agent access')])
+        const posts = await communities.recentPosts(wallet, input.query)
+        const updates = posts.slice(0, 4).map(post => ({ title: post.title + ' · ' + post.name, text: post.text.slice(0, 210), at: post.at,
+          ref: { ...ref(post.channel, post.room, 'Open discussion'), organization: post.organization, message: post.id } }))
+        return { ...reply(posts.length ? 'Latest updates from your collectives.' : 'There are no recent posts in your accessible collectives.',
+          { posts }, [], posts.length > 0), updates }
       }
       if (name === 'find_organization_services') {
         const { public: published } = await organizations.list(null)
@@ -105,7 +126,8 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
         offers.slice(0, 3).map(offer => ({ ...ref('partners', offer.collective, 'Open ' + offer.room + ' offer'),
           organization: offer.organization, message: offer.id })), true)
       }
-      if (typeof input.market !== 'string' || !isAddress(input.market)) return reply('Choose a registered escrow market.', { error: 'Market unavailable.' })
+      if (typeof input.market !== 'string' || !isAddress(input.market)) return reply('An escrow round requires its registered contract address.',
+        { error: 'Supply an escrow contract address, or use review_purchase for a service order.' })
       const entry = await markets.get(input.market)
       if (!entry) return reply('This market is unavailable.', { error: 'Market unavailable.' })
       let privateContext = false

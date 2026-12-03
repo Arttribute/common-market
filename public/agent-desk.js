@@ -33,7 +33,7 @@ function asBase64(file) {
 }
 
 export function createDeskUI({ api, node, button, field, actions, notify, formDialog,
-  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, proposalCard, inlineOrder, closeDialog, onConnect,
+  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, proposalCard, inlineOrder, closeDialog, onConnect, signWallet,
   host, toggle, avatar, onLayout, onPresence, onStep, onReference }) {
   let panelName = 'chat'
   let active
@@ -197,6 +197,7 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
 
   function follow(reference) {
     if (reference.kind === 'desk' && ['tasks', 'access'].includes(reference.id)) return open(reference.id)
+    if (reference.kind === 'session') return open('chat', reference.id)
     return onReference(reference)
   }
 
@@ -218,6 +219,7 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
     let cancelRecording = false
     const seenTools = new Set(messages.flatMap(item => (item.tools ?? []).map(tool => tool.id)))
     const seenReplies = new Set(messages.filter(item => item.role === 'assistant').map(item => item.turn))
+    const decisions = new Map()
     const log = node('div', { class: 'desk-thread', role: 'log', 'aria-label': 'Chat messages', tabindex: '0' })
     const scroller = node('div', { class: 'desk-scroller' }, log)
     const input = node('textarea', { name: 'message', rows: 2, maxlength: 2000,
@@ -266,7 +268,12 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
       return node('article', { class: 'desk-message ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined },
         node('header', {}, node('strong', {}, user ? 'You' : name), copy),
         item.tools?.length > 0 && node('div', { class: 'desk-tools' }, item.tools.map(tool => [
-          activity(tool), tool.approval && inlineOrder(tool.approval),
+          activity(tool), tool.updates?.length > 0 && node('div', { class: 'desk-updates' }, tool.updates.map(update =>
+            node('article', {}, node('strong', {}, update.title), node('p', {}, update.text),
+              update.ref && button(update.ref.label, () => follow(update.ref), 'desk-reference')))),
+          tool.approval && inlineOrder(tool.approval),
+          tool.action && actionReview(tool.action, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
+          tool.review && proposalCard(tool.review.proposal, tool.review.turn, false, null, item.turn === (pending?.id ?? messages.at(-1)?.turn)),
           tool.form === 'check-in' && onCheckIn()
         ]).flat()),
         item.text && node('div', { class: 'desk-reply' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
@@ -275,6 +282,64 @@ export function createDeskUI({ api, node, button, field, actions, notify, formDi
         item.proposal && proposalCard(item.proposal, item.turn),
         !item.tools?.length && item.queued && button('View queued workload', () => follow({ kind: 'order', id: item.queued })),
         item.live && !item.text && !item.tools?.length && node('small', { class: 'desk-thinking' }, 'Working on it…'))
+    }
+
+    function actionReview(initial, expand) {
+      const labels = { about: 'Description', organization: 'Organization ID', service: 'Service ID', collective: 'Collective ID',
+        rulesVersion: 'Charter version', joinPolicy: 'Joining rule', agentReads: 'Agent reading', agentWrites: 'Delegated actions', partnerPolicy: 'Partner applications',
+        offerTopic: 'Offer topic', text: 'Message', welcome: 'Welcome list', days: 'Days until expiration', wallet: 'Recipient wallet' }
+      const path = deskPath + '/actions/' + initial.id
+      const summary = node('summary', {}, initial.title)
+      const body = node('div', { class: 'form desk-action-body' })
+      const details = node('details', { class: 'purchase-review desk-action', open: expand || initial.state === 'applied' }, summary, body)
+      let current = decisions.get(initial.id) ?? initial
+      let working = false
+      const status = node('small', { role: 'status' })
+      function paint(action) {
+        current = action
+        summary.textContent = action.title + (action.state === 'applied' ? ' · Done' : action.state === 'dismissed' ? ' · Dismissed' : ' · Review')
+        const fields = Object.entries(action.input).flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
+          node('dd', {}, typeof value === 'boolean' ? (value ? 'Yes' : 'No') : typeof value === 'object'
+            ? Object.entries(value).map(([kind, ids]) => kind + ' · ' + ids.join(', ')).join('\n') : value)])
+        const invitation = action.result?.share && new URL('/?' + new URLSearchParams(action.result.share), location.origin).href
+        body.replaceChildren(...[node('dl', {}, fields), action.wallet && node('small', {}, 'Wallet ' + action.wallet),
+          action.state === 'review' && node('div', { class: 'desk-references' },
+            button('Approve action', () => decide('approve'), 'primary'), button('Dismiss', () => decide('dismiss'))),
+          action.result?.detail && node('p', {}, action.result.detail),
+          invitation && field('Invitation link', 'invitation', { value: invitation, readonly: true }),
+          invitation && button('Copy invitation link', async () => {
+            await navigator.clipboard.writeText(invitation)
+            notify('Invitation link copied.')
+          }),
+          action.result?.refs?.map(ref => button(ref.label, () => follow(ref), 'desk-reference')), status].flat().filter(Boolean))
+      }
+      async function decide(decision) {
+        if (working || current.state !== 'review') return
+        working = true
+        const controls = Array.from(body.querySelectorAll('button'))
+        controls.forEach(control => { control.disabled = true })
+        status.textContent = decision === 'approve' ? 'Confirming action…' : 'Dismissing…'
+        try {
+          if (decision === 'approve' && !await signWallet()) { status.textContent = 'Sign in with your wallet when ready to approve.'; return }
+          const action = await api(path, { body: { decision } })
+          decisions.set(action.id, action)
+          status.textContent = ''
+          paint(action)
+          if (action.state === 'applied') notify(action.result.detail)
+        } catch (error) { status.textContent = error.message }
+        finally { working = false; controls.forEach(control => { control.disabled = false }) }
+      }
+      async function check() {
+        if (!details.open || working || current.state !== 'review' || !hasAccount()) return
+        try {
+          const action = await api(path)
+          if (!working && action.state !== current.state) { decisions.set(action.id, action); paint(action) }
+        } catch { /* The card can still submit a decision when the connection returns. */ }
+      }
+      paint(current)
+      details.addEventListener('toggle', check)
+      if (details.open) void check()
+      return details
     }
 
     function scroll() { log.scrollTop = log.scrollHeight }

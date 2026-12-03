@@ -116,7 +116,7 @@ function sceneGeometry(ctx) {
   return { terrain, box, actionMarker }
 }
 
-export function createWorld({ stage, canvas, layer, speechLayer, select, openAgent }) {
+export function createWorld({ stage, canvas, layer, speechLayer, select, openAgent, onArrival }) {
   const ctx = canvas.getContext('2d')
   const drawing = sceneGeometry(ctx)
   const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
@@ -139,6 +139,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   let frame = 0
   let delegated = false
   let home = buildings.home
+  let agentHome = buildings.home
   let neighborhoodFocus = buildings.home
   let visiting = false
   let activity
@@ -368,6 +369,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
     const relocated = home.gate !== nextHome.gate || visiting !== Boolean(view.inviterPlot)
       || neighborhoodFocus.x !== nextFocus.x || neighborhoodFocus.y !== nextFocus.y
     home = nextHome
+    agentHome = view.agentHome ?? nextHome
     neighborhoodFocus = nextFocus
     visiting = Boolean(view.inviterPlot)
     visibleSites = view.landmarks
@@ -414,7 +416,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   }
 
   function placeFor(key) {
-    if (key === 'home') return home
+    if (key === 'home') return agentHome
     return scene.find(place => place.key === key || place.marketAddress === key)
       || suppliers.find(place => place.key === key)
       || (key === 'collectives' && scene.find(place => place.selected || place.tab === 'community'))
@@ -483,38 +485,48 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, openAge
   }
 
   function personalPosition(time) {
-    if (!personalTrip) return { ...point(placeFor(personal.location) ?? home, 17, 4), role: 'personal' }
+    if (!personalTrip) return { ...point(placeFor(personal.location) ?? agentHome, 17, 4), role: 'personal' }
     const progress = Math.min(1, Math.max(0, (time - personalTrip.start) / personalTrip.duration))
     return { ...positionAlong(personalTrip.path, progress), role: 'personal',
       step: Math.sin(progress * personalTrip.path.length * Math.PI / 15) }
   }
 
+  function arrive(destination) {
+    personal.location = destination
+    const agent = personal.id
+    if (following) {
+      const { x, y } = personalPosition(performance.now())
+      view.x = (neighborhoodFocus.x - x) * scale()
+      view.y = (neighborhoodFocus.y - y) * scale()
+    }
+    if (destination === 'home') queueMicrotask(() => {
+      if (personal?.id === agent && personal.location === 'home') onArrival?.(destination, following)
+    })
+  }
+
   function advancePersonal(time) {
     if (personalTrip && time < personalTrip.start + personalTrip.duration) return
     if (personalTrip) {
-      personal.location = personalTrip.destination
+      const { destination } = personalTrip
       personalTrip = null
+      arrive(destination)
     }
     if (!personal || !steps.length) return
     const step = steps.shift()
     if (step.kind === 'speak') { say(step.text, 5200); return }
-    const start = placeFor(personal.location) ?? home
+    const start = placeFor(personal.location) ?? agentHome
     const end = placeFor(step.to)
     if (!end) return
     const path = routeBetween(start.gate, end.gate)
-    const title = end.label.replace(/^Your home$/, 'home')
+    const title = step.to === 'home' ? 'home' : end.label
     if (motion && !prefersReduced.matches && path?.length) {
       const duration = Math.min(4200, Math.max(950, path.length * 3.1))
       personalTrip = { path, start: time, duration, destination: step.to }
       following = true
       say('Heading to ' + title + '.', duration + 700)
     } else {
-      personal.location = step.to
-      if (following) {
-        view.x = (neighborhoodFocus.x - end.x) * scale()
-        view.y = (neighborhoodFocus.y - end.y) * scale()
-      }
-      say('Arrived at ' + title + '.', 3800)
+      arrive(step.to)
+      say(step.to === 'home' ? 'Arrived home.' : 'Arrived at ' + title + '.', 3800)
     }
   }
 
