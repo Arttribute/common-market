@@ -1,0 +1,104 @@
+import { decodeEventLog, getAddress, isAddress, isAddressEqual } from 'viem'
+import { useMarket } from './chain.mjs'
+
+export function validAddress(value) {
+  return typeof value === 'string' && isAddress(value)
+}
+
+export function createMarkets({ store, connection, group }) {
+  const key = address => group + ':' + address.toLowerCase()
+  const binding = entry => useMarket(connection, entry.address)
+
+  async function register({ address, title, pack, deployedBlock }) {
+    const market = useMarket(connection, getAddress(address))
+    const chainBlock = await connection.client.getBlockNumber()
+    const from = deployedBlock === undefined ? (chainBlock > 2000n ? chainBlock - 2000n : 0n) : BigInt(deployedBlock)
+    if (from > chainBlock) throw new Error('Deployment block is ahead of the chain.')
+    await market.read('registrar')
+    return store.markets.findOneAndUpdate(
+      { _id: key(market.address) },
+      { $set: { group, address: market.address, title, pack, deployedBlock: from.toString() } },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    ).lean()
+  }
+
+  async function get(address) {
+    return store.markets.findOne({ _id: key(address) }).lean()
+  }
+
+  async function describe(entry, wallet) {
+    const market = binding(entry)
+    const [roundId, registrar, coordinator, treasurer, bargainingAccount] = await Promise.all([
+      market.read('latestRound'), market.read('registrar'), market.read('coordinator'),
+      market.read('treasurer'), market.read('bargainingAccount')
+    ])
+    const round = roundId ? await market.snapshot(roundId) : null
+    let account = null
+    if (wallet) {
+      const [credential, supplier, withdrawable, previous] = await Promise.all([
+        market.read('credentials', [wallet]),
+        market.read('suppliers', [wallet]),
+        market.read('withdrawable', [wallet]),
+        round?.previousSettlement ? market.read('getMandate', [round.previousSettlement, wallet]) : null
+      ])
+      account = {
+        wallet, admitted: credential[1], supplier, withdrawable,
+        mandate: round?.members.find(member => isAddressEqual(member.owner, wallet)) ?? null,
+        canVote: Boolean(previous?.allocatedPacks),
+        lastAllocation: round?.phase === 3
+          ? round.members.find(member => isAddressEqual(member.owner, wallet))?.allocatedPacks ?? 0
+          : previous?.allocatedPacks ?? 0
+      }
+    }
+    return {
+      address: entry.address, title: entry.title, pack: entry.pack,
+      registrar, coordinator, treasurer, bargainingAccount,
+      feeBps: round?.feeBps ?? await market.read('feeBps'),
+      brokerageBalance: round?.brokerageBalance ?? 0n,
+      round,
+      account
+    }
+  }
+
+  async function list() {
+    return store.markets.find({ group }, { _id: 0, title: 1, address: 1, pack: 1, createdAt: 1 })
+      .sort({ createdAt: 1 }).limit(20).lean()
+  }
+
+  async function recentEvents(entry) {
+    const market = binding(entry)
+    const events = connection.artifact.abi.filter(fragment => fragment.type === 'event')
+    if (connection.chain.id === 296) {
+      const url = new URL('https://testnet.mirrornode.hedera.com/api/v1/contracts/' + market.address + '/results/logs')
+      url.search = 'limit=100&order=desc'
+      const response = await fetch(url, { signal: AbortSignal.timeout(8500) })
+      if (!response.ok) throw new Error('The Hedera mirror returned HTTP ' + response.status + '.')
+      const result = await response.json()
+      return result.logs.map(log => {
+        const event = decodeEventLog({ abi: events, data: log.data, topics: log.topics, strict: true })
+        return {
+          name: event.eventName, data: event.args, index: log.index, block: log.block_number,
+          timestamp: log.timestamp, hash: log.transaction_hash
+        }
+      })
+    }
+    const logs = await connection.client.getLogs({
+      address: market.address, events, fromBlock: BigInt(entry.deployedBlock), strict: true
+    })
+    return logs.slice(-100).reverse().map(log => ({
+      name: log.eventName, data: log.args, index: log.logIndex,
+      block: log.blockNumber, hash: log.transactionHash
+    }))
+  }
+
+  async function timeline(entry) {
+    const [logs, recordings] = await Promise.all([
+      recentEvents(entry),
+      store.reports.find({ marketId: entry._id }, { kind: 1, round: 1, report: 1, createdAt: 1 })
+        .sort({ createdAt: -1 }).limit(24).lean()
+    ])
+    return { logs, recordings }
+  }
+
+  return { register, get, list, binding, describe, timeline }
+}

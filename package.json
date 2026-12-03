@@ -1,0 +1,30 @@
+{
+  "name": "common-market",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Collective purchasing and renewal governance for human-directed agents",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "packageManager": "pnpm@9.15.3",
+  "scripts": {
+    "build": "forge build",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets src/server.mjs",
+    "local": "node --env-file-if-exists=.env --env-file-if-exists=.env.market-runtime scripts/local.mjs",
+    "test": "node --test test/*.test.mjs && forge test",
+    "smoke": "node --env-file-if-exists=.env.market-runtime scripts/smoke.mjs",
+    "package:aws": "node scripts/package-aws.mjs",
+    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets scripts/deploy-aws.mjs",
+    "deploy:web": "node scripts/deploy-web.mjs"
+  },
+  "dependencies": {
+    "fastify": "^5.12.8",
+    "mongoose": "^9.13.2",
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.0",
+    "mongodb-memory-server-core": "^11.4.0"
+  }
+}

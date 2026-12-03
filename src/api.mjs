@@ -1,0 +1,319 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import Fastify from 'fastify'
+import { getAddress, isAddressEqual, keccak256, toHex } from 'viem'
+import { createMarketSigner, withSigner } from './automation.mjs'
+import { createAgents, describeDecision } from './agents.mjs'
+import { prepareAction } from './actions.mjs'
+import { connectChain, jsonSafe, phase } from './chain.mjs'
+import { createDirectory } from './directory.mjs'
+import { redeemPack } from './fulfillment.mjs'
+import { createMarkets, validAddress } from './markets.mjs'
+import { decideForBuyer, evaluateOffers, recommendOffer } from './policy.mjs'
+import { connectStore } from './store.mjs'
+
+const publicFiles = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/market.css': ['market.css', 'text/css; charset=utf-8'],
+  '/market.js': ['market.js', 'text/javascript; charset=utf-8'],
+  '/world.js': ['world.js', 'text/javascript; charset=utf-8'],
+  '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
+  '/brand.svg': ['brand.svg', 'image/svg+xml'],
+  '/market-atlas.webp': ['market-atlas.webp', 'image/webp']
+}
+
+function fail(message, statusCode) {
+  throw Object.assign(new Error(message), { statusCode })
+}
+
+function checkOperator(header, token) {
+  if (!token) fail('Operator actions are disabled.', 404)
+  const submitted = Buffer.from(header || '')
+  const expected = Buffer.from('Bearer ' + token)
+  if (submitted.length !== expected.length || !timingSafeEqual(submitted, expected)) {
+    fail('An operator token is required.', 401)
+  }
+}
+
+function address(value) {
+  if (!validAddress(value)) fail('Enter a valid wallet or contract address.', 400)
+  return getAddress(value)
+}
+
+function roundId(value) {
+  if (!/^[1-9][0-9]{0,17}$/.test(String(value))) fail('A valid round is required.', 400)
+  return BigInt(value)
+}
+
+export function safeError(error) {
+  return String(error.shortMessage || error.message || error.name)
+    .replace(/mongodb(?:\+srv)?:\/\/[^\s"']+/gi, '[MongoDB URI]')
+    .slice(0, 350)
+}
+
+export async function createApp(env, { artifact, serveUI = true } = {}) {
+  const agents = createAgents(env)
+  const directory = createDirectory(env)
+  const chainId = Number(env.MARKET_CHAIN_ID || 296)
+  const rpcUrl = env.MARKET_RPC_URL || 'https://testnet.hashio.io/api'
+  const connection = await connectChain({ rpcUrl, chainId, artifact })
+  const managedTreasurer = createMarketSigner(env.MARKET_TREASURER_KEY, connection)
+  const managedDelegate = createMarketSigner(env.MARKET_DELEGATE_KEY, connection)
+  const managedSupplier = createMarketSigner(env.MARKET_SUPPLIER_KEY, connection)
+  const group = env.MARKET_GROUP || 'hedera-testnet'
+  const store = await connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
+  const markets = createMarkets({ store, connection, group })
+  const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
+
+  try {
+    if (env.MARKET_ADDRESS && !await markets.get(env.MARKET_ADDRESS)) {
+      await markets.register({
+        address: env.MARKET_ADDRESS,
+        title: 'AI inference collective',
+        pack: 'Inference pack',
+        deployedBlock: env.MARKET_DEPLOYED_BLOCK
+      })
+    }
+  } catch (error) {
+    await store.close()
+    throw error
+  }
+
+  const app = Fastify({ bodyLimit: 12 * 1024, requestTimeout: 60000 })
+  app.addHook('onClose', async () => store.close())
+  app.addHook('onSend', async (_, reply, payload) => {
+    if (!reply.hasHeader('Cache-Control')) reply.header('Cache-Control', 'no-store')
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+    return payload
+  })
+  app.setErrorHandler((error, _, reply) => {
+    const code = error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 502
+    if (code === 502) console.error(safeError(error))
+    reply.code(code).send({ error: code === 502 ? 'The market service could not complete that request. Try again.' : error.message })
+  })
+
+  if (serveUI) {
+    for (const [route, [filename, type]] of Object.entries(publicFiles)) {
+      app.get(route, async (_, reply) => reply.type(type).send(await readFile('public/' + filename)))
+    }
+  }
+
+  async function entryFor(request) {
+    const entry = await markets.get(address(request.params.address))
+    if (!entry) fail('This collective is not registered in the market.', 404)
+    return entry
+  }
+
+  app.get('/api/health', async () => {
+    await store.ping()
+    return { status: 'ok', database: 'mongodb', chainId, agents: agents.mode }
+  })
+
+  app.get('/api/world', async (_, reply) => {
+    reply.header('Cache-Control', 'public, max-age=0, s-maxage=15, stale-while-revalidate=15')
+    return {
+      chain: { id: chainId, name: connection.chain.name, unit: connection.chain.nativeCurrency.symbol,
+        rpcUrl: chainId === 296 ? 'https://testnet.hashio.io/api' : rpcUrl,
+        explorer: connection.chain.blockExplorers?.default.url ?? null
+      },
+      agents: agents.mode,
+      operatorEnabled: Boolean(env.MARKET_OPERATOR_TOKEN),
+      admissionEnabled: Boolean(env.MARKET_MEMBERSHIP_SECRET),
+      fulfilledSupplier: agents.mode === 'commons' && env.COMMONS_INFERENCE_AGENT_ID ? managedSupplier?.address ?? null : null,
+      agentsCanSign: {
+        treasurer: managedTreasurer?.address ?? null,
+        personal: managedDelegate?.address ?? null,
+        supplier: managedSupplier?.address ?? null
+      },
+      collectiveApi: await markets.list()
+    }
+  })
+
+  app.post('/api/markets', async (request, reply) => {
+    auth(request)
+    const body = request.body || {}
+    const { title, pack, deployedBlock } = body
+    if (typeof title !== 'string' || title.trim().length < 2 || title.length > 80
+      || typeof pack !== 'string' || !pack.trim() || pack.length > 48
+      || (deployedBlock !== undefined && !/^\d{1,18}$/.test(String(deployedBlock)))) {
+      fail('Enter a title, pack label and optional deployment block.', 400)
+    }
+    const entry = await markets.register({ address: address(body.address), title: title.trim(), pack: pack.trim(), deployedBlock })
+    return reply.code(201).send({ address: entry.address, title: entry.title })
+  })
+
+  app.get('/api/markets/:address', async request => {
+    const wallet = request.query.wallet ? address(request.query.wallet) : undefined
+    const market = await markets.describe(await entryFor(request), wallet)
+    return jsonSafe(market)
+  })
+
+  app.post('/api/markets/:address/prepare', async request => {
+    const entry = await entryFor(request)
+    const { action, input, wallet, round } = request.body || {}
+    if (typeof action !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) fail('An action and its inputs are required.', 400)
+    const prepared = await prepareAction({
+      client: connection.client, abi: connection.artifact.abi, market: entry.address,
+      wallet: address(wallet), action, input, round: round ? roundId(round) : 0n
+    })
+    return { chainId, transaction: prepared }
+  })
+
+  app.post('/api/markets/:address/credential', async request => {
+    auth(request)
+    const entry = await entryFor(request)
+    const reference = request.body?.reference
+    if (!env.MARKET_MEMBERSHIP_SECRET || env.MARKET_MEMBERSHIP_SECRET.length < 32) fail('Participant credentials are not configured.', 409)
+    if (typeof reference !== 'string' || !/^[A-Za-z0-9_-]{12,96}$/.test(reference)) {
+      fail('Enter your existing opaque participant reference. Use at least 12 characters.', 400)
+    }
+    const person = createHmac('sha256', env.MARKET_MEMBERSHIP_SECRET).update(entry._id + ':' + reference).digest('hex')
+    return { person: '0x' + person }
+  })
+
+  app.get('/api/markets/:address/history', async request => jsonSafe(await markets.timeline(await entryFor(request))))
+
+  app.get('/api/transactions/:hash', async request => {
+    const hash = request.params.hash
+    if (!/^0x[0-9a-f]{64}$/i.test(hash)) fail('Invalid transaction hash.', 400)
+    try {
+      const receipt = await connection.client.getTransactionReceipt({ hash })
+      return jsonSafe({ status: receipt.status, block: receipt.blockNumber, hash })
+    } catch (error) {
+      if (error.name === 'TransactionReceiptNotFoundError') return { status: 'pending', hash }
+      throw error
+    }
+  })
+
+  let reviewing = false
+  app.post('/api/markets/:address/review', async (request, reply) => {
+    auth(request)
+    if (reviewing) fail('A review is already running.', 409)
+    const referencePrice = request.body?.referencePrice
+    if (agents.mode !== 'commons' || !Number.isInteger(referencePrice) || referencePrice < 1 || referencePrice > 2 ** 32 - 1) {
+      fail('Review needs Agent Commons and a reference price in hundredths of the settlement unit.', 409)
+    }
+    reviewing = true
+    try {
+      const entry = await entryFor(request)
+      const id = roundId(request.body?.round)
+      const market = markets.binding(entry)
+      const round = await market.snapshot(id)
+      if (round.phase !== phase.Bidding || round.deadline <= round.timestamp) fail('The bidding phase is closed.', 409)
+      if (!round.offers.length) fail('The market needs supplier bids to review.', 409)
+      const verifySupplier = directory?.names.length ? wallet => directory.verifySupplier(wallet, chainId) : undefined
+      const reviewed = await evaluateOffers({ round, agents, referencePrice, verifySupplier, requireIdentity: Boolean(verifySupplier) })
+      const recommendation = await recommendOffer(reviewed, agents)
+      const report = jsonSafe({ block: round.block, referencePrice, reviewed, recommendation })
+      const stored = await store.reports.create({ marketId: entry._id, round: id.toString(), report, kind: 'review' })
+      if (request.body.apply === true) {
+        if (!managedTreasurer || !isAddressEqual(managedTreasurer.address, await market.read('treasurer'))) {
+          fail('The managed agent does not hold this collective’s treasurer role.', 409)
+        }
+        await withSigner(store, managedTreasurer, async () => {
+          for (const result of reviewed) {
+            const quote = await market.read('getQuote', [id, result.id])
+            if (quote.review === (result.approved ? 1 : 2)) continue
+            const receipt = await managedTreasurer.send(entry.address, 'reviewQuote', [id, result.id, result.approved])
+            await store.reports.updateOne({ _id: stored.id }, { $push: { 'report.transactions': receipt } })
+          }
+        })
+      }
+      return reply.code(201).send({ reportId: stored.id, ...report })
+    } finally {
+      reviewing = false
+    }
+  })
+
+  app.post('/api/markets/:address/mandate-decision', async (request, reply) => {
+    auth(request)
+    if (agents.mode !== 'commons') fail('Agent Commons is not connected.', 409)
+    const entry = await entryFor(request)
+    const { round, wallet, quote } = request.body || {}
+    const owner = address(wallet)
+    const id = roundId(round)
+    const current = await markets.binding(entry).snapshot(id)
+    const member = current.members.find(member => isAddressEqual(member.owner, owner) && member.deposit > 0n)
+    const offer = current.offers.find(offer => offer.id === quote && offer.review === 1 && offer.supplierActive)
+    if (current.phase !== phase.Bidding || current.deadline <= current.timestamp || !member || !offer
+      || (current.strikeActive && isAddressEqual(offer.supplier, current.incumbent))) {
+      fail('The committed mandate and approved quote must be active.', 409)
+    }
+    const decision = await decideForBuyer(member, offer, agents)
+    const report = { offer: offer.id, owner, ...decision }
+    if (decision.accept && request.body.apply === true) {
+      if (!managedDelegate || !isAddressEqual(managedDelegate.address, member.delegate)) {
+        fail('The owner has not delegated this mandate to the managed personal agent.', 409)
+      }
+      if (member.acceptedQuote !== offer.id) {
+        report.transaction = await withSigner(store, managedDelegate, () =>
+          managedDelegate.send(entry.address, 'acceptQuote', [id, offer.id, owner]))
+      }
+    }
+    await store.reports.create({ marketId: entry._id, round: id.toString(), report, kind: 'mandate' })
+    return reply.code(201).send(report)
+  })
+
+  app.post('/api/markets/:address/supplier-quote', async (request, reply) => {
+    auth(request)
+    if (agents.mode !== 'commons' || !managedSupplier) fail('A managed supplier is not configured.', 409)
+    const entry = await entryFor(request)
+    const input = request.body || {}
+    const id = roundId(input.round)
+    const market = markets.binding(entry)
+    const round = await market.snapshot(id)
+    if (round.phase !== phase.Bidding || round.deadline <= round.timestamp) fail('The bidding phase is closed.', 409)
+    if (!await market.read('suppliers', [managedSupplier.address])) fail('The coordinator has not enabled this supplier.', 409)
+    const { minPrice, maxPrice, minPacks, maxPacks, latency, retention } = input
+    const valid = [minPrice, maxPrice, minPacks, maxPacks, latency]
+      .every(value => Number.isInteger(value) && value > 0 && value <= 2 ** 32 - 1)
+    if (!valid || minPrice > maxPrice || minPacks > maxPacks || typeof retention !== 'boolean') {
+      fail('Check the supplier’s authorized price, service and volume limits.', 400)
+    }
+    if (env.COMMONS_INFERENCE_AGENT_ID && (!retention || maxPacks > 16)) {
+      fail('The managed inference supplier retains requests and can fulfil up to 16 packs per bid.', 409)
+    }
+    const identity = directory?.names.length ? await directory.verifySupplier(managedSupplier.address, chainId) : null
+    if (directory?.names.length && !identity?.verified) fail('The supplier ENS record must resolve to this signing wallet.', 409)
+    const result = await agents.run({
+      role: 'supplier', task: 'quote', endpoint: identity?.endpoint,
+      input: { fundedPacks: Number(round.totalPacks), fundedWallets: round.fundedMembers,
+        minPrice, maxPrice, minPacks, maxPacks, latency, retention }
+    })
+    if (!Number.isInteger(result.price) || result.price < minPrice || result.price > maxPrice) {
+      fail('The supplier agent did not return a price within its authorized range.', 409)
+    }
+    const terms = { price: result.price, minPacks, maxPacks, latency, retention }
+    const report = { supplier: managedSupplier.address, terms, identity, agent: describeDecision(result) }
+    const stored = await store.reports.create({ marketId: entry._id, round: id.toString(), report, kind: 'quote' })
+    if (input.apply === true) {
+      const revision = keccak256(toHex('supplier-task:' + result.taskId))
+      report.transaction = await withSigner(store, managedSupplier, () => managedSupplier.send(
+        entry.address, 'submitQuote', [id, revision, terms.price, minPacks, maxPacks, latency, retention]))
+      await store.reports.updateOne({ _id: stored.id }, { $set: { 'report.transaction': report.transaction } })
+    }
+    return reply.code(201).send(report)
+  })
+
+  app.post('/api/markets/:address/redeem', async (request, reply) => {
+    if (agents.mode !== 'commons' || !managedSupplier || !env.COMMONS_INFERENCE_AGENT_ID) {
+      fail('Managed inference delivery is not configured.', 404)
+    }
+    const entry = await entryFor(request)
+    const body = request.body || {}
+    const result = await redeemPack({ request: body, wallet: address(body.wallet), id: roundId(body.round),
+      market: markets.binding(entry), entry, chainId, signer: managedSupplier, agents, store })
+    return reply.code(201).send(result)
+  })
+
+  if (directory?.names.length) {
+    app.get('/api/directory/:name', async request => {
+      const name = request.params.name
+      if (!directory.names.includes(name)) fail('Supplier name is not registered in the market directory.', 404)
+      return directory.lookup(name, chainId)
+    })
+  }
+
+  return app
+}
