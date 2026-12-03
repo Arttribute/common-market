@@ -313,14 +313,14 @@ function openWorkshop() {
       downloadAsset(image, 'common-market-' + name() + '.png')
     })),
     notes,
-    button('Place on my map', () => {
+    node('div', { class: 'sheet-footer' }, button('Place on my map', () => {
       if (kind === 'building') assetDesigns.building = { ...design() }
       else assetDesigns.avatars[role] = { ...design() }
       try { localStorage.setItem('common-market-assets', JSON.stringify(assetDesigns)) } catch { /* storage is optional */ }
       applyTheme()
       dialog.close()
       notify(kind === 'building' ? 'Your building is on the map.' : roles[role] + ' avatar updated for its next action.')
-    }, 'primary wide')
+    }, 'primary wide'))
   ))
   showDesign()
 }

@@ -233,3 +233,5 @@ dialog header { position: sticky; top: 0; background: var(--paper); border-botto
 .asset-preview[data-lighting=night] { background: radial-gradient(ellipse at 45% 76%, #657357, #263b43 66%); }
 .asset-preview canvas { height: 172px; width: 172px; image-rendering: pixelated; }
 .asset-preview .button { position: absolute; top: 7px; right: 7px; min-height: 29px; padding: 4px 7px; font-size: 11px; }
+
+.sheet-footer { position: sticky; bottom: -16px; margin: 0 -16px -16px; padding: 10px 16px 13px; background: var(--paper); border-top: 1px solid var(--line); }
