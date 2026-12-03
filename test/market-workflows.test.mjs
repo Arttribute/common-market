@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
-import { getAddress } from 'viem'
+import { decodeFunctionData, encodeAbiParameters, encodeEventTopics, erc20Abi, getAddress } from 'viem'
 import { createAgentDesk } from '../src/agent-desk.mjs'
 import { createAgentAutomation } from '../src/agent-automation.mjs'
 import { createCommerce } from '../src/commerce.mjs'
+import { baseSepoliaUSDC } from '../src/checkout.mjs'
 import { createCollectiveDecisions } from '../src/collective-decisions.mjs'
 import { createCommunities } from '../src/communities.mjs'
 import { createPlatformActions } from '../src/market-actions.mjs'
@@ -30,6 +31,41 @@ before(async () => {
   store = await connectStore({ uri: mongo.getUri(), dbName: 'market_workflows' })
 })
 after(async () => { await store?.close(); await mongo?.stop() })
+
+test('funding targets only a connected agent wallet and verifies the exact Base Sepolia USDC transfer', async () => {
+  const actor = { id: 'funding-owner', agent: 'buyer-agent', link: 'funding' }
+  const hash = '0x' + 'a'.repeat(64)
+  const wallet = { id: walletId, walletType: 'eoa', chainId: 84532, address: buyerWallet, isActive: true }
+  const transfer = { address: baseSepoliaUSDC.asset, data: encodeAbiParameters([{ type: 'uint256' }], [150_001n]),
+    topics: encodeEventTopics({ abi: erc20Abi, eventName: 'Transfer', args: { from: supplierWallet, to: buyerWallet } }) }
+  let receipt
+  const commerce = createCommerce({ env: {}, store, group: 'funding', fail, readBalance: async address => address === supplierWallet ? 200_000n : 12_345n,
+    personal: { client: () => async () => [wallet] }, commons: { authorizationFor: async () => 'Bearer test' },
+    paymentChain: { getTransactionReceipt: async () => {
+      if (receipt) return receipt
+      throw Object.assign(new Error('Pending'), { name: 'TransactionReceiptNotFoundError' })
+    } } })
+  assert.deepEqual((await commerce.funding(actor)).wallets.map(({ id, balance }) => [id, balance]), [[walletId, '12345']])
+  assert.equal((await commerce.createWallet(actor))[0].id, walletId)
+  const terms = { wallet: walletId, address: buyerWallet, from: supplierWallet, amount: '.150001' }
+  const { transaction } = await commerce.prepareFunding(actor, terms)
+  assert.equal(transaction.to, baseSepoliaUSDC.asset)
+  assert.equal(transaction.chainId, '0x14a34')
+  assert.equal(transaction.value, '0x0')
+  assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data: transaction.data }), { functionName: 'transfer', args: [buyerWallet, 150_001n] })
+  await assert.rejects(commerce.prepareFunding(actor, { ...terms, amount: '0.1500001' }), { statusCode: 400 })
+  await assert.rejects(commerce.prepareFunding(actor, { ...terms, amount: '.21' }), { statusCode: 409 })
+  await assert.rejects(commerce.prepareFunding(actor, { ...terms, address: strangerWallet }), { statusCode: 409 })
+  await commerce.externalKey(actor, strangerWallet, 'External buyer')
+  assert.ok((await commerce.funding(actor)).wallets.some(item => item.id === 'external' && item.address === strangerWallet))
+  assert.equal((await commerce.checkFunding(actor, { ...terms, hash })).state, 'pending')
+  receipt = { status: 'reverted', logs: [] }
+  assert.equal((await commerce.checkFunding(actor, { ...terms, hash })).state, 'reverted')
+  receipt = { status: 'success', logs: [{ ...transfer, address: strangerWallet }] }
+  assert.equal((await commerce.checkFunding(actor, { ...terms, hash })).state, 'mismatch')
+  receipt.logs = [transfer]
+  assert.equal((await commerce.checkFunding(actor, { ...terms, hash })).state, 'confirmed')
+})
 
 test('one buyer can switch a waiting group mandate to an explicitly approved exact checkout', async () => {
   const actor = { id: 'buyer', agent: 'buyer-agent', link: 'link' }

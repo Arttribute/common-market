@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { createPublicClient, erc20Abi, http, isAddress, zeroAddress } from 'viem'
+import { createPublicClient, encodeFunctionData, erc20Abi, http, isAddress, maxUint256, parseEventLogs, parseUnits, zeroAddress } from 'viem'
 import { baseSepolia } from 'viem/chains'
 import { withMarketLock } from './automation.mjs'
 import { baseSepoliaUSDC, createCheckout } from './checkout.mjs'
@@ -9,6 +9,8 @@ const limit = 6
 const minimumBuyers = 2
 const grantHours = 12
 const maxMandateQuantity = 12
+const fundingChain = { id: baseSepolia.id, name: baseSepolia.name, unit: baseSepolia.nativeCurrency.symbol,
+  rpcUrl: baseSepolia.rpcUrls.default.http[0], explorer: baseSepolia.blockExplorers.default.url }
 const same = (a, b) => a?.toLowerCase() === b?.toLowerCase()
 const units = (value, low, high) => Number.isSafeInteger(value) && value >= low && value <= high
 const productCatalog = [
@@ -82,16 +84,70 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const request = personal.client(await authorization(actor))
     const result = await request(walletPath(actor.agent))
     const list = Array.isArray(result) ? result : result.data ?? []
-    return list.filter(wallet => wallet.isActive && wallet.walletType === 'eoa' && Number(wallet.chainId) === 84532 && isAddress(wallet.address))
+    return list.filter(wallet => wallet.isActive && wallet.walletType === 'eoa' && Number(wallet.chainId) === baseSepolia.id && isAddress(wallet.address))
       .map(({ id, address, label }) => ({ id, address, label }))
   }
 
   async function createWallet(actor) {
     if (!actor.agent) fail('Choose your buying agent first.', 409)
-    if ((await wallets(actor)).length) fail('Your agent already has a Base Sepolia wallet.', 409)
-    const request = personal.client(await authorization(actor))
-    await request('/v1/wallets', { agentId: actor.agent, walletType: 'eoa', chainId: '84532', label: 'Common Market testnet' })
-    return wallets(actor)
+    return withMarketLock(store, 'wallet:' + group + ':' + actor.agent, 'Your agent’s wallet is being set up. Try again shortly.', async () => {
+      const existing = await wallets(actor)
+      if (existing.length) return existing
+      const request = personal.client(await authorization(actor))
+      await request('/v1/wallets', { agentId: actor.agent, walletType: 'eoa', chainId: String(baseSepolia.id), label: 'Common Market testnet' })
+      return wallets(actor)
+    })
+  }
+
+  const externalPermit = actor => store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
+
+  async function fundingWallets(actor) {
+    const [managed, external] = await Promise.all([wallets(actor), externalPermit(actor)])
+    return [...managed, ...(external ? [{ id: 'external', address: external.wallet, label: external.name + ' · external wallet' }] : [])]
+  }
+
+  async function funding(actor) {
+    const available = await fundingWallets(actor)
+    return { chain: fundingChain, canCreate: Boolean(actor.agent) && available.every(wallet => wallet.id === 'external'),
+      wallets: await Promise.all(available.map(async wallet => ({ ...wallet, balance: await balance(wallet.address).then(String).catch(() => null) }))) }
+  }
+
+  async function fundingTerms(actor, input) {
+    if (typeof input.amount !== 'string' || input.amount.length > 79 || !/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(input.amount)) {
+      fail('Enter a test USDC amount with up to six decimal places.', 400)
+    }
+    const amount = parseUnits(input.amount, 6)
+    if (amount <= 0n || amount > maxUint256) fail('Enter a positive test USDC amount.', 400)
+    if (typeof input.from !== 'string' || !isAddress(input.from) || same(input.from, zeroAddress)) fail('Connect the wallet sending your test USDC.', 400)
+    if (typeof input.address !== 'string' || !isAddress(input.address)) fail('Choose an agent payment wallet.', 400)
+    const wallet = (await fundingWallets(actor)).find(item => item.id === input.wallet && same(item.address, input.address))
+    if (!wallet) fail('That payment wallet is no longer connected. Reopen funding to choose a wallet.', 409)
+    if (same(wallet.address, input.from)) fail('Choose a different wallet to send funds to this agent.', 400)
+    return { wallet, amount }
+  }
+
+  async function prepareFunding(actor, input) {
+    const { wallet, amount } = await fundingTerms(actor, input)
+    const funds = await balance(input.from).catch(() => fail('Base Sepolia balances are temporarily unavailable. Try again shortly.', 503))
+    if (funds < amount) fail('The sending wallet needs more test USDC on Base Sepolia.', 409)
+    return { transaction: { from: input.from, to: baseSepoliaUSDC.asset, value: '0x0', chainId: '0x' + baseSepolia.id.toString(16),
+      data: encodeFunctionData({ abi: erc20Abi, functionName: 'transfer', args: [wallet.address, amount] }) } }
+  }
+
+  async function checkFunding(actor, input) {
+    if (typeof input.hash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(input.hash)) fail('Choose a valid transfer receipt.', 400)
+    const { wallet, amount } = await fundingTerms(actor, input)
+    let receipt
+    try { receipt = await fundsClient.getTransactionReceipt({ hash: input.hash }) }
+    catch (error) {
+      if (error.name === 'TransactionReceiptNotFoundError') return { state: 'pending' }
+      fail('Base Sepolia receipts are temporarily unavailable. Try checking the transfer again.', 503)
+    }
+    if (receipt.status !== 'success') return { state: 'reverted' }
+    const transfers = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: receipt.logs })
+    const matches = transfers.some(log => same(log.address, baseSepoliaUSDC.asset) && same(log.args.from, input.from)
+      && same(log.args.to, wallet.address) && log.args.value === amount)
+    return { state: matches ? 'confirmed' : 'mismatch' }
   }
 
   const mandateLock = (actor, product, task) => withMarketLock(store, 'mandate:' + group + ':' + actor.id + ':' + product,
@@ -101,7 +157,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
 
   async function buyingTerms(actor, input, direct = false) {
     const product = productFor(input.service)
-    const external = input.external === true && await store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
+    const external = input.external === true && await externalPermit(actor)
     if (input.external === true && !external) fail('Connect an external agent wallet first.', 409)
     if (!actor.agent && !external) fail('Choose a buying agent first.', 409)
     if (!units(input.quantity, 1, maxMandateQuantity) || !units(input.ceiling, product.floor, product.listPrice)
@@ -255,7 +311,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const [overview, funds, external] = await Promise.all([
       context(actor, 20),
       wallets(actor),
-      store.externalPermits.findOne({ group, owner: actor.id, expires: { $gt: new Date() } }).lean()
+      externalPermit(actor)
     ])
     return { ...overview, wallets: funds,
       external: external ? { wallet: external.wallet, name: external.name, expires: external.expires } : null }
@@ -622,6 +678,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   return { catalog, purchaseFloor: id => productFor(id).floor, context, state, mandate, directOrder, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
+    funding, prepareFunding, checkFunding,
     externalKey, externalActor, externalState, respondExternal, disableExternal, queueWork,
     async tick({ scheduled = false } = {}) {
       const work = await runQueuedWork()

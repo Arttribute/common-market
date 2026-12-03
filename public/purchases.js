@@ -8,7 +8,7 @@ const labels = {
   'payment-review': 'Payment needs review', paid: 'Paid', withdrawn: 'Withdrawn', expired: 'Expired', closed: 'Closed'
 }
 export function createPurchases({ api, node, button, field, modal, actions, card, notify, formDialog, inlineForm,
-  select, iconButton, menu, callout, section, empty, badge, rows, lead, hasAccount, onMotion, closeDialog, onConnect, connectExternal, onBuying, onReference }) {
+  select, iconButton, menu, callout, section, empty, badge, rows, lead, hasAccount, onMotion, closeDialog, onConnect, connectExternal, onBuying, onReference, onFunding }) {
   let catalog = []
   async function products() {
     catalog = await api('/commerce/catalog')
@@ -103,6 +103,11 @@ export function createPurchases({ api, node, button, field, modal, actions, card
     return result
   }
 
+  function fundOrder(row) {
+    return waiting(row) && row.payer && button('Fund wallet', () => onFunding({ address: row.payer, required: row.amount }),
+      { variant: 'outline', size: 'sm', icon: 'wallet' })
+  }
+
   function usePaid(order) {
     return order.state === 'paid' && order.remaining > 0 && button(order.service === 'inference' ? 'Use a model credit' : 'Run a compute job',
       () => useOrder(order), { variant: 'primary', size: 'sm', icon: 'play' })
@@ -147,7 +152,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
           paint(await api('/commerce/orders/' + row.id + '/check-payment', { body: {} }))
         }, { variant: 'outline', size: 'sm' }),
         feedback,
-        actions(button('View order', open, 'link'),
+        actions(fundOrder(row), button('View order', open, 'link'),
           waiting(row) && row.checkout && button('Copy x402 checkout link', () => copyCheckout(row), 'link'),
           row.transaction && node('a', { class: 'btn btn-link btn-sm', href: receipt(row.transaction), target: '_blank', rel: 'noopener noreferrer' },
             'Onchain receipt'))].filter(Boolean))
@@ -184,8 +189,9 @@ export function createPurchases({ api, node, button, field, modal, actions, card
     return [
       !hasAccount() && callout('Connect your account to buy', 'Linking your Agent Commons account lets your agent buy within the limits you set.',
         button('Connect account', onConnect, { variant: 'primary', size: 'sm' }), { icon: 'link' }),
-      hasAccount() && !hasWallet && !details.external && callout('Create a test wallet', 'Your agent pays with test USDC on Base Sepolia.',
-        button('Create test wallet', async () => { await api('/commerce/wallet', { body: {} }); await onBuying() }, { variant: 'primary', size: 'sm' }),
+      hasAccount() && callout('Agent funding', hasWallet || details.external ? 'View balances or add test USDC on Base Sepolia.'
+        : 'Create a wallet and add test USDC for your agent’s purchases.',
+        button('Fund agent', () => onFunding(), { variant: 'primary', size: 'sm' }),
         { icon: 'wallet' }),
       nothing && empty('Proposals, group buys and orders from your agent appear here.'),
       drafts.length > 0 && section('Proposals', String(Math.min(drafts.length, 8))),
@@ -198,7 +204,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       products.length > 0 && section('Start a purchase'),
       products.length > 0 && rows(products.map(product => row(product.name, price(product.listPrice) + ' per ' + product.unit,
         () => newPurchase(details, product), serviceIcons[product.id] ?? 'package', product.id))),
-      hasAccount() && node('p', { class: 'note mt-4' }, 'Agent wallets and external agent keys are in ',
+      hasAccount() && node('p', { class: 'note mt-4' }, 'Manage external agent keys in ',
         button('agent settings', () => onReference({ kind: 'desk', id: 'access' }), 'link'), '.')
     ].filter(Boolean)
   }
@@ -246,7 +252,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       order.state === 'paid' && node('p', { class: 'note' }, order.remaining + ' units available'),
       order.workStatus && node('p', { class: 'note' }, 'Agent workload: ' + order.workStatus),
       order.result?.text && node('p', { class: 'result' }, order.result.text),
-      primary)
+      actions(primary, fundOrder(order)))
   }
 
   function showTerms(body, snapshot, product, proposed, sourceTurn, onOrder, onMandate) {
@@ -269,10 +275,16 @@ export function createPurchases({ api, node, button, field, modal, actions, card
         step: .000001, value: (proposed.ceiling ?? product.listPrice) / 1e6, required: true }),
       node('label', {}, 'Buying preferences', node('textarea', { name: 'instruction', rows: 2, maxlength: 600 }, proposed.instruction ?? '')),
       field('Allow automatic payment within this cap for 12 hours', 'automatic', { type: 'checkbox' }))
+    const payer = select('Agent wallet', 'wallet', [...snapshot.wallets.map(item => [item.id, item.label || item.address]),
+      ...(snapshot.external ? [['external', snapshot.external.name + ' · external wallet']] : [])])
+    const fundWallet = button('Fund selected wallet', () => {
+      const id = payer.querySelector('select').value
+      const address = id === 'external' ? snapshot.external?.wallet : snapshot.wallets.find(item => item.id === id)?.address
+      return onFunding({ address })
+    }, 'link')
     const fields = [mode, explanation,
       field('Quantity', 'quantity', { type: 'number', min: 1, max: product.maxQuantity ?? 12, value: proposed.quantity ?? 2, required: true }),
-      select('Agent wallet', 'wallet', [...snapshot.wallets.map(item => [item.id, item.label || item.address]),
-        ...(snapshot.external ? [['external', snapshot.external.name + ' · external wallet']] : [])]),
+      payer, fundWallet,
       groupTerms, total
     ]
     const form = inlineForm(fields, 'Review payment', async data => {

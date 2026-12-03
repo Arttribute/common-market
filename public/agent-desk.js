@@ -39,7 +39,7 @@ function asBase64(file) {
 }
 
 export function createDeskUI({ api, node, button, iconButton, menu, field, notify, formDialog, empty: emptyState,
-  currentAgent, hasAccount, onAccess, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
+  currentAgent, hasAccount, onAccess, onFunding, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
   host, toggles, avatar, onLayout, onPresence, onStep, onReference }) {
   let panelName = 'chat'
   let active
@@ -74,6 +74,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
           iconButton('New chat', 'square-pen', newChat),
           iconButton('Chat history', 'history', view('sessions'), { active: panelName === 'sessions' }),
           iconButton('Tasks and alerts', 'list-todo', view('tasks'), { active: panelName === 'tasks' }),
+          hasAccount() && iconButton('Fund agent', 'wallet', () => onFunding()),
           iconButton('Agent settings', 'settings-2', view('access'), { active: panelName === 'access' })
         ],
         iconButton('Close', 'x', close)))

@@ -8,6 +8,7 @@ import { createLiveConnection } from './live.js'
 import { createCommunityWorkspace } from './communities.js'
 import { createDeskUI } from './agent-desk.js'
 import { createPurchases } from './purchases.js'
+import { createFunding } from './funding.js'
 import { areas, areaFor, areaForPlot } from './areas.js'
 import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
@@ -82,12 +83,14 @@ let purchaseFocus
 let organizationsState = { mine: [], public: [] }
 let organizationInvitation = arrival.searchParams.get('orgInvite')
 const seenOffers = new Map()
+const funding = createFunding({ api, node, button, field, select: choice, modal, inlineForm, notify, provider, switchChain,
+  isOpen: body => dialog.open && dialog.contains(body), onConnect: connectPersonalAgent })
 const purchases = createPurchases({ api, node, button, field, modal, actions, card, notify, formDialog, inlineForm, select: choice,
   iconButton, menu, callout, section, empty, badge, rows, lead,
   hasAccount: () => Boolean(linkedAccount?.verified), onConnect: connectPersonalAgent, connectExternal: connectExternalCommerce,
-  onMotion: move => world.journey(move), closeDialog: () => dialog.close(), onBuying: openPurchases, onReference: openDeskReference })
+  onMotion: move => world.journey(move), closeDialog: () => dialog.close(), onBuying: openPurchases, onReference: openDeskReference, onFunding: openAgentFunding })
 const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, actions, notify, formDialog, empty,
-  currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess,
+  currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess, onFunding: openAgentFunding,
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
   onAutomation: (id, suggestion) => linkedAccount?.verified ? backgroundAgentCard(id, suggestion) : button('Connect your account', connectPersonalAgent),
   onSetup: agentSetupView, signWallet: signInToMarket,
@@ -1123,16 +1126,18 @@ function settingsGroup(heading, ...items) {
   return visible.length > 0 && node('div', { class: 'settings-group' }, node('h4', {}, heading), rows(visible))
 }
 
-async function agentWallets() {
-  const details = await api('/commerce/desk')
-  const show = wallets => modal('Agent wallets', node('div', { class: 'form' },
-    node('p', {}, 'Fund one of these Base Sepolia wallets with test USDC before your agent pays for a purchase.'),
-    wallets.length ? rows(wallets.map(wallet => node('div', { class: 'row' }, lead('Wallet', 'wallet', wallet.address),
-      node('span', { class: 'row-main' }, node('strong', {}, wallet.label || short(wallet.address)), node('small', {}, wallet.address)),
-      iconButton('Copy address', 'copy', async () => { await navigator.clipboard.writeText(wallet.address); notify('Address copied.') }, { size: 'sm' }))))
-      : empty('Your agent has no wallet yet.'),
-    !wallets.length && button('Create test wallet', async () => show(await api('/commerce/wallet', { body: {} })), { variant: 'primary', icon: 'plus' })))
-  show(details.wallets)
+async function openAgentFunding(options) {
+  const account = linkedAccount ?? await loadCommonsAccount()
+  if (!account?.verified) return connectPersonalAgent()
+  if (!dialog.open) return funding.open({ ...options, back: () => dialog.close() })
+  const heading = $('#dialog-title').textContent
+  const previous = [...$('#dialog-content').childNodes]
+  const wide = dialog.classList.contains('is-wide')
+  return funding.open({ ...options, backLabel: 'Back', back: () => {
+    const body = document.createDocumentFragment()
+    body.append(...previous)
+    modal(heading, body, { wide })
+  } })
 }
 
 async function externalAgentKey() {
@@ -1216,7 +1221,7 @@ function personalAgentAccess(id, options) {
       knowledge.length > 0 && row('Chat knowledge', 'A knowledge space for market chats', undefined, chatKnowledge, lead('Knowledge', 'brain'))),
     settingsGroup('Buying',
       row('Purchases', 'Proposals, mandates and orders', undefined, () => openPurchases(), lead('Purchases', 'shopping-bag')),
-      linkedAccount?.verified && row('Agent wallets', 'Base Sepolia wallets that pay for orders', undefined, agentWallets, lead('Wallets', 'wallet')),
+      linkedAccount?.verified && row('Fund agent', 'View balances or add test USDC', undefined, () => openAgentFunding(), lead('Wallets', 'wallet')),
       linkedAccount?.verified && row('External agent key', 'Let another agent use your market orders', undefined, externalAgentKey, lead('Key', 'key-round')),
       row('Escrow delegate', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet) : 'A wallet that can accept bids for you',
         undefined, configureExternalAgent, lead('Delegate', 'plug'))),
@@ -2374,11 +2379,10 @@ async function deployCommunityEscrow(id, terms) {
   throw new Error('The deployment is pending. Reopen this form to check the existing transaction.')
 }
 
-async function switchChain() {
-  const chain = state.config.chain
+async function switchChain(chain = state.config.chain) {
   const chainId = '0x' + chain.id.toString(16)
-  const connected = await provider.request({ method: 'eth_chainId' })
-  if (connected === chainId) return
+  const connected = async () => same(await provider.request({ method: 'eth_chainId' }), chainId)
+  if (await connected()) return
   try {
     await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId }] })
   } catch (error) {
@@ -2389,8 +2393,9 @@ async function switchChain() {
       rpcUrls: [chain.rpcUrl],
       ...(chain.explorer ? { blockExplorerUrls: [chain.explorer] } : {})
     }] })
-    if (await provider.request({ method: 'eth_chainId' }) !== chainId) throw new Error('Switch your wallet to ' + chain.name + '.')
+    if (!await connected()) await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId }] })
   }
+  if (!await connected()) throw new Error('Switch your wallet to ' + chain.name + '.')
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))

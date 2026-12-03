@@ -39,6 +39,7 @@ const publicFiles = {
   '/market.js': ['market.js', 'text/javascript; charset=utf-8'],
   '/agent-desk.js': ['agent-desk.js', 'text/javascript; charset=utf-8'],
   '/purchases.js': ['purchases.js', 'text/javascript; charset=utf-8'],
+  '/funding.js': ['funding.js', 'text/javascript; charset=utf-8'],
   '/world.js': ['world.js', 'text/javascript; charset=utf-8'],
   '/presence.js': ['presence.js', 'text/javascript; charset=utf-8'],
   '/neighborhood.js': ['neighborhood.js', 'text/javascript; charset=utf-8'],
@@ -408,6 +409,9 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.get('/api/commerce/activity', () => commerce.publicActivity())
   app.get('/api/commerce/models', () => delivery.models())
   app.get('/api/commerce/desk', async request => commerce.state(await commonsAccount.delegate(request)))
+  app.get('/api/commerce/funding', async request => commerce.funding(await commonsAccount.delegate(request)))
+  app.post('/api/commerce/funding/prepare', async request => commerce.prepareFunding(await commonsAccount.delegate(request), request.body ?? {}))
+  app.post('/api/commerce/funding/receipt', async request => commerce.checkFunding(await commonsAccount.delegate(request), request.body ?? {}))
   app.post('/api/commerce/wallet', async request => commerce.createWallet(await commonsAccount.delegate(request)))
   app.post('/api/commerce/external', async request =>
     commerce.externalKey(await commonsAccount.delegate(request), await sessions.current(request), request.body?.name))
