@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6ec">
+  <meta name="description" content="Common Market brings funded purchasing commitments together so people can bargain through their agents.">
+  <title>Common Market</title>
+  <link rel="icon" href="/brand.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/market.css">
+  <script type="module" src="/market.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="/" aria-label="Common Market home">
+      <img src="/brand.svg" alt="" width="36" height="36">
+      <span>Common Market</span>
+    </a>
+    <div class="bar-controls">
+      <span id="network" class="network"><i></i><span>Connecting</span></span>
+      <button id="theme" class="button quiet" type="button" aria-label="Use night theme" title="Use night theme">☾</button>
+      <button id="appearance" class="button quiet" type="button" aria-label="Customize appearance" title="Customize appearance">⚙</button>
+      <button id="refresh" class="button quiet" type="button" aria-label="Refresh market" title="Refresh market">↻</button>
+      <button id="wallet" class="button primary" type="button">Connect wallet</button>
+    </div>
+  </header>
+  <main class="workspace">
+    <section id="stage" class="stage" aria-label="Interactive market world">
+      <canvas id="terrain" aria-hidden="true"></canvas>
+      <div id="landmarks" class="landmarks"></div>
+      <div class="world-caption">
+        <span class="map-sign">Market District</span>
+        <p id="world-caption">The collective, vault and forum in one place.</p>
+      </div>
+      <div class="stage-controls">
+        <button id="map-minus" type="button" class="button control" aria-label="Zoom out">−</button>
+        <button id="map-plus" type="button" class="button control" aria-label="Zoom in">+</button>
+        <button id="map-home" type="button" class="button control" aria-label="Center map" title="Center map">⌾</button>
+      </div>
+    </section>
+    <aside class="panel" aria-label="Market workspace">
+      <nav id="tabs" class="tabs" aria-label="Workspace views">
+        <button data-tab="home" type="button" aria-current="page">Home</button>
+        <button data-tab="collectives" type="button">Collectives</button>
+        <button data-tab="market" type="button">Market</button>
+        <button data-tab="forum" type="button">Forum</button>
+      </nav>
+      <div id="content" class="panel-body" aria-live="polite"><p class="empty">Connecting to the market…</p></div>
+      <footer id="panel-footer" class="panel-footer"><span id="footnote">Waiting for market connection</span></footer>
+    </aside>
+    <section id="catalog" class="catalog" aria-labelledby="catalog-title" hidden>
+      <header class="catalog-head">
+        <div><h2 id="catalog-title">Supplier catalog</h2><p>Browse bids by price and funded volume.</p></div>
+        <button id="catalog-close" class="button control" type="button" aria-label="Close catalog">×</button>
+      </header>
+      <div class="catalog-filters">
+        <label class="sr-only" for="catalog-search">Search supplier bids</label>
+        <input id="catalog-search" type="search" placeholder="Search by supplier or collective">
+        <label class="sr-only" for="catalog-sort">Sort bids</label>
+        <select id="catalog-sort"><option value="price">Lowest price</option><option value="volume">Minimum volume</option><option value="latency">Lowest latency</option></select>
+      </div>
+      <div id="catalog-items" class="catalog-items"></div>
+    </section>
+  </main>
+  <div id="status" role="status" class="toast" hidden></div>
+  <dialog id="dialog">
+    <header><h2 id="dialog-title"></h2><button id="dialog-close" class="button control" type="button" aria-label="Close dialog">×</button></header>
+    <div id="dialog-content"></div>
+  </dialog>
+</body>
+</html>
