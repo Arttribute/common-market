@@ -1032,7 +1032,7 @@ async function restoreCommonsAgent() {
 async function syncSharedAgent(settings, prompt = false) {
   if (!linkedAccount?.verified || !personalAgent || personalAgent.token) return
   if (!state.session && !state.land.owned && (!prompt || !await signInToMarket())) return
-  const avatar = assetDesigns.avatars.personal ?? null
+  const avatar = assetDesigns.avatars.personal
   const key = JSON.stringify([linkedAccount.id, personalAgent.agent.id, state.session ?? state.wallet, avatar])
   if (!settings && sharedRegistration === key) return
   sharedRegistration = key
@@ -1952,6 +1952,7 @@ function openWorkshop(initialKind = 'building') {
     try { localStorage.setItem('common-market-assets', JSON.stringify(assetDesigns)) } catch { /* storage is optional */ }
     applyTheme()
     agentDesk.sync()
+    if (kind === 'avatar' && role === 'personal') void syncSharedAgent()
     dialog.close()
     notify(kind === 'building' ? 'Your building is on the map.' : roles[role] + ' avatar updated for its next action.')
   })
