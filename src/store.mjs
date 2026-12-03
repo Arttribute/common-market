@@ -42,6 +42,7 @@ const profileSchema = new Schema({
   _id: { type: String, required: true },
   group: { type: String, required: true },
   wallet: { type: String, required: true },
+  name: String,
   interests: [String],
   signedAt: { type: Number, required: true }
 }, { versionKey: false, collection: 'interest_profiles' })
@@ -75,6 +76,19 @@ const homeSchema = new Schema({
 homeSchema.index({ group: 1, plotId: 1 }, { unique: true, partialFilterExpression: { plotId: { $type: 'string' } } })
 homeSchema.index({ group: 1, inviteCode: 1 })
 
+const recommendationSchema = new Schema({
+  _id: { type: String, required: true },
+  marketId: { type: String, required: true },
+  round: { type: String, required: true },
+  kind: { type: String, enum: ['person', 'collective'], required: true },
+  target: { type: String, required: true },
+  reason: { type: String, required: true },
+  proposedBy: { type: String, required: true },
+  votes: { type: Schema.Types.Mixed, default: {} },
+  createdAt: { type: Date, default: Date.now }
+}, { versionKey: false, collection: 'collective_recommendations' })
+recommendationSchema.index({ marketId: 1, round: 1, proposedBy: 1, kind: 1 }, { unique: true })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -92,9 +106,13 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const profiles = connection.model('InterestProfile', profileSchema)
     const presences = connection.model('StorefrontApplication', presenceSchema)
     const homes = connection.model('HomePlot', homeSchema)
-    await Promise.all([markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(), presences.init(), homes.init()])
+    const recommendations = connection.model('CollectiveRecommendation', recommendationSchema)
+    await Promise.all([
+      markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
+      presences.init(), homes.init(), recommendations.init()
+    ])
     return {
-      markets, reports, signerLocks, usage, profiles, presences, homes,
+      markets, reports, signerLocks, usage, profiles, presences, homes, recommendations,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

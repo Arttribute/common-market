@@ -9,7 +9,7 @@ export function neighborhoodMessage({ action, chain, wallet, signedAt, plot, inv
     'Name ' + JSON.stringify(label || ''), 'Building ' + JSON.stringify(design ?? null)].join('\n')
 }
 
-export function rankNeighbors(records, { wallet, interests = [], follows = [], members = [], invitedBy }) {
+export function rankNeighbors(records, { wallet, interests = [], follows = [], members = [], invitedBy, recommended = [] }) {
   const viewer = addresses(wallet)
   const sharedMembers = new Set(members.map(addresses))
   const peopleFollowed = new Set(follows.map(addresses))
@@ -21,11 +21,13 @@ export function rankNeighbors(records, { wallet, interests = [], follows = [], m
     const invitation = person === addresses(invitedBy) || Boolean(record.invited)
     const following = peopleFollowed.has(person)
     const mutual = sharedMembers.has(person)
-    const score = (invitation ? 40 : 0) + (following ? 24 : 0) + (mutual ? 16 : 0)
+    const sponsor = recommended.find(item => addresses(item.target) === person)?.source.title
+    const score = (invitation ? 40 : 0) + (following ? 24 : 0) + (sponsor ? 20 : 0) + (mutual ? 16 : 0)
       + (union ? 12 * topics.length / union : 0)
     if (!score) return []
     return [{ ...record, topics, score, plot: byId.get(record.plotId),
-      reason: invitation ? 'Invitation' : following ? 'Following' : mutual ? 'Shared collective' : topics.join(' · ') }]
+      reason: invitation ? 'Invitation' : following ? 'Following' : sponsor ? 'Recommended by ' + sponsor
+        : mutual ? 'Shared collective' : topics.join(' · ') }]
   }).sort((a, b) => b.score - a.score || addresses(a.wallet).localeCompare(addresses(b.wallet)))
 }
 
@@ -44,7 +46,8 @@ export function rankPlots(records, ranked, { home, invitation, landmarks = [] } 
   const people = ranked.slice(0, 4)
   const targets = host ? [{ plot: host, weight: 1 }] : [
     ...people.map(item => ({ plot: item.plot, weight: item.score })),
-    ...localHalls.map(item => ({ plot: item, weight: item.standing === 'funded' ? 16 : item.standing === 'following' ? 10 : 6 }))
+    ...localHalls.map(item => ({ plot: item, weight: item.standing === 'funded' ? 16
+      : item.standing === 'following' ? 10 : item.standing === 'recommended' ? 8 : 6 }))
   ]
   if (!targets.length) targets.push({ plot: residences[0], weight: 1 })
   const total = targets.reduce((sum, target) => sum + target.weight, 0)

@@ -17,6 +17,8 @@ The team’s meeting identified committed demand as the supplier incentive and t
 
 The catalog displays signed offers. Forum sessions include real Agent Commons task IDs and on-chain activity. Map journeys follow actions and recorded events. Use **Appearance** for lighting, interface accents, home name and motion. **Asset workshop** generates buildings and role-specific avatars in the browser and exports their editable designs and transparent sprites.
 
+**Discover** lets visitors follow people and collectives, search public profiles, and share invitations. People choose whether to publish their display names and interests. Follows stay in the browser. Each round, verified buyers can nominate one published profile and one other collective. Picks require a majority of eligible buyers and at least two signed approvals. Funded buyers are eligible during an active round, and buyers with allocations are eligible after settlement until the next round opens. Approved picks from joined or followed collectives take precedence over interest matches in the neighborhood. Collective storefronts use their existing separate application and vote.
+
 ## Development
 
 Use Node 22, pnpm 9.15.3 and Foundry.

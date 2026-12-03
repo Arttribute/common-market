@@ -42,18 +42,30 @@ export function useMarket(connection, address) {
   const read = (name, args = [], blockNumber) =>
     client.readContract({ ...contract, functionName: name, args, blockNumber })
 
+  async function membersAt(roundId, blockNumber) {
+    const owners = await read('roundOwners', [roundId], blockNumber)
+    const members = await Promise.all(owners.map(async owner => ({
+      owner, ...await read('getMandate', [roundId, owner], blockNumber)
+    })))
+    return members.filter(member => member.packs > 0)
+  }
+
+  async function currentMembership() {
+    const block = await client.getBlock({ blockTag: 'latest' })
+    const id = await read('latestRound', [], block.number)
+    if (!id) return null
+    const [round, members] = await Promise.all([read('getRound', [id], block.number), membersAt(id, block.number)])
+    return { ...round, id, block: block.number, timestamp: block.timestamp, members }
+  }
+
   async function snapshot(roundId) {
     const block = await client.getBlock({ blockTag: 'latest' })
     const at = (name, args) => read(name, args, block.number)
-    const [round, owners, quotes, feeBps, bargainingAccount] = await Promise.all([
-      at('getRound', [roundId]), at('roundOwners', [roundId]), at('roundQuotes', [roundId]),
+    const [round, members, quotes, feeBps, bargainingAccount] = await Promise.all([
+      at('getRound', [roundId]), membersAt(roundId, block.number), at('roundQuotes', [roundId]),
       at('feeBps', []), at('bargainingAccount', [])
     ])
-    const [members, offers, brokerageBalance] = await Promise.all([
-      Promise.all(owners.map(async owner => ({
-        owner,
-        ...await at('getMandate', [roundId, owner])
-      }))),
+    const [offers, brokerageBalance] = await Promise.all([
       Promise.all(quotes.map(async id => {
         const quote = await at('getQuote', [roundId, id])
         return { id, ...quote, supplierActive: await at('suppliers', [quote.supplier]) }
@@ -67,10 +79,10 @@ export function useMarket(connection, address) {
       timestamp: block.timestamp,
       feeBps,
       brokerageBalance,
-      members: members.filter(member => member.packs > 0),
+      members,
       offers: offers.filter(offer => offer.supplier !== zeroAddress)
     }
   }
 
-  return { address: target, read, snapshot }
+  return { address: target, read, snapshot, currentMembership }
 }

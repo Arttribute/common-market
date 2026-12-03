@@ -45,6 +45,19 @@ test('approved storefronts appear next to their chosen hall and unapproved bidde
   assert.equal(projectWorld({ ...defaults, market: { ...market, storefronts: [] } }).landmarks.some(item => item.key === bidder), false)
 })
 
+test('community recommendations bring real residences and halls ahead of interest matches', () => {
+  const homes = [{ wallet: bidder, plotId: 'residence-7', interests: [] },
+    { wallet: incumbent, plotId: 'residence-8', interests: ['energy'] }]
+  const source = { address: ai, title: 'AI Inference' }
+  const map = projectWorld({ ...defaults, follows: [ai], interests: ['energy'], land: { homes }, recommendations: [
+    { kind: 'collective', target: hardware, source }, { kind: 'person', target: bidder, source }
+  ] })
+  assert.deepEqual(map.neighborhood.map(item => item.key), [ai, hardware, energy])
+  assert.equal(map.neighborhood[1].status, 'Recommended by AI Inference')
+  assert.deepEqual(map.people.map(item => item.wallet), [bidder, incumbent])
+  assert.equal(map.landmarks.find(item => item.key === 'neighbor/' + bidder).plotId, 'residence-7')
+})
+
 test('the selected account snapshot overrides stale affiliations and checks the connected wallet', () => {
   const market = { address: ai, round: { id: '1', phase: 1, timestamp: '90', deadline: '110', offers: [] },
     account: { wallet, lastAllocation: 0, mandate: { deposit: '1', delegate } } }

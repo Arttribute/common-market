@@ -28,7 +28,15 @@ export function collectiveInterests(entry, interests) {
     : (' ' + words + ' ').includes(' ' + interest + ' '))
 }
 
-export function interestSignature({ wallet, chain, interests, signedAt }) {
+export function normalizeProfileName(value) {
+  if (typeof value !== 'string' || value.trim().length > 32 || /\p{Cc}/u.test(value)) {
+    throw new Error('Use a display name of up to 32 characters.')
+  }
+  return value.trim()
+}
+
+export function interestSignature({ wallet, chain, interests, signedAt, name }) {
   return ['Common Market interest profile', 'Wallet ' + wallet.toLowerCase(), 'Chain ' + chain,
-    'Signed at ' + signedAt, 'Public interests ' + JSON.stringify(interests)].join('\n')
+    'Signed at ' + signedAt, 'Public interests ' + JSON.stringify(interests),
+    ...(name === undefined ? [] : ['Public name ' + JSON.stringify(name)])].join('\n')
 }

@@ -36,7 +36,7 @@ function flag(key) {
 }
 
 export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [],
-  interests = [], peopleFollowed = [], land = {}, previewPlot }) {
+  interests = [], peopleFollowed = [], land = {}, previewPlot, recommendations = [] }) {
   const current = address(selected)
   const viewer = address(wallet)
   const selectedMarket = current && address(market?.address) === current ? market : null
@@ -55,15 +55,18 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
   const suspended = round?.phase === 2 && round.strikeActive
   const collectives = []
   const seen = new Set()
+  const recommendedBy = (kind, key) => recommendations.find(item => item.kind === kind && address(item.target) === key)?.source.title
   for (const entry of entries) {
     const key = address(entry.address)
     if (!key || seen.has(key)) continue
     seen.add(key)
     const membership = memberships.get(key)
     const topics = collectiveInterests(entry, interests)
-    const standing = membership?.status || (follows.includes(key) ? 'following' : topics.length ? 'related' : null)
+    const sponsor = recommendedBy('collective', key)
+    const standing = membership?.status || (follows.includes(key) ? 'following' : sponsor ? 'recommended' : topics.length ? 'related' : null)
     const status = standing === 'funded' ? 'Your funded commitment'
       : standing === 'settled' ? 'Your past purchase' : standing === 'following' ? 'Following'
+      : standing === 'recommended' ? 'Recommended by ' + sponsor
       : standing === 'related' ? topics.join(' · ')
       : key === current ? deadlineReached ? 'Deadline reached' : phases[round?.phase ?? 0] : null
     collectives.push({
@@ -72,11 +75,12 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     })
   }
 
-  const rank = { funded: 0, settled: 1, following: 2, related: 3 }
+  const rank = { funded: 0, settled: 1, following: 2, recommended: 3, related: 4 }
   const neighborhood = collectives.filter(item => item.standing)
     .sort((a, b) => rank[a.standing] - rank[b.standing] || b.topics.length - a.topics.length)
   const people = rankNeighbors(land.homes ?? [], {
     wallet, interests, follows: peopleFollowed, invitedBy: land.invitedBy ?? land.invitation?.wallet,
+    recommended: recommendations.filter(item => item.kind === 'person'),
     members: memberships.has(current) ? (round?.members ?? []).filter(member =>
       Number(member.deposit) > 0 || Number(member.allocatedPacks) > 0).map(member => member.owner) : []
   })
@@ -116,7 +120,7 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     ],
     caption: suspended ? 'Renewal payments to the incumbent are suspended.'
       : land.invitation && !land.owned ? 'An open plot near your inviter is ready to preview.'
-      : neighbors.length || people.length ? 'Your relationships and interests shape this neighborhood.'
+      : neighbors.length || people.length ? 'Your follows, collectives and interests shape this neighborhood.'
       : 'Visit a collective or choose interests to explore your neighborhood.'
   }
 }

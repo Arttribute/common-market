@@ -1,8 +1,9 @@
 import { createWorld } from './world.js'
 import { neighborhoodMessage } from './neighborhood.js'
 import { projectWorld } from './world-view.js'
-import { interestOptions, interestSignature, normalizeInterests } from './interests.js'
+import { collectiveInterests, interestOptions, interestSignature, normalizeInterests, normalizeProfileName } from './interests.js'
 import { presenceMessage } from './presence.js'
+import { recommendationMessage } from './recommendations.js'
 import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
@@ -12,7 +13,7 @@ const panel = $('#content')
 const provider = window.ethereum
 const zeroAddress = '0x' + '0'.repeat(40)
 const labels = ['Unopened', 'Joining', 'Bidding', 'Settled', 'Expired']
-const tabs = ['home', 'collectives', 'market', 'forum']
+const tabs = ['home', 'discover', 'collectives', 'market', 'forum']
 const initialTab = new URL(location.href).searchParams.get('tab')
 const state = {
   config: null,
@@ -35,15 +36,18 @@ let playback = 0
 let personalAgent = null
 let currentView
 let externalAgent = null
+const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
+let community = { key: null, items: [], loading: false }
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-external-agent') || 'null')
   if (saved && /^0x[0-9a-f]{40}$/i.test(saved.wallet)) externalAgent = saved
 } catch { /* An external agent can be configured later. */ }
 const commonsSite = 'https://www.agentcommons.io'
-const guide = { hidden: false, visited: false, briefed: false }
+const guide = { hidden: false, briefed: false, invited: false, skipped: [] }
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-guide') || '{}')
-  for (const key of Object.keys(guide)) guide[key] = saved[key] === true
+  for (const key of ['hidden', 'briefed', 'invited']) guide[key] = saved[key] === true
+  if (Array.isArray(saved.skipped)) guide.skipped = saved.skipped.filter(value => typeof value === 'string')
 } catch { /* A new visitor can start without storage. */ }
 const catalog = $('#catalog')
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 })
@@ -159,11 +163,11 @@ async function selectTab(tab) {
   panel.scrollTop = 0
   if (tab !== 'market') catalog.hidden = true
   render()
+  if (tab === 'discover') await loadPeople(true)
   if (tab === 'forum' && state.market) await loadHistory()
 }
 
 async function selectMarket(address) {
-  if (!guide.visited) saveGuide({ visited: true })
   if (!same(address, state.selected)) {
     state.selected = address
     state.market = null
@@ -189,13 +193,13 @@ const world = createWorld({
   }
 })
 
-function preferencesKey() {
-  return 'common-market-neighborhood:' + (state.wallet?.toLowerCase() || 'visitor')
+function preferencesKey(wallet = state.wallet) {
+  return 'common-market-neighborhood:' + (wallet?.toLowerCase() || 'visitor')
 }
 
-function neighborhoodPreferences() {
+function neighborhoodPreferences(wallet = state.wallet) {
   try {
-    const saved = JSON.parse(localStorage.getItem(preferencesKey()) || '{}')
+    const saved = JSON.parse(localStorage.getItem(preferencesKey(wallet)) || '{}')
     const follows = Array.isArray(saved.follows)
       ? saved.follows.filter(value => /^0x[0-9a-f]{40}$/.test(value)).slice(0, 20)
       : []
@@ -211,6 +215,8 @@ function neighborhoodPreferences() {
 function saveNeighborhood(preferences) {
   localStorage.setItem(preferencesKey(), JSON.stringify(preferences))
   render()
+  void loadCommunity()
+  if (state.tab === 'discover') void loadPeople()
 }
 
 function followCollective(address) {
@@ -225,19 +231,24 @@ function toggleNeighbor(wallet) {
   const preferences = neighborhoodPreferences()
   const address = wallet.toLowerCase()
   const known = preferences.peopleFollowed
+  if (!known.includes(address) && known.length >= 32) throw new Error('You can follow up to 32 people. Unfollow someone to make room.')
   preferences.peopleFollowed = known.includes(address) ? known.filter(item => item !== address) : [...known, address]
   saveNeighborhood(preferences)
 }
 
 function showNeighbor(person) {
   const following = neighborhoodPreferences().peopleFollowed.includes(person.wallet.toLowerCase())
-  modal(person.label || 'Neighbor ' + short(person.wallet), node('div', { class: 'form' },
-    list([['Wallet', person.wallet], ['Connection', person.reason || 'Shared interests']]),
-    person.topics?.length && node('p', {}, 'Shared interests · ' + person.topics.join(', ')),
-    button(following ? 'Unfollow neighbor' : 'Follow neighbor', () => {
+  const home = state.land.homes?.find(record => same(record.wallet, person.wallet))
+  const topics = person.interests ?? person.topics
+  modal(person.name || person.label || home?.label || short(person.wallet), node('div', { class: 'form' },
+    list([['Wallet', person.wallet], ...(person.reason ? [['Connection', person.reason]] : []),
+      ...(topics?.length ? [['Public interests', topics.join(', ')]] : [])]),
+    button(following ? 'Unfollow' : 'Follow', () => {
       toggleNeighbor(person.wallet)
       showNeighbor(person)
-    }, following ? '' : 'primary')
+    }, following ? '' : 'primary'),
+    person.published && !same(state.wallet, person.wallet) && state.market?.recommendations?.nominationKinds.includes('person')
+      && button('Nominate in ' + state.market.title, () => nominateRecommendation(state.market, 'person', person))
   ))
 }
 
@@ -300,22 +311,54 @@ async function inviteNeighbor() {
   const message = neighborhoodMessage({ action: 'invite', chain: state.config.chain.id, wallet, signedAt })
   const signature = await signMessage(wallet, message)
   const { invite } = await api('/world/neighborhood/invite', { body: { wallet, signedAt, signature } })
-  const url = new URL(location.origin)
+  const url = new URL('/', location.origin)
   url.searchParams.set('invite', invite)
-  modal('Invite a neighbor', node('div', { class: 'form' },
-    node('p', {}, 'This link recommends an open plot close to your home.'),
-    field('Invitation link', 'invitation', { value: url.href, readonly: true }),
-    button('Copy invitation link', async () => {
-      await navigator.clipboard.writeText(url.href)
-      notify('Invitation link copied.')
-    }, 'primary')))
+  invitationDialog('Invite a neighbor', 'The link suggests a vacant plot near your home.', url)
+}
+
+function invitationDialog(heading, description, url, alternate) {
+  const link = field('Invitation link', 'invitation', { value: url.href, readonly: true })
+  const feedback = node('small', { role: 'status', hidden: true })
+  const report = message => { feedback.textContent = message; feedback.hidden = false }
+  const shared = () => { saveGuide({ invited: true }); render() }
+  modal(heading, node('div', { class: 'form' }, node('p', {}, description), link,
+    actions(button('Copy invitation link', async () => {
+      try {
+        await navigator.clipboard.writeText(url.href)
+        shared()
+        report('Invitation link copied.')
+      } catch {
+        const input = link.querySelector('input')
+        input.focus()
+        input.select()
+        report('Copy the selected invitation link.')
+      }
+    }, 'primary'), typeof navigator.share === 'function' && button('Share', async () => {
+      try { await navigator.share({ title: heading, url: url.href }); shared() }
+      catch (error) { if (error.name !== 'AbortError') throw error }
+    })), feedback, alternate))
+}
+
+function inviteSomeone() {
+  const url = new URL('/?tab=discover', location.origin)
+  invitationDialog('Invite someone', 'Share this link to help someone find people and collectives in Common Market.', url,
+    state.land.owned && button('Invite near my home', inviteNeighbor))
+}
+
+function shareCollective(market) {
+  const url = new URL('/?tab=collectives', location.origin)
+  url.searchParams.set('collective', market.address)
+  invitationDialog('Invite to ' + market.title, 'Share a direct link to the collective and its recommendations.', url)
 }
 
 function landControls() {
   const owned = state.land.owned
   return [
     section('Your plot'),
-    state.land.invitation && !owned && node('small', {}, 'An invitation from ' + short(state.land.invitation.wallet) + ' put your preview near their home.'),
+    state.land.invitation && !owned && actions(button('Meet your inviter', () => {
+      const wallet = state.land.invitation.wallet
+      showNeighbor({ ...state.land.homes.find(home => same(home.wallet, wallet)), wallet, reason: 'Invited you' })
+    })),
     actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), owned && button('Invite a neighbor', inviteNeighbor)),
     owned && actions(button('Publish home updates', () => publishHome(owned)), button('Release plot', () => confirm(
       'Release your home plot', 'This makes the land available for another neighbor to claim.',
@@ -329,21 +372,22 @@ function saveGuide(update) {
   try { localStorage.setItem('common-market-guide', JSON.stringify(guide)) } catch { /* The guide still works in this tab. */ }
 }
 
-function gettingStarted(map) {
-  const { interests, follows } = neighborhoodPreferences()
-  const first = map.neighborhood[0]?.key ?? state.config.collectiveApi[0]?.address
+function gettingStarted() {
+  const { interests, follows, peopleFollowed } = neighborhoodPreferences()
   const steps = [
-    { complete: interests.length || follows.length, label: 'Choose interests', action: editInterests,
-      help: 'Choose something you buy regularly. Matching collectives move closer to home.' },
-    { complete: guide.visited, label: 'Visit a collective', action: first ? () => selectMarket(first) : () => selectTab('collectives'),
-      help: 'Meet people pooling demand and see the terms they’re looking for.' },
-    { complete: guide.briefed, label: personalAgent ? 'Ask for a briefing' : 'Meet your agent',
+    { id: 'interests', complete: interests.length, label: 'Choose interests', action: editInterests,
+      help: 'Pick things you buy or care about to find relevant collectives.' },
+    { id: 'follow', complete: follows.length || peopleFollowed.length, label: 'Find people to follow', action: openDiscovery,
+      help: 'Follow people and collectives you want to see in your neighborhood.' },
+    { id: 'invite', complete: guide.invited, label: 'Invite someone', action: inviteSomeone,
+      help: 'Share a link with someone you’d like to explore the market with.' },
+    { id: 'agent', complete: guide.briefed, label: personalAgent ? 'Ask for a briefing' : 'Meet your agent',
       action: personalAgent ? () => requestBrief() : personalAgentSetup,
       help: 'Bring an Agent Commons agent and ask it to explain the market to you.' }
   ]
-  const next = steps.findIndex(step => !step.complete)
-  if (next < 0) return null
-  if (guide.hidden) return button('Getting started', () => { saveGuide({ hidden: false }); render() }, 'guide-reopen')
+  const next = steps.findIndex(step => !step.complete && !guide.skipped.includes(step.id))
+  if (steps.every(step => step.complete)) return null
+  if (guide.hidden || next < 0) return button('Getting started', () => { saveGuide({ hidden: false, skipped: [] }); render() }, 'guide-reopen')
   return node('section', { class: 'guide card' }, node('h2', {}, 'Getting started'),
     node('ol', { 'aria-label': 'Getting started steps' }, steps.map((step, i) => node('li', {
       'aria-current': i === next ? 'step' : undefined, class: step.complete ? 'complete' : ''
@@ -351,7 +395,8 @@ function gettingStarted(map) {
     step.complete && node('span', { class: 'sr-only' }, ' Complete')))),
     node('p', {}, steps[next].help),
     actions(button(steps[next].label, steps[next].action, 'primary'),
-      button('Skip for now', () => { saveGuide({ hidden: true }); render() }, 'guide-skip')))
+      button('Skip step', () => { saveGuide({ skipped: [...guide.skipped, steps[next].id] }); render() }, 'guide-skip')),
+    button('Hide guide', () => { saveGuide({ hidden: true }); render() }, 'guide-skip'))
 }
 
 function commonsLink(label, path) {
@@ -514,36 +559,118 @@ function editInterests() {
   })
 }
 
-async function shareInterests(interests) {
-  if (!state.wallet || !provider) throw new Error('Connect your wallet to share interests.')
-  const wallet = state.wallet
+async function publishProfile(wallet, name, interests) {
+  if (!same(wallet, state.wallet)) throw new Error('Reconnect the wallet for this profile.')
   const signedAt = Date.now()
-  const message = interestSignature({ wallet, chain: state.config.chain.id, interests, signedAt })
+  const message = interestSignature({ wallet, chain: state.config.chain.id, interests, signedAt, name })
   const signature = await signMessage(wallet, message)
-  await api('/world/people', { body: { wallet, signedAt, interests, signature } })
-  notify(interests.length ? 'Your interests are now discoverable.' : 'Your public interests were removed.')
+  await api('/world/people', { body: { wallet, signedAt, interests, name, signature } })
+  notify(interests.length ? 'Your profile is now discoverable.' : 'Your public profile was removed.')
+  void loadPeople(true)
+  void task(() => refresh(false, { readLand: true }))
 }
 
-async function discoverPeople() {
-  const { interests } = neighborhoodPreferences()
+async function myProfile() {
+  if (!state.wallet) { await connectWallet(); if (!state.wallet) return }
+  const wallet = state.wallet
+  const { people } = await api('/world/people?wallet=' + encodeURIComponent(wallet))
+  if (!same(state.wallet, wallet)) return
+  const profile = people[0]
+  formDialog('Your public profile', [
+    node('p', {}, 'An admitted wallet can publish a display name and chosen interests. Collectives can recommend your profile while it’s public.'),
+    field('Display name', 'name', { value: profile?.name || '', maxlength: 32 }),
+    field('Public interests', 'interests', { value: (profile?.interests ?? neighborhoodPreferences().interests).join(', '),
+      placeholder: 'Separate interests with commas', maxlength: 396, required: true }),
+    profile && button('Remove public profile', () => confirm('Remove your public profile',
+      'Remove your profile’s display name and interests from discovery and collective recommendations.',
+      () => publishProfile(wallet, '', []), 'Sign removal'))
+  ], profile ? 'Sign profile update' : 'Sign and publish', data => {
+    const interests = normalizeInterests(data.get('interests').split(',').map(value => value.trim()).filter(Boolean))
+    if (!interests.length) throw new Error('Choose at least one public interest.')
+    return publishProfile(wallet, normalizeProfileName(data.get('name')), interests)
+  })
+}
+
+function trustedCollectives() {
+  const account = state.market?.account
+  const memberships = same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : []
+  const active = same(account?.wallet, state.wallet) && (positive(account.mandate?.deposit) || positive(account.lastAllocation))
+  const addresses = [...memberships.map(item => item.address), ...(active ? [state.market.address] : []), ...neighborhoodPreferences().follows]
+  return [...new Set(addresses.map(address => address.toLowerCase()))]
+    .filter(address => state.config?.collectiveApi.some(item => same(item.address, address)))
+}
+
+async function loadCommunity(force = false) {
+  const addresses = trustedCollectives().filter(address => !same(address, state.market?.address)).sort()
+  const key = addresses.join(',')
+  if (community.key === key && (community.loading || (!force && !community.error))) return
+  const request = { key, items: community.items.filter(item => addresses.includes(item.source.address.toLowerCase())), loading: Boolean(key) }
+  community = request
+  if (!key) return
+  try {
+    const query = new URLSearchParams(addresses.map(address => ['collective', address]))
+    const { recommendations } = await api('/world/recommendations?' + query)
+    if (community !== request) return
+    const changed = JSON.stringify(recommendations) !== JSON.stringify(request.items)
+    request.items = recommendations
+    request.loading = false
+    if (changed || state.tab === 'discover') render()
+  } catch {
+    if (community !== request) return
+    request.loading = false
+    request.error = true
+    if (state.tab === 'discover') render()
+  }
+}
+
+function collectivePicks(includeSelected = false) {
+  const trusted = trustedCollectives()
+  const market = state.market
+  const keys = trusted.length || !includeSelected || !market ? trusted : [market.address.toLowerCase()]
+  return keys.flatMap(key => {
+    if (!same(key, market?.address)) return community.items.filter(item => same(item.source.address, key))
+    return (market.recommendations?.items ?? []).filter(item => item.status === 'approved')
+      .map(item => ({ ...item, source: { address: market.address, title: market.title } }))
+  })
+}
+
+let peopleRequest
+async function loadPeople(force = false) {
+  if (state.tab !== 'discover') return
+  const { interests, peopleFollowed } = neighborhoodPreferences()
   const query = new URLSearchParams()
-  interests.forEach(interest => query.append('interest', interest))
-  const { people } = interests.length ? await api('/world/people?' + query) : { people: [] }
-  const matches = people.filter(person => !same(person.wallet, state.wallet))
-  modal('People with shared interests', node('div', { class: 'form' },
-    matches.length ? node('ul', { class: 'people-list' }, matches.map(person => node('li', { title: person.wallet },
-      button(short(person.wallet), () => showNeighbor({ ...person, topics: person.interests, reason: 'Shared interests' })),
-      node('small', {}, person.interests.join(' · ')))))
-      : empty(interests.length ? 'No wallets have shared matching interests yet.' : 'Add interests to find people exploring the same topics.'),
-    state.wallet
-      ? node('small', {}, 'An admitted wallet can publish its address and chosen interests. You can remove them at any time.')
-      : node('small', {}, 'Connect your wallet if you want other people to discover you.'),
-    actions(
-      state.wallet && interests.length && button('Publish my interests', () => shareInterests(interests), 'primary'),
-      state.wallet && button('Remove my public interests', () => shareInterests([])),
-      !interests.length && button('Edit interests', editInterests)
-    )
-  ))
+  if (directory.query) query.set('q', directory.query)
+  else if (directory.mode === 'following') peopleFollowed.forEach(wallet => query.append('wallet', wallet))
+  else interests.forEach(interest => query.append('interest', interest))
+  const key = query.toString()
+  if (directory.key === key && (!force || directory.loading || !key)) return
+  peopleRequest?.abort()
+  const request = new AbortController()
+  peopleRequest = request
+  Object.assign(directory, { key, people: [], loading: Boolean(key), error: null })
+  render()
+  if (!key) return
+  try {
+    const { people } = await api('/world/people?' + key, { signal: request.signal })
+    if (request.signal.aborted) return
+    directory.people = people.map(person => ({ ...person, published: true }))
+  } catch (error) {
+    if (request.signal.aborted) return
+    directory.error = error.message
+  } finally {
+    if (!request.signal.aborted) { directory.loading = false; render() }
+  }
+}
+
+function discoveryMode(mode) {
+  Object.assign(directory, { mode, query: '', draft: '' })
+  render()
+  return loadPeople()
+}
+
+function openDiscovery() {
+  Object.assign(directory, { mode: 'suggested', query: '', draft: '' })
+  return selectTab('discover')
 }
 
 const systemTheme = matchMedia('(prefers-color-scheme: dark)')
@@ -784,6 +911,8 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
       rememberView()
       render()
     }
+    void loadCommunity(includeConfig)
+    if (state.tab === 'discover') void loadPeople(!silent && includeConfig)
     if (!silent && state.tab === 'forum' && market) await loadHistory()
     if (readAffiliations && state.wallet) void loadAffiliations()
   } finally {
@@ -805,6 +934,7 @@ async function loadAffiliations() {
     if (current !== affiliationGeneration || !same(result.wallet, state.wallet)) return
     state.affiliations = result
     render()
+    void loadCommunity()
   } catch {
     // The selected collective's account snapshot can still place its own hall.
   }
@@ -812,10 +942,19 @@ async function loadAffiliations() {
 
 function setWallet(wallet) {
   if (same(wallet, state.wallet) || (!wallet && !state.wallet)) return
+  if (wallet && !state.wallet) {
+    try {
+      if (!localStorage.getItem(preferencesKey(wallet))) {
+        localStorage.setItem(preferencesKey(wallet), JSON.stringify(neighborhoodPreferences(null)))
+      }
+    } catch { /* The selected wallet can still be used without stored preferences. */ }
+  }
   state.wallet = wallet || null
   state.affiliations = null
   landGeneration++
   state.land = {}
+  peopleRequest?.abort()
+  Object.assign(directory, { key: null, people: [], loading: false, error: null })
   if (state.market) state.market = { ...state.market, account: null }
   render()
 }
@@ -1072,7 +1211,7 @@ function home(map) {
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
   const content = [
     title(appearance.name || 'Your home', 'Buy together. Your agent checks offers against the limits you set.'),
-    gettingStarted(map),
+    gettingStarted(),
     node('div', { class: 'hero agent-card' },
       node('button', {
         class: 'agent-card-avatar', type: 'button', 'aria-label': 'Customize personal avatar',
@@ -1089,7 +1228,7 @@ function home(map) {
     button('Open asset workshop', () => openWorkshop(), 'wide'),
     ...landControls(),
     section('Your neighborhood'),
-    actions(button('Edit interests', editInterests), button('Find people', discoverPeople)),
+    actions(button('Edit interests', editInterests), button('Find people', openDiscovery)),
     map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
       row(item.label, item.status, node('span', { 'aria-hidden': 'true' }, '↗'), () => selectMarket(item.key))))
       : empty('Follow a collective or add interests to find collectives near your home.'),
@@ -1102,6 +1241,122 @@ function home(map) {
   return content
 }
 
+function socialResult(kind, listing, caption) {
+  const person = kind === 'person'
+  const address = person ? listing.wallet : listing.address
+  const home = person && state.land.homes?.find(record => same(record.wallet, address))
+  const label = person ? listing.name || home?.label || listing.label || short(address) : listing.title
+  const preferences = neighborhoodPreferences()
+  const following = (person ? preferences.peopleFollowed : preferences.follows).includes(address.toLowerCase())
+  const follow = button(following ? 'Following' : 'Follow', () => person ? toggleNeighbor(address) : followCollective(address),
+    following ? '' : 'social-follow')
+  follow.setAttribute('aria-label', (following ? 'Unfollow ' : 'Follow ') + label)
+  follow.setAttribute('aria-pressed', following)
+  return node('div', { class: 'social-result' },
+    node('button', { class: 'social-profile', type: 'button', onclick: () => void task(() => person
+      ? showNeighbor({ ...listing, label }) : selectMarket(address)) },
+    node('span', { class: 'social-mark', 'aria-hidden': 'true' }, Array.from(label)[0]?.toUpperCase()),
+    node('span', {}, node('strong', {}, label), node('small', {}, caption || (person
+      ? [short(address), ...(listing.interests || [])].join(' · ') : listing.pack)))),
+    !same(address, state.wallet) && follow)
+}
+
+function pickCard(item, market) {
+  const listing = item.kind === 'person' ? { ...item.listing, published: true,
+    reason: item.source ? 'Recommended by ' + item.source.title : 'Collective nomination' } : item.listing
+  const label = item.kind === 'person' ? listing.name || short(item.target) : listing.title
+  return node('article', { class: 'recommendation' }, socialResult(item.kind, listing),
+    node('div', { class: 'recommendation-notes' },
+      node('p', {}, item.reason),
+      item.source ? button('Recommended by ' + item.source.title, () => selectMarket(item.source.address), 'source-link')
+        : node('small', {}, item.yes + ' approve · ' + item.no + ' decline · ' + item.threshold + ' required'),
+      market && item.canVote && actions(
+        button('Approve', () => voteRecommendation(market, item, label, true)),
+        button('Decline', () => voteRecommendation(market, item, label, false)),
+        button('Withdraw vote', () => voteRecommendation(market, item, label, null)))))
+}
+
+function communityRecommendations() {
+  const picks = collectivePicks(true).filter(item => !same(item.target, state.wallet))
+  const market = state.market
+  const sources = trustedCollectives()
+  const partners = market && (!sources.length || sources.some(source => same(source, market.address)))
+    ? market.storefronts?.filter(store => store.status === 'approved') ?? [] : []
+  return [section('Community recommendations'),
+    community.error && actions(button('Refresh recommendations', () => loadCommunity(true))),
+    picks.length || partners.length ? node('div', { class: 'rows' }, picks.map(item => pickCard(item)),
+      partners.map(store => row(store.name, 'Storefront approved by ' + market.title, '↗', async () => {
+        await selectMarket(market.address)
+        const offer = state.market?.round?.offers.find(item => item.id === store.bid)
+        if (offer) showOffer(offer)
+      }))) : empty(community.loading ? 'Loading recommendations…' : 'Recommendations appear here after collective members vote to approve them.')]
+}
+
+function discover(map) {
+  const { follows, peopleFollowed, interests } = neighborhoodPreferences()
+  const entries = state.config.collectiveApi
+  const search = node('input', { type: 'search', 'aria-label': 'Search people or collectives', maxlength: 48,
+    placeholder: 'Search people or collectives', value: directory.draft ?? '' })
+  search.addEventListener('input', () => { directory.draft = search.value })
+  const form = node('form', { class: 'discovery-search', role: 'search' }, search,
+    node('button', { type: 'submit', class: 'button' }, 'Search'))
+  form.addEventListener('submit', event => {
+    event.preventDefault()
+    directory.query = search.value.trim()
+    render()
+    void loadPeople(true)
+  })
+  const modes = node('div', { class: 'discovery-modes', role: 'group', 'aria-label': 'Discovery views' },
+    [['suggested', 'For you'], ['following', 'Following']].map(([mode, label]) => node('button', {
+      type: 'button', class: 'button', 'aria-pressed': String(!directory.query && directory.mode === mode),
+      onclick: () => void discoveryMode(mode)
+    }, label)))
+  const result = [title('Discover', 'Find people and collectives to follow.'),
+    actions(button('Invite someone', inviteSomeone, 'primary'), button('Your public profile', myProfile)), modes, form]
+  const people = directory.people.filter(person => !same(person.wallet, state.wallet))
+  const peopleStatus = fallback => directory.loading ? empty('Finding profiles…')
+    : directory.error ? card('Profiles are unavailable', directory.error, button('Retry', () => loadPeople(true))) : empty(fallback)
+
+  if (directory.query) {
+    const query = directory.query.toLowerCase()
+    const matches = entries.filter(entry => [entry.title, entry.pack, entry.address].some(value => value.toLowerCase().includes(query)))
+    return [...result, section('Search results', button('Clear', () => discoveryMode(directory.mode), 'source-link')),
+      matches.length && node('div', { class: 'rows' }, matches.map(entry => socialResult('collective', entry))),
+      section('People'), people.length ? node('div', { class: 'rows' }, people.map(person => socialResult('person', person)))
+        : peopleStatus('No public profiles match this search.'),
+      !matches.length && node('small', {}, 'No registered collectives match this search.')]
+  }
+
+  if (directory.mode === 'following') {
+    const followed = entries.filter(entry => follows.includes(entry.address.toLowerCase()))
+    return [...result, section('Collectives'), followed.length ? node('div', { class: 'rows' }, followed.map(entry => socialResult('collective', entry)))
+      : empty('Follow a collective to keep it close to your home.'),
+    section('People'), peopleFollowed.length && !directory.loading && !directory.error
+      ? node('div', { class: 'rows' }, peopleFollowed.map(wallet => {
+        const person = people.find(item => same(wallet, item.wallet)) ?? state.land.homes?.find(home => same(wallet, home.wallet))
+        return socialResult('person', person ?? { wallet }, person ? undefined : 'Profile unavailable')
+      })) : peopleStatus('People you follow will appear here.'),
+    ...communityRecommendations(), node('small', {}, 'Follows are saved in this browser.')]
+  }
+
+  const picks = collectivePicks(true)
+  const matched = entries.filter(entry => !picks.some(item => item.kind === 'collective' && same(item.target, entry.address)))
+    .map(entry => ({ ...entry, topics: collectiveInterests(entry, interests) }))
+    .sort((a, b) => b.topics.length - a.topics.length)
+  const alreadyRecommended = picks.filter(item => item.kind === 'person').map(item => item.target)
+  const local = map.people.filter(person => ['Invitation', 'Shared collective'].includes(person.reason))
+  const connections = new Map([...local, ...people].filter(person => !alreadyRecommended.some(wallet => same(wallet, person.wallet)))
+    .map(person => [person.wallet.toLowerCase(), person]))
+  return [...result, ...communityRecommendations(), (matched.length > 0 || !entries.length)
+    && section('Explore collectives', button('Edit interests', editInterests, 'source-link')),
+    matched.length ? node('div', { class: 'rows' }, matched.map(entry => socialResult('collective', entry,
+      entry.topics.length ? 'Matches your interests · ' + entry.topics.join(', ') : entry.pack)))
+      : !entries.length && empty('Registered collectives will appear here.'),
+    section('People you may know'), connections.size ? node('div', { class: 'rows' }, Array.from(connections.values()).slice(0, 12).map(person =>
+      socialResult('person', person, person.reason || 'Shared interests · ' + person.interests.join(', '))))
+      : peopleStatus(interests.length ? 'No public profiles share your selected interests yet.' : 'Choose interests to find people who share them.')]
+}
+
 function collectiveRows() {
   const all = state.config?.collectiveApi ?? []
   return all.length ? node('div', { class: 'rows' }, all.map(entry => row(
@@ -1111,15 +1366,66 @@ function collectiveRows() {
   ))) : empty('No collectives have been registered on this network.')
 }
 
+async function recommendationRequest(market, action, kind, target, choice) {
+  const wallet = state.wallet
+  if (!wallet) throw new Error('Connect the member wallet that will sign this recommendation.')
+  const round = String(market.round.id)
+  const signedAt = Date.now()
+  const message = recommendationMessage({ action, chain: state.config.chain.id, market: market.address, round,
+    wallet, signedAt, kind, target, ...choice })
+  const signature = await signMessage(wallet, message)
+  const path = '/markets/' + market.address + '/recommendations'
+  await api(path + (action === 'vote' ? '/' + kind + '/' + target + '/vote' : ''), {
+    body: { wallet, round, signedAt, signature, kind, target, ...choice }
+  })
+  notify(action === 'vote' ? 'Your recommendation vote was saved.' : 'Nomination posted for members to vote on.')
+  await refresh(false)
+}
+
+function nominateRecommendation(market, kind, person) {
+  const entries = state.config.collectiveApi.filter(entry => !same(entry.address, market.address))
+  const candidate = kind === 'person'
+    ? field('Public profile wallet', 'target', { value: person?.wallet || '', pattern: '0x[0-9a-fA-F]{40}', required: true })
+    : choice('Collective', 'target', entries.map(entry => [entry.address, entry.title]), entries[0]?.address)
+  formDialog('Nominate a ' + kind, [
+    candidate, !person && kind === 'person' && node('small', {}, 'Find a public profile in Discover and use its wallet address.'),
+    node('label', {}, 'Why should members recommend this?',
+      node('textarea', { name: 'reason', rows: 3, minlength: 12, maxlength: 240, required: true })),
+    node('small', {}, 'Your nomination and its reason will be public. Signing also casts your approval vote.')
+  ], 'Sign nomination', data => recommendationRequest(market, 'nominate', kind, data.get('target').trim(), { reason: data.get('reason').trim() }))
+}
+
+function voteRecommendation(market, item, label, support) {
+  const heading = support === null ? 'Withdraw your vote' : support ? 'Approve this recommendation' : 'Decline this recommendation'
+  confirm(heading, label + ' · ' + item.reason,
+    () => recommendationRequest(market, 'vote', item.kind, item.target, { support }), 'Sign recommendation vote')
+}
+
+function communityBoard(market) {
+  const { items = [], nominationKinds = [] } = market.recommendations ?? {}
+  const approved = items.filter(item => item.status === 'approved')
+  const proposed = items.filter(item => item.status !== 'approved')
+  const canNominate = nominationKinds.filter(kind => kind === 'person' || state.config.collectiveApi.length > 1)
+  return [section('Recommendations'),
+    node('small', {}, 'Verified buyers in this round can nominate and vote. A majority of eligible voters, with at least two approvals, publishes a pick.'),
+    canNominate.length > 0 && actions(...canNominate.map(kind => button('Nominate a ' + kind, () => nominateRecommendation(market, kind)))),
+    approved.length ? node('div', { class: 'rows board-items' }, approved.map(item => pickCard(item, market)))
+      : empty('This collective has no approved picks for this round.'),
+    proposed.length > 0 && node('div', { class: 'rows' }, proposed.map(item =>
+      node('div', { class: 'board-proposal' }, badge(item.status === 'declined' ? 'Declined' : 'Nomination', item.status === 'declined' ? '' : 'amber'),
+        pickCard(item, market))))]
+}
+
 function collective() {
   const market = state.market
   if (!market) return [title('Collectives', 'Fund purchasing commitments within conditions you control.'), collectiveRows()]
   const { round, account } = market
   const mandate = account?.mandate
   const following = neighborhoodPreferences().follows.includes(market.address.toLowerCase())
-  const follow = button(following ? 'Unfollow on map' : 'Follow on map', () => followCollective(market.address))
+  const follow = button(following ? 'Unfollow collective' : 'Follow collective', () => followCollective(market.address))
   follow.setAttribute('aria-pressed', following)
-  const items = [title(market.title, market.pack + ' · ' + short(market.address)), actions(marketStage(round), follow)]
+  const items = [title(market.title, market.pack + ' · ' + short(market.address)),
+    actions(marketStage(round), follow, button('Invite', () => shareCollective(market)))]
   if (!round) return [...items, card('Awaiting a round', 'The coordinator can open a round when the terms are ready.'), ...management()]
   items.push(metrics([
     ['Funded wallets', count(round.fundedMembers)],
@@ -1165,7 +1471,7 @@ function collective() {
           && button('Use an inference pack', () => inferenceRequest(round), 'primary wide'))))
 
   }
-  return [...items, ...storefronts(market), ...management(), state.config.collectiveApi.length > 1 && section('Other collectives'),
+  return [...items, ...communityBoard(market), ...storefronts(market), ...management(), state.config.collectiveApi.length > 1 && section('Other collectives'),
     state.config.collectiveApi.length > 1 && collectiveRows()]
 }
 
@@ -1511,7 +1817,7 @@ function forum() {
 }
 
 function render() {
-  const views = { home, collectives: collective, market: marketView, forum }
+  const views = { home, discover, collectives: collective, market: marketView, forum }
   $('#tabs').querySelectorAll('[data-tab]').forEach(tab => {
     if (tab.dataset.tab === state.tab) tab.setAttribute('aria-current', 'page')
     else tab.removeAttribute('aria-current')
@@ -1526,6 +1832,7 @@ function render() {
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
     wallet: state.wallet, homeLabel: appearance.name, land: state.land,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
+    recommendations: collectivePicks(),
     ...neighborhoodPreferences()
   })
   currentView = map
@@ -1554,7 +1861,7 @@ provider?.on?.('accountsChanged', wallets => {
 })
 void (async () => {
   try {
-    if (provider) state.wallet = (await provider.request({ method: 'eth_accounts' }))[0] || null
+    if (provider) setWallet((await provider.request({ method: 'eth_accounts' }))[0])
     await refresh()
   } catch (error) {
     $('#network span').textContent = 'Connection interrupted'

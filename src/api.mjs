@@ -8,11 +8,12 @@ import { createAgents, describeDecision } from './agents.mjs'
 import { prepareAction } from './actions.mjs'
 import { connectChain, jsonSafe, phase } from './chain.mjs'
 import { createDirectory } from './directory.mjs'
-import { interestSignature, normalizeInterests } from '../public/interests.js'
+import { interestSignature, normalizeInterests, normalizeProfileName } from '../public/interests.js'
 import { presenceMessage } from '../public/presence.js'
 import { createNeighborhood } from './neighborhood.mjs'
 import { createPersonalAgents } from './personal-agents.mjs'
 import { createPresences } from './presence.mjs'
+import { createRecommendations } from './recommendations.mjs'
 import { redeemPack } from './fulfillment.mjs'
 import { createMarkets, validAddress } from './markets.mjs'
 import { decideForBuyer, evaluateOffers, recommendOffer } from './policy.mjs'
@@ -26,6 +27,7 @@ const publicFiles = {
   '/presence.js': ['presence.js', 'text/javascript; charset=utf-8'],
   '/neighborhood.js': ['neighborhood.js', 'text/javascript; charset=utf-8'],
   '/interests.js': ['interests.js', 'text/javascript; charset=utf-8'],
+  '/recommendations.js': ['recommendations.js', 'text/javascript; charset=utf-8'],
   '/world-view.js': ['world-view.js', 'text/javascript; charset=utf-8'],
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/buildings.js': ['buildings.js', 'text/javascript; charset=utf-8'],
@@ -92,6 +94,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
     await verifyWalletMessage(wallet, signature, signedAt, message)
   } })
   const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, markets, chainId, verify: verifyWalletMessage, fail })
+  const recommendations = createRecommendations({ store, markets, group, chainId, verify: verifyWalletMessage, fail })
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
 
   try {
@@ -237,15 +240,21 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
 
   app.get('/api/world/people', async (request, reply) => {
     const topics = request.query.interest ? [].concat(request.query.interest) : []
+    const wallets = request.query.wallet ? [].concat(request.query.wallet) : []
+    const q = String(request.query.q || '').trim()
+    if (q.length > 48 || wallets.length > 32) fail('Search by a name or wallet address.', 400)
     let interests
     try { interests = normalizeInterests(topics) } catch (error) { fail(error.message, 400) }
     reply.header('Cache-Control', 'no-store')
-    const matches = interests.length
-      ? await store.profiles.find({ group, interests: { $in: interests } }, { _id: 0, wallet: 1, interests: 1 })
-        .sort({ wallet: 1 }).limit(32).lean()
-      : []
-    return { people: matches.map(person => ({
-      wallet: person.wallet, interests: person.interests.filter(interest => interests.includes(interest))
+    const prefix = '^' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const selection = wallets.length ? { _id: { $in: wallets.map(wallet => group + ':' + address(wallet).toLowerCase()) } }
+      : q ? { $or: [{ name: { $regex: prefix, $options: 'i' } }, { wallet: { $regex: prefix, $options: 'i' } }] }
+      : interests.length ? { interests: { $in: interests } } : null
+    if (!selection) return { people: [] }
+    const people = await store.profiles.find({ group, 'interests.0': { $exists: true }, ...selection },
+      { _id: 0, wallet: 1, name: 1, interests: 1 }).sort({ wallet: 1 }).limit(32).lean()
+    return { people: q || wallets.length ? people : people.map(person => ({
+      ...person, interests: person.interests.filter(interest => interests.includes(interest))
     })) }
   })
 
@@ -253,22 +262,32 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
     const body = request.body || {}
     const wallet = address(body.wallet)
     const signedAt = body.signedAt
-    let interests
-    try { interests = normalizeInterests(body.interests) } catch (error) { fail(error.message, 400) }
-    const message = interestSignature({ wallet, chain: chainId, interests, signedAt })
+    let interests, name
+    try {
+      interests = normalizeInterests(body.interests)
+      name = body.name === undefined ? undefined : normalizeProfileName(body.name)
+    } catch (error) { fail(error.message, 400) }
+    const message = interestSignature({ wallet, chain: chainId, interests, signedAt, name })
     await verifyWalletMessage(wallet, body.signature, signedAt, message)
     if (interests.length && !await markets.isAdmitted(wallet)) {
       fail('Join a collective with an admitted wallet before publishing interests.', 403)
     }
     try {
       await store.profiles.updateOne({ _id: group + ':' + wallet.toLowerCase(), signedAt: { $lt: signedAt } },
-        { $set: { group, wallet, interests, signedAt } }, { upsert: true })
+        { $set: { group, wallet, interests, signedAt, ...(name === undefined ? {} : { name: interests.length ? name : '' }) } },
+        { upsert: true })
     } catch (error) {
       if (error.code === 11000) fail('A newer profile change is already saved.', 409)
       throw error
     }
     reply.header('Cache-Control', 'private, no-store')
-    return { wallet, interests }
+    return { wallet, interests, ...(name === undefined ? {} : { name: interests.length ? name : '' }) }
+  })
+
+  app.get('/api/world/recommendations', async request => {
+    const addresses = request.query.collective ? [].concat(request.query.collective) : []
+    if (addresses.length > 20) fail('Choose up to 20 collectives.', 400)
+    return { recommendations: await recommendations.feed(addresses.map(address)) }
   })
 
   app.post('/api/markets', async (request, reply) => {
@@ -288,8 +307,22 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
     const wallet = request.query.wallet ? address(request.query.wallet) : undefined
     const entry = await entryFor(request)
     const market = await markets.describe(entry, wallet)
-    const storefronts = await presences.list(entry, market.round, wallet, market.account?.admitted)
-    return jsonSafe({ ...market, storefronts })
+    const [storefronts, recommendationsBoard] = await Promise.all([
+      presences.list(entry, market.round, wallet, market.account?.admitted),
+      recommendations.board(entry, market.round, wallet, market.account?.admitted)
+    ])
+    return jsonSafe({ ...market, storefronts, recommendations: recommendationsBoard })
+  })
+
+  app.post('/api/markets/:address/recommendations', async request => {
+    const body = request.body || {}
+    return recommendations.nominate(await entryFor(request), address(body.wallet), { ...body, target: address(body.target) })
+  })
+
+  app.post('/api/markets/:address/recommendations/:kind/:target/vote', async request => {
+    const body = request.body || {}
+    const { kind, target } = request.params
+    return recommendations.vote(await entryFor(request), address(body.wallet), kind, address(target), body)
   })
 
   app.post('/api/markets/:address/presence', async request => {

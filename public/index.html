@@ -40,6 +40,7 @@
     <aside class="panel" aria-label="Market workspace">
       <nav id="tabs" class="tabs" aria-label="Workspace views">
         <button data-tab="home" type="button" aria-current="page">Home</button>
+        <button data-tab="discover" type="button">Discover</button>
         <button data-tab="collectives" type="button">Collectives</button>
         <button data-tab="market" type="button">Market</button>
         <button data-tab="forum" type="button">Forum</button>
@@ -62,7 +63,7 @@
     </section>
   </main>
   <div id="status" role="status" class="toast" hidden></div>
-  <dialog id="dialog">
+  <dialog id="dialog" aria-labelledby="dialog-title">
     <header><h2 id="dialog-title"></h2><button id="dialog-close" class="button control" type="button" aria-label="Close dialog">×</button></header>
     <div id="dialog-content"></div>
   </dialog>
