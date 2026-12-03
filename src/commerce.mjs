@@ -483,7 +483,8 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       if (work) return [work]
       return Promise.all(suppliers.map(product => step(product).catch(error => {
         if (error.statusCode !== 409) console.warn('Commerce step delayed', product.id, error.statusCode ?? 'unavailable')
-        return { service: product.id, error: error.statusCode === 409 ? error.message : 'Agent or service unavailable' }
+        return { service: product.id, status: error.statusCode ?? 503,
+          error: error.statusCode === 409 ? error.message : 'Agent or service unavailable' }
       })))
     }
   }

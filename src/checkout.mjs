@@ -120,6 +120,7 @@ export function createCheckout({ store, origin, facilitator = 'https://x402.org/
     let settled
     try { settled = await call('settle', payload) } catch { /* Preserve the claim until consensus can be checked. */ }
     if (!settled?.success || settled.network !== required.network || !same(settled.payer, order.payer) || !txHash.test(settled.transaction ?? '')) {
+      console.warn('x402 settlement pending', id, /^[a-z0-9_]{1,100}$/.test(settled?.errorReason ?? '') ? settled.errorReason : 'unknown')
       await store.commerceOrders.updateOne({ _id: id, state: 'settling' }, { $set: { state: 'uncertain' } })
       fail('The payment result is unresolved. Review this order before paying again.', 409)
     }

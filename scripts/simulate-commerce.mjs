@@ -25,6 +25,7 @@ import { createRouter } from '../../common-router/src/app.mjs'
 const live = process.argv.includes('--base-sepolia')
 const productToRun = process.env.COMMERCE_SIM_PRODUCT
 const rounds = Number(process.env.COMMERCE_SIM_ROUNDS || '2')
+const firstRound = Number(process.env.COMMERCE_SIM_FIRST_ROUND || '1')
 const env = { ...process.env }
 const mnemonic = 'test test test test test test test test test test test junk'
 const operator = 'Bearer ' + env.AGENT_COMMONS_API_KEY
@@ -95,13 +96,18 @@ async function pay(row, order, checkout) {
   const challenge = httpClient.getPaymentRequiredResponse(header => initial.headers.get(header))
   const payment = await httpClient.createPaymentPayload(challenge)
   const headers = httpClient.encodePaymentSignatureHeader(payment)
-  const settled = await fetch(endpoint, { headers, signal: AbortSignal.timeout(45000) })
+  let settled = await fetch(endpoint, { headers, signal: AbortSignal.timeout(45000) })
+  for (let attempt = 0; settled.status === 409 && attempt < 8; attempt++) {
+    await wait(4500)
+    settled = await fetch(endpoint, { signal: AbortSignal.timeout(12000) })
+  }
   assert.equal(settled.status, 200, 'Checkout: ' + await settled.clone().text())
   const result = httpClient.getPaymentSettleResponse(header => settled.headers.get(header))
-  assert.ok(result?.success && result.transaction)
+  const body = await settled.json()
+  assert.ok(body.transaction && (!result || result.success && result.transaction === body.transaction))
   const replay = await fetch(endpoint, { headers, signal: AbortSignal.timeout(8000) })
   assert.equal(replay.status, 200)
-  assert.equal((await replay.json()).transaction, result.transaction)
+  assert.equal((await replay.json()).transaction, body.transaction)
 }
 
 try {
@@ -133,7 +139,7 @@ try {
   const marks = engine.catalog().filter(item => !productToRun || item.id === productToRun)
   assert.ok(marks.length > 0)
   const records = []
-  for (let number = 1; number <= rounds; number++) {
+  for (let number = firstRound; number <= rounds; number++) {
     const externalKey = number === 2 ? await engine.externalKey({ id: 'simulation-buyer-1' }, payerAccounts[1].address, 'External simulation agent') : null
     const external = externalKey ? await engine.externalActor('Bearer ' + externalKey.token) : null
     for (const product of marks) {
@@ -148,10 +154,17 @@ try {
       }
     }
     let completed = false
-    for (let step = 0; step < 20; step++) {
+    let throttles = 0
+    for (let step = 0; step < 28; step++) {
       const results = await engine.tick()
       for (const result of results) {
         if (result.error) console.error('Simulation tick', result.service, result.error)
+      }
+      if (results.some(result => result.status === 429)) {
+        throttles++
+        await wait(Math.min(45000, throttles * 10000))
+      } else {
+        throttles = 0
       }
       if (external) {
         const state = await engine.externalState(external)
