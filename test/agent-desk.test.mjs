@@ -115,12 +115,7 @@ test('chat persists a real destination and a reviewable draft with a stable refe
   const mongo = await MongoMemoryServer.create({ binary: { version: '8.0.14' } })
   const store = await connectStore({ uri: mongo.getUri(), dbName: 'agent_desk_actions_test' })
   try {
-    const responses = [
-      { tool: 'visit_place', args: { place: 'market' } },
-      { tool: 'draft_mandate', args: { service: 'inference', budget: '2' } },
-      { tool: 'review_purchase', args: { kind: 'proposal' } },
-      { tool: 'visit_place', args: { place: '__proto__' } }
-    ]
+    const responses = [{ tool: 'visit_place', args: { place: '__proto__' } }]
     const desk = createAgentDesk({ store, group: 'market-test',
       fail: (message, statusCode) => { throw Object.assign(new Error(message), { statusCode }) },
       personal: { client: () => ({}), selectAgent: async () => ({ id: 'agent', name: 'Scout' }),
@@ -131,14 +126,15 @@ test('chat persists a real destination and a reviewable draft with a stable refe
     const walked = await send('Walk to the supplier quater')
     assert.equal(walked.location, 'market')
     assert.deepEqual(walked.messages[1].tools[0].scene, { kind: 'walk', from: 'home', to: 'market' })
-    const drafted = await send('Pick the right amount of CommonRouter credits for 2 USDC')
+    const drafted = await send('Draft the right amount of CommonRouter credits for 2 USDC')
     assert.equal(drafted.messages[1].proposal.quantity, 12)
     assert.equal(drafted.messages[1].proposal.ceiling, 40000)
     assert.match(drafted.messages[1].text, /0\.48 USDC/)
-    const review = await send('Show it to me')
+    const review = await send('Show me that proposal')
     assert.deepEqual(review.messages[1].tools[0].refs, [{ kind: 'proposal', id: drafted.messages[1].turn, label: 'Review proposal' }])
     const unknown = await send('Walk to an unavailable landmark')
     assert.equal(unknown.messages[1].tools[0].status, 'failed')
+    assert.equal(responses.length, 0)
     assert.equal((await desk.open('owner', 'agent', 'test-key')).location, 'market')
     const newChat = await desk.newConversation('owner', 'agent', 'test-key')
     assert.notEqual(newChat.id, 'default')

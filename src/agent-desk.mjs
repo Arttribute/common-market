@@ -328,20 +328,29 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
         }
       }
 
-      const result = native ? await personal.stream(auth, agent, input, options, onEvent)
-        : await personal.run(auth, agent, [...history, { role: 'user', content: prompt + '\n\nMy instruction for this turn: ' + pending.text }], options)
-      let reply = readableReply(result.text, pending.tools)
-      if (!native) {
-        const planned = plan(result.text)
-        const requested = Array.isArray(planned.actions) ? planned.actions.slice(0, 4) : []
-        if (command && !requested.some(action => action?.tool === command.tool)) {
-          requested.unshift(command)
+      let result
+      let reply
+      try {
+        if (command && !native) {
+          await perform(randomUUID(), command.tool, command.args)
+          result = { session: record.session }
+          reply = toolSummary(pending.tools)
+        } else if (native) {
+          result = await personal.stream(auth, agent, input, options, onEvent)
+          reply = readableReply(result.text, pending.tools)
+        } else {
+          result = await personal.run(auth, agent, [...history, { role: 'user', content: prompt + '\n\nMy instruction for this turn: ' + pending.text }], options)
+          const planned = plan(result.text)
+          for (const action of Array.isArray(planned.actions) ? planned.actions.slice(0, 4) : []) {
+            if (typeof action?.tool === 'string') await perform(randomUUID(), action.tool.slice(0, 100), object(action.args))
+          }
+          reply = pending.tools.length ? toolSummary(pending.tools) : typeof planned.reply === 'string' ? planned.reply : result.text
         }
-        for (const action of requested) {
-          if (typeof action?.tool === 'string') await perform(randomUUID(), action.tool.slice(0, 100), object(action.args))
-        }
-        reply = pending.tools.length ? toolSummary(pending.tools)
-          : typeof planned.reply === 'string' ? planned.reply : result.text
+      } catch (error) {
+        if (!command || error.statusCode !== 429 || !error.retryAfterMs || pending.tools.length || pending.partial) throw error
+        await perform(randomUUID(), command.tool, command.args)
+        result = { session: record.session }
+        reply = toolSummary(pending.tools)
       }
       const now = new Date()
       const messages = [{ role: 'user', text: pending.text, at: now, turn: pending.id, attachments: pending.attachments },
