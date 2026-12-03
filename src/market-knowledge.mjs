@@ -3,6 +3,7 @@ import { buildings, pond, roads, storefrontsFor } from '../public/town-map.js'
 import { areaFor, areaForPlot } from '../public/areas.js'
 import { residenceFor } from '../public/neighborhood.js'
 import { jsonSafe } from './chain.mjs'
+import { isCollectiveId } from './communities.mjs'
 
 const string = { type: 'string' }
 const tool = (name, description, properties, required = []) => ({
@@ -10,13 +11,14 @@ const tool = (name, description, properties, required = []) => ({
 })
 const ref = (kind, id, label) => ({ kind, id, label })
 const reply = (detail, result, refs = [], privateContext = false) => ({ detail, result, refs, privateContext })
+const collectiveTools = new Set(['read_collective', 'read_collective_channel', 'read_collective_decisions'])
 
 export function createMarketReader({ neighborhood, communities, markets, organizations, decisions, walletProof, unit }) {
   return function reader(profile, currentProof, latestProfile) {
     const mode = profile?.readScope ?? 'public'
     if (mode === 'off') return null
     const tools = [
-      tool('read_world_map', 'Read open regions, homes available, roads, landmarks and storefront sites. Optionally name a region ID for its map.', { region: string }),
+      tool('read_world_map', 'List open districts and their IDs. Omit region to see all districts. Home and Forum are landmarks. District IDs such as east, west, and region-2 are used for collective halls.', { region: string }),
       tool('find_collectives', 'Search the latest collective directory by name or interest. View public listings and any collectives the owner has delegated permission to find.', { query: string, before: string }),
       tool('read_collective', 'Read the actual charter, location, approved partners and membership rules for a collective ID. Pass an organization ID if the user has delegated access through that organization.',
         { collective: string, organization: string }, ['collective']),
@@ -43,6 +45,10 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
     async function execute(name, input) {
       const settings = latestProfile ? await latestProfile() : profile
       if (settings?.readScope === 'off') return reply('Market browsing is paused in Agent Access.', { error: 'Reading is disabled.' })
+      if (collectiveTools.has(name) && !isCollectiveId(input.collective)) {
+        return reply('Choose an actual collective. The town Forum is a landmark. Use Find collectives to look up a group or open one from the current chat.',
+          { error: 'Choose a collective from find_collectives.' }, [ref('dashboard', 'collectives', 'Browse collectives')])
+      }
       const wallet = await accessWallet(settings)
       if (name === 'read_collective_decisions') {
         if (!wallet) return reply('Enable collective reading in Agent Access to review proposals.', { error: 'Member reading required.' },
@@ -54,14 +60,15 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
           result, [ref('decisions', input.collective, 'Open proposals')], true)
       }
       if (name === 'read_world_map') {
-        const map = input.region ? await neighborhood.view(null, null) : null
-        const regions = map?.regions ?? await neighborhood.regions()
+        const requested = typeof input.region === 'string' ? input.region.trim().toLowerCase().replace(/\s+/g, '-') : null
+        const regions = await neighborhood.regions()
         const areas = [...regions, { id: 'square', occupied: 0, capacity: 0 }]
-        const region = input.region && areas.find(item => item.id === input.region)
-        if (input.region && !region) return reply('This region has not opened.', { error: 'Region unavailable.' })
+        const region = requested && areas.find(item => [item.id, areaFor(item.id).label.toLowerCase().replace(/\s+/g, '-')].includes(requested))
+        const map = region ? await neighborhood.view(null, null) : null
         const zones = areas.map(item => ({ ...item, name: areaFor(item.id).label, freePlots: item.capacity - item.occupied }))
-        return reply((region ? zones.filter(zone => zone.id === region.id) : zones.filter(zone => zone.capacity).slice(0, 6))
-          .map(zone => zone.name + ' · ' + zone.freePlots + ' available home plots').join('\n'), { regions: zones,
+        const details = (region ? zones.filter(zone => zone.id === region.id) : zones.filter(zone => zone.capacity).slice(0, 6))
+          .map(zone => zone.name + ' · ' + zone.freePlots + ' available home plots').join('\n')
+        return reply((requested && !region ? 'Here are the open districts. Use a district to place a hall.\n' : '') + details, { regions: zones,
           landmarks: Object.entries(buildings).filter(([id]) => id !== 'home').map(([id, site]) => ({
             id, name: site.label, x: site.x, y: site.y
           })),

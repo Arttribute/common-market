@@ -8,7 +8,7 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
 export function createCommunityWorkspace(ui, initial) {
   const { node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout, badge, field, choice, formDialog, empty,
     Tabs, Tile, tileColor, icon, api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
-    draftOrganizationOffer, regionOptions, onReference, invitationFields, invitationValues, sharedMembers, visitHome, joinBuy } = ui
+    draftOrganizationOffer, regionOptions, homeDistrict, onReference, invitationFields, invitationValues, sharedMembers, visitHome, joinBuy } = ui
   const state = { id: initial.id, access: initial.access, organization: initial.organization, directory: null, room: null, channel: 'discussion',
     pane: initial.pane === 'decisions' ? 'decisions' : 'overview', posts: [], decisions: null, error: null, loading: false, draft: '', session: null }
   let directoryRequest
@@ -93,7 +93,7 @@ export function createCommunityWorkspace(ui, initial) {
     return result
   }
 
-  function settings(room) {
+  function settings(room, moveTo) {
     const partnerPolicy = choice('Who can apply as an organization', 'partnerPolicy', [
       ['open', 'Any organization'], ['selected', 'Welcomed or invited organizations'], ['closed', 'Applications closed']
     ], room?.organizations === false ? 'closed' : room?.partnerPolicy ?? 'open')
@@ -129,11 +129,11 @@ export function createCommunityWorkspace(ui, initial) {
     if (room) visibility.querySelector('select').disabled = true
     const enrollment = choice('Joining rule', 'joinPolicy', [['open', 'Open to join'], ['approval', 'Moderator approval'],
       ['invite', 'Invitation only']], room?.joinPolicy ?? 'open')
-    formDialog(room ? 'Edit collective' : 'Create a collective', [
+    formDialog(moveTo ? 'Move collective hall' : room ? 'Edit collective' : 'Create a collective', [
       field('Collective name', 'title', { required: true, minlength: 3, maxlength: 64, value: room?.title ?? '' }),
       field('Description', 'about', { maxlength: 500, value: room?.about ?? '' }), visibility, enrollment,
       choice('District', 'area', regionOptions().map(area => [area.id, areaFor(area.id).label]),
-        room?.area ?? (district() === 'square' ? 'east' : district())),
+        moveTo ?? room?.area ?? homeDistrict() ?? (district() === 'square' ? 'east' : district())),
       node('label', {}, 'Charter', node('textarea', { name: 'rules', rows: 4, minlength: 12, maxlength: 3000, required: true }, room?.rules ?? '')),
       partnerPolicy, node('strong', {}, 'Welcome list'),
       node('small', {}, 'Choose the services you want neighbors to discover and the organizations you’d welcome. Founders review organization applications before they can set up shop.'),
@@ -141,13 +141,13 @@ export function createCommunityWorkspace(ui, initial) {
       sharing,
       field('Allow agents with permission to act without a separate approval', 'agentWrites', { type: 'checkbox', checked: room?.agentWrites ?? true }),
       node('small', {}, 'Private collectives require a link to preview the charter. Membership is required to read conversations.')
-    ], room ? 'Save rules' : 'Create collective', async data => {
+    ], moveTo ? 'Move hall' : room ? 'Save rules' : 'Create collective', async data => {
       const audience = data.get('partnerPolicy')
       const body = { ...Object.fromEntries(data.entries()), visibility: room?.visibility ?? data.get('visibility'),
         organizations: audience !== 'closed', partnerPolicy: audience === 'selected' ? 'selected' : 'open', agentReads: data.has('agentReads'),
         agentWrites: data.has('agentWrites'),
         ...(loaded && { welcome: Object.fromEntries(['products', 'organizations', 'services'].map(key => [key, data.getAll('welcome-' + key)])) }) }
-      if (room) { await update(path() + '/settings', body); notify('Collective rules saved.'); return }
+      if (room) { await update(path() + '/settings', body); notify(moveTo ? 'Collective hall moved.' : 'Collective rules saved.'); return }
       const created = await api('/communities', { body })
       await loadDirectory()
       await open(created.id)
@@ -375,6 +375,7 @@ export function createCommunityWorkspace(ui, initial) {
   function roomView(room) {
     const viewer = room.viewer
     const area = areaFor(room.area).label
+    const nearby = homeDistrict()
     const joinAsPerson = async () => { if (await authenticate() && state.room?.viewer.canJoin) join(state.room, 'person') }
     const applyAsOrganization = async () => { if (await authenticate() && state.room?.viewer.canApply) join(state.room, 'organization') }
     const roundIsPrimary = !viewer.role && !viewer.canJoin && !viewer.canApply && Boolean(room.market)
@@ -394,6 +395,7 @@ export function createCommunityWorkspace(ui, initial) {
       viewer.canJoin && viewer.canApply && { label: 'Apply as an organization', icon: 'store', onSelect: applyAsOrganization },
       viewer.staff && { label: 'Invite to collective', icon: 'user-plus', onSelect: () => issue(room) },
       viewer.role === 'owner' && { label: 'Edit charter and rules', icon: 'pencil', onSelect: () => settings(room) },
+      viewer.role === 'owner' && nearby && nearby !== room.area && { label: 'Move hall near home', icon: 'map-pin', onSelect: () => settings(room, nearby) },
       { label: 'Visit ' + area, icon: 'map', onSelect: () => visit(room.area) },
       leave && 'separator', leave
     ], { label: 'Collective actions' })

@@ -407,10 +407,54 @@ test('published neighbors share real agent positions and collective members see 
   const memberView = await world.view(area, room.id, guestWallet)
   assert.deepEqual(memberView.members.map(member => member.plotId).sort(), [plot, neighbor].sort())
   assert.equal(memberView.agents.find(agent => agent.wallet === host).message.text, 'Our shared budget is 10 credits.')
+  assert.equal(memberView.agents.find(agent => agent.wallet === host).message.audience, 'collective')
+  const announcement = randomUUID()
+  await world.announce(scout.id, scout.agent, hostWallet, area, 'The local market opens at noon.', announcement)
+  const publicMessage = (await world.view(area, null, null)).agents.find(agent => agent.wallet === host).message
+  assert.equal(publicMessage.text, 'The local market opens at noon.')
+  assert.equal(publicMessage.audience, 'public')
+  assert.equal((await world.view(area === 'east' ? 'west' : 'east', null, null)).agents.some(agent => agent.message?.id === announcement), false)
+  await assert.rejects(world.announce(envoy.id, scout.agent, hostWallet, area, 'This agent belongs to someone else.', randomUUID()), { statusCode: 403 })
   assert.ok(events.some(([channel, type]) => channel === 'neighborhood' && type === 'agents'))
   assert.ok(!events.some(([channel]) => channel === 'c-' + room.id))
   await world.disconnect(scout.id)
   assert.ok(!(await world.view(area, room.id, guestWallet)).agents.some(agent => agent.wallet === host))
+})
+
+test('chat reviews reject town landmarks and start bargaining in the founder’s home district', async () => {
+  const group = 'local-bargain'
+  const actor = { id: 'local-founder', walletProof: { wallet: buyerWallet, id: 'founder-session' } }
+  const walletProof = async id => id === actor.walletProof.id ? actor.walletProof : null
+  const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, rooms: store.communities,
+    chainId: 296, fail, verify: async () => {} })
+  const catalog = () => [compute]
+  const communities = createCommunities({ group, store, fail, publish, regions: neighborhood.regions, catalog })
+  const decisions = createCollectiveDecisions({ group, store, communities, catalog, publish, fail })
+  const actions = createPlatformActions({ group, store, communities, neighborhood, decisions, walletProof, catalog, fail })
+  const plot = Array.from({ length: 18 }, (_, i) => 'residence-' + (i + 1)).find(id => areaForPlot(residenceFor(id)) === 'east')
+  await neighborhood.place(buyerWallet, { plot, signedAt: Date.now(), label: 'East home' }, actor.id)
+  const agent = 'local-agent'
+  const execute = (tool, input, text) => actions.forTurn(actor, agent, { id: randomUUID(), text,
+    world: { area: 'west' }, agentName: 'Scout' }).execute(tool, input)
+  const invalid = await execute('post_collective_message', { collective: 'forum', channel: 'discussion', text: 'Can anyone bargain?' }, 'Draft a group bargain.')
+  assert.match(invalid.result.error, /Forum is a landmark/)
+  assert.equal(invalid.action, undefined)
+  const draft = await execute('start_collective_bargain', { create: true, service: 'compute', area: 'Common Market forum' },
+    'Let us first create the collective then start bargaining. Choose any free place.')
+  assert.equal(draft.action.input.area, 'east')
+  assert.equal(draft.action.state, 'review')
+  const approved = await actions.decide(actor.id, agent, draft.action.id, actor.walletProof, 'approve')
+  assert.equal(approved.state, 'applied')
+  const purchase = approved.result.refs.find(ref => ref.kind === 'decisions')
+  assert.equal((await communities.detail(purchase.id, buyerWallet)).area, 'east')
+  assert.equal((await decisions.list(purchase.id, buyerWallet)).proposals[0].id, purchase.proposal)
+  assert.match((await communities.conversation(purchase.id, buyerWallet, 'discussion')).posts[0].text, /group buy/)
+  assert.equal((await actions.recent(actor.id, agent, [approved.id]))[0].state, 'applied')
+  const requested = await execute('create_collective', { title: 'West Circle', rules: 'Members coordinate purchases and votes.', area: 'west' },
+    'Create West Circle in the West district.')
+  assert.equal(requested.action.input.area, 'west')
+  const moved = await execute('edit_collective', { collective: purchase.id, rulesVersion: 1, area: 'home' }, 'Move this collective near my home.')
+  assert.equal(moved.action.input.area, 'east')
 })
 
 test('a collective vote opens a separate funded purchasing round for its members', async () => {

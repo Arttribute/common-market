@@ -11,6 +11,7 @@ const publicId = room => room._id.split(':').at(-1)
 const since = () => new Date()
 const channels = ['discussion', 'partners']
 const searchTerm = value => typeof value === 'string' ? value.trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : ''
+export const isCollectiveId = value => typeof value === 'string' && /^(?:[a-f0-9-]{36}|0x[a-f0-9]{40})$/.test(value)
 
 const releasePlot = { storefrontKey: 1, storefrontGate: 1, storefrontArea: 1 }
 
@@ -74,7 +75,7 @@ export function createCommunities({ group, store, connection, markets, organizat
       agentWrites: typeof input.agentWrites === 'boolean' ? input.agentWrites : current?.agentWrites !== false }
   }
   async function get(id) {
-    if (typeof id !== 'string' || !/^(?:[a-f0-9-]{36}|0x[a-f0-9]{40})$/.test(id)) fail('Collective unavailable.', 404)
+    if (!isCollectiveId(id)) fail('Collective unavailable.', 404)
     const room = await store.communities.findById(roomKey(id)).lean()
     if (!room) fail('Collective unavailable.', 404)
     return room
@@ -564,6 +565,6 @@ export function createCommunities({ group, store, connection, markets, organizat
     return detail(id, wallet)
   }
 
-  return { seedMarket, directory, recentPublic, create, get, byMarket, detail, meeting, adoptCharter, settings, join, issue, revokeInvite, decide, leave,
+  return { seedMarket, directory, recentPublic, create, validateCreation: policy, get, byMarket, detail, meeting, adoptCharter, settings, join, issue, revokeInvite, decide, leave,
     conversation, agentDirectory, agentMessages, agentEscrows, recentPosts, offers, post, removePost, deployment, attach, identity, storefront }
 }

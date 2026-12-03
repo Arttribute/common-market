@@ -81,7 +81,7 @@ homeSchema.index({ group: 1, commonsAccount: 1 }, { unique: true, partialFilterE
 
 const worldAgentSchema = new Schema({
   _id: String, group: String, wallet: String, owner: String, agent: String, name: String, displayName: String,
-  avatar: Schema.Types.Mixed, sharing: Boolean, location: String, movedAt: Date
+  avatar: Schema.Types.Mixed, sharing: Boolean, location: String, movedAt: Date, announcement: Schema.Types.Mixed
 }, { versionKey: false, collection: 'world_agents' })
 worldAgentSchema.index({ group: 1, owner: 1 }, { unique: true })
 

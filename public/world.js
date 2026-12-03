@@ -617,10 +617,12 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     return duration
   }
 
-  function speech(name, text, click) {
+  function speech(name, text, click, audience = 'private') {
     const element = document.createElement(click ? 'button' : 'div')
     if (click) { element.type = 'button'; element.addEventListener('click', click) }
     element.className = 'world-bubble'
+    element.dataset.audience = audience === 'public' ? 'public' : 'private'
+    element.setAttribute('aria-label', (audience === 'public' ? 'Public announcement' : audience === 'collective' ? 'Collective message' : 'Private message') + ' from ' + name + '. ' + text)
     const speaker = document.createElement('strong')
     speaker.textContent = name
     const content = document.createElement('span')
@@ -640,9 +642,9 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     personalSpeech = null
   }
 
-  function say(text, duration) {
+  function say(text, duration, audience) {
     clearSpeech()
-    personalSpeech = { element: speech(personal.name, text, openAgent) }
+    personalSpeech = { element: speech(personal.name, text, openAgent, audience) }
     personalSpeech.timer = setTimeout(() => { clearSpeech(); repaint() }, duration)
   }
 
@@ -680,7 +682,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     }
     if (!personal || !steps.length) return
     const step = steps.shift()
-    if (step.kind === 'speak') { say(step.text, 5200); return }
+    if (step.kind === 'speak') { say(step.text, 5200, step.audience); return }
     const start = placeFor(personal.location) ?? agentHome
     const end = placeFor(step.to)
     if (!end) return
@@ -737,7 +739,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     const active = new Set()
     for (const agent of rows) {
       const residence = scene.find(site => site.resident && site.person?.wallet === agent.wallet)
-      const site = agent.message ? placeFor('forum') : agent.location === 'home' ? residence : placeFor(agent.location)
+      const destination = agent.message?.audience === 'collective' ? 'forum' : agent.location
+      const site = (destination === 'home' ? residence : placeFor(destination)) ?? (agent.message?.audience === 'public' ? placeFor('forum') : null)
       if (!site) continue
       active.add(agent.wallet)
       let neighbor = neighbors.get(agent.wallet)
@@ -761,11 +764,16 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
       neighbor.agent = agent
       neighbor.pin.setAttribute('aria-label', agent.name + ' · ' + site.label)
       neighbor.pin.title = agent.name
-      neighbor.pin.dataset.location = agent.message ? 'forum' : agent.location
+      neighbor.pin.dataset.location = destination
+      if (!agent.message && neighbor.bubble) {
+        clearTimeout(neighbor.timer)
+        neighbor.bubble.remove()
+        neighbor.bubble = null
+      }
       if (agent.message?.id && neighbor.message !== agent.message.id) {
         clearTimeout(neighbor.timer)
         neighbor.bubble?.remove()
-        neighbor.bubble = speech(agent.name, agent.message.text, () => openNeighbor?.(agent))
+        neighbor.bubble = speech(agent.name, agent.message.text, () => openNeighbor?.(agent), agent.message.audience ?? 'collective')
         neighbor.message = agent.message.id
         neighbor.timer = setTimeout(() => { neighbor.bubble?.remove(); neighbor.bubble = null; repaint() }, 6500)
       }
@@ -797,7 +805,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
         treasurer: 'Treasurer agent', personal: 'Buying agent', inference: place(event.product).label }[event.role] ?? 'Market agent'
       const start = now + index * 850
       marketJourneys.set(event.id, { role: event.role, start, depart: start + 5600, end: point(to),
-        bubble: speech(speaker, event.title + (event.text ? ' · ' + event.text : '')),
+        bubble: speech(speaker, event.title + (event.text ? ' · ' + event.text : ''), undefined, 'public'),
         path: motion && !prefersReduced.matches ? routeBetween(from.gate, to.gate) : null })
     })
     repaint()

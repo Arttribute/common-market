@@ -149,7 +149,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
   const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
-  const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, walletProof: sessions.walletProof, fail })
+  const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, sharedWorld,
+    walletProof: sessions.walletProof, catalog: commerce.catalog, fail })
   const escrowAutomation = createEscrowAutomation({ markets, readRound: delegateRound, signer: managedDelegate, store,
     unit: connection.chain.nativeCurrency.symbol, shareTransaction, communities })
   const agentAutomation = createAgentAutomation({ store, group, personal: personalAgents, authorize: commonsAccount.authorizationFor,

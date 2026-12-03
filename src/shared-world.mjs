@@ -4,6 +4,7 @@ import { parseAsset } from '../public/assets.js'
 import { residenceFor } from '../public/neighborhood.js'
 
 const locations = new Set(['home', 'market', 'forum', 'vault', 'collectives', 'inference', 'compute'])
+const speechWindow = 120000
 
 export function createSharedWorld({ store, group, communities, publish, fail }) {
   async function connect(account, wallet, { name, avatar, sharing, displayName } = {}) {
@@ -30,7 +31,8 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
       fields.location = locations.has(desk?.location) ? desk.location : 'home'
       fields.movedAt = new Date()
     }
-    try { await store.worldAgents.updateOne({ _id: key, owner: account.id }, { $set: fields }, { upsert: true }) }
+    try { await store.worldAgents.updateOne({ _id: key, owner: account.id }, { $set: fields,
+      ...(previous?.agent !== account.agent || !fields.sharing ? { $unset: { announcement: 1 } } : {}) }, { upsert: true }) }
     catch (error) {
       if (error.code !== 11000) throw error
       fail('This account already shares an agent with a different wallet.', 409)
@@ -48,8 +50,22 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
 
   async function disconnect(owner) {
     if (!owner) return
-    const updated = await store.worldAgents.updateOne({ group, owner, sharing: true }, { $set: { sharing: false } })
+    const updated = await store.worldAgents.updateOne({ group, owner, sharing: true }, { $set: { sharing: false }, $unset: { announcement: 1 } })
     if (updated.modifiedCount) await publish('neighborhood', 'agents')
+  }
+
+  async function announce(owner, agent, wallet, area, text, id) {
+    const message = typeof text === 'string' ? text.trim() : ''
+    if (!areaFor(area) || !message || message.length > 240) fail('Choose a district and a message up to 240 characters.', 400)
+    const filter = { group, owner, agent, wallet: wallet.toLowerCase(), sharing: true }
+    const speaker = await store.worldAgents.findOne(filter, { announcement: 1 }).lean()
+    if (!speaker) fail('Show your agent to neighbors in Agent settings before making a public announcement.', 403)
+    if (speaker.announcement?.id === id) return
+    const now = new Date()
+    const result = await store.worldAgents.updateOne({ ...filter, $or: [{ announcement: { $exists: false } },
+      { 'announcement.at': { $lte: new Date(now.getTime() - 8000) } }] }, { $set: { announcement: { id, text: message, at: now, area } } })
+    if (!result.matchedCount) fail('Give the district a few seconds before posting again.', 429)
+    await publish('neighborhood', 'agents')
   }
 
   async function view(area, collective, wallet) {
@@ -63,19 +79,27 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
     const residents = [...plots].filter(([, home]) => areaForPlot(residenceFor(home.plotId)) === area).map(([wallet]) => wallet)
     const members = meeting?.members ?? []
     const allowed = [...new Set([...residents, ...members.map(member => member.wallet)])]
-    const agents = allowed.length ? await store.worldAgents.find({ group, sharing: true, wallet: { $in: allowed } }).lean() : []
+    const cutoff = new Date(Date.now() - speechWindow)
+    const agents = await store.worldAgents.find({ group, sharing: true, $or: [{ wallet: { $in: allowed } },
+      { 'announcement.area': area, 'announcement.at': { $gt: cutoff } }] }).lean()
     const recentPosts = meeting && agents.length ? await store.messages.find({ communityId: meeting.room._id, channel: 'discussion',
-      wallet: { $in: agents.map(agent => agent.wallet) }, agentName: { $type: 'string' }, createdAt: { $gt: new Date(Date.now() - 120000) }
+      wallet: { $in: members.map(member => member.wallet) }, agentName: { $type: 'string' }, createdAt: { $gt: cutoff }
     }, { wallet: 1, text: 1, createdAt: 1 }).sort({ createdAt: -1 }).limit(32).lean() : []
     const speaking = new Map()
-    for (const post of recentPosts) if (!speaking.has(post.wallet)) speaking.set(post.wallet, { id: String(post._id), text: post.text, at: post.createdAt })
+    for (const post of recentPosts) if (!speaking.has(post.wallet)) speaking.set(post.wallet, { id: String(post._id), text: post.text, at: post.createdAt, audience: 'collective' })
     return {
       members: members.map(({ wallet, name }) => ({ wallet, name: name ?? plots.get(wallet)?.label ?? null,
         plotId: plots.get(wallet)?.plotId ?? null })),
-      agents: agents.map(agent => ({ wallet: agent.wallet, name: agent.displayName || agent.name, avatar: agent.avatar, location: agent.location, movedAt: agent.movedAt,
-        plotId: plots.get(agent.wallet)?.plotId ?? null, ...(speaking.has(agent.wallet) && { message: speaking.get(agent.wallet) }) }))
+      agents: agents.map(agent => {
+        const publicMessage = agent.announcement?.area === area && agent.announcement.at > cutoff ? agent.announcement : null
+        const discussion = speaking.get(agent.wallet)
+        const message = publicMessage && (!discussion || publicMessage.at >= discussion.at)
+          ? { id: publicMessage.id, text: publicMessage.text, at: publicMessage.at, audience: 'public' } : discussion
+        return { wallet: agent.wallet, name: agent.displayName || agent.name, avatar: agent.avatar, location: agent.location, movedAt: agent.movedAt,
+          plotId: plots.get(agent.wallet)?.plotId ?? null, ...(message && { message }) }
+      })
     }
   }
 
-  return { connect, walk, disconnect, view }
+  return { connect, walk, disconnect, view, announce }
 }

@@ -108,6 +108,12 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       { variant: 'outline', size: 'sm', icon: 'wallet' })
   }
 
+  function bargainInstead(order) {
+    const product = catalog.find(item => item.id === order.service)
+    return waiting(order) && order.mode === 'direct' && product && button('Switch to group buy', async () =>
+      newPurchase(await api('/commerce/desk'), product, null, true), { variant: 'outline', size: 'sm' })
+  }
+
   function usePaid(order) {
     return order.state === 'paid' && order.remaining > 0 && button(order.service === 'inference' ? 'Use a model credit' : 'Run a compute job',
       () => useOrder(order), { variant: 'primary', size: 'sm', icon: 'play' })
@@ -152,7 +158,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
           paint(await api('/commerce/orders/' + row.id + '/check-payment', { body: {} }))
         }, { variant: 'outline', size: 'sm' }),
         feedback,
-        actions(fundOrder(row), button('View order', open, 'link'),
+        actions(fundOrder(row), bargainInstead(row), button('View order', open, 'link'),
           waiting(row) && row.checkout && button('Copy x402 checkout link', () => copyCheckout(row), 'link'),
           row.transaction && node('a', { class: 'btn btn-link btn-sm', href: receipt(row.transaction), target: '_blank', rel: 'noopener noreferrer' },
             'Onchain receipt'))].filter(Boolean))
@@ -252,7 +258,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       order.state === 'paid' && node('p', { class: 'note' }, order.remaining + ' units available'),
       order.workStatus && node('p', { class: 'note' }, 'Agent workload: ' + order.workStatus),
       order.result?.text && node('p', { class: 'result' }, order.result.text),
-      actions(primary, fundOrder(order)))
+      actions(primary, fundOrder(order), bargainInstead(order)))
   }
 
   function showTerms(body, snapshot, product, proposed, sourceTurn, onOrder, onMandate) {
@@ -265,7 +271,7 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       return
     }
     const requestId = crypto.randomUUID()
-    const withinCap = !proposed.decision && (proposed.ceiling ?? product.listPrice) >= product.listPrice
+    const withinCap = !proposed.decision && !proposed.group && (proposed.ceiling ?? product.listPrice) >= product.listPrice
     const mode = select('Purchase option', 'purchaseMode', [...(withinCap ? [['direct', 'Buy now at list price']] : []),
       ['group', proposed.decision ? 'Join this collective buy' : 'Join a group buy']], withinCap ? 'direct' : 'group')
     const explanation = node('small', { class: 'note' })
@@ -327,12 +333,21 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       instruction: data.get('instruction'), automatic: data.has('automatic'), ...(decision && { decision }) } })
   }
 
-  async function newPurchase(snapshot, product, proposal) {
+  async function newPurchase(snapshot, product, proposal, group = false) {
     if (!hasAccount()) return onConnect()
+    const title = proposal ? 'Join ' + proposal.title : group ? 'Group buy from ' + product.name : 'Buy from ' + product.name
     const current = snapshot.mandates.find(row => row.service === product.id
       && ['open', 'negotiating', 'ordered', 'payment-review'].includes(row.status) && !expired(row))
     if (current) {
       const order = snapshot.orders.find(row => row.mandate === current.id)
+      if ((group || proposal) && current.mode === 'direct' && (!order || waiting(order))) {
+        return modal(title, node('div', { class: 'form' },
+          node('p', {}, 'Cancel the unpaid checkout to switch to group buying for this service.'),
+          button('Cancel checkout and continue', async () => {
+            await api('/commerce/mandates/' + current.id + '/withdraw', { body: {} })
+            await newPurchase(await api('/commerce/desk'), product, proposal, group)
+          }, 'primary')))
+      }
       if (order) return modal(product.name, inlineOrder(order))
       if (current.mode === 'direct' && current.status === 'ordered') {
         const resumed = await submitDirect(product, { mandate: current.id })
@@ -341,9 +356,9 @@ export function createPurchases({ api, node, button, field, modal, actions, card
       return onReference({ kind: 'mandate', id: current.id })
     }
     const body = node('div', { class: 'form' })
-    showTerms(body, snapshot, product, proposal ? { decision: proposal.id } : {}, null,
+    showTerms(body, snapshot, product, { group, ...(proposal && { decision: proposal.id }) }, null,
       order => body.replaceChildren(inlineOrder(order)), mandate => onBuying({ kind: 'mandate', id: mandate.id }))
-    modal(proposal ? 'Join ' + proposal.title : 'Buy from ' + product.name, body)
+    modal(title, body)
   }
 
   async function useOrder(order) {

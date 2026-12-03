@@ -671,13 +671,16 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
 .world-agent { position: absolute; width: 30px; height: 32px; translate: -50% -100%; padding: 0; pointer-events: auto; border: 0; border-radius: 10px; background: transparent; }
 .world-agent:hover, .world-agent:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
 .world-bubble {
+  --bubble-edge: #8064b9;
   position: absolute; z-index: 1; translate: -50% -100%; padding: 8px 11px; pointer-events: none; text-align: left;
-  border: 1px solid var(--border); border-radius: 12px; background: var(--card); color: var(--foreground); box-shadow: var(--shadow-floating);
+  border: 2px solid var(--bubble-edge); border-radius: 12px; background: var(--card); color: var(--foreground); box-shadow: var(--shadow-floating);
   font: 400 12px/1.4 var(--font-sans);
 }
+.world-bubble[data-audience=public] { --bubble-edge: #247e70; }
+:root[data-theme=dark] .world-bubble { --bubble-edge: #ba9ae7; }
+:root[data-theme=dark] .world-bubble[data-audience=public] { --bubble-edge: #59c4a9; }
 button.world-bubble { pointer-events: auto; }
-button.world-bubble:hover { border-color: var(--primary); }
-.world-bubble::after { content: ''; position: absolute; top: calc(100% - 5px); left: clamp(8px, calc(var(--pointer, 50%) - 5px), calc(100% - 16px)); width: 9px; height: 9px; rotate: 45deg; background: var(--card); border-right: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.world-bubble::after { content: ''; position: absolute; top: calc(100% - 5px); left: clamp(8px, calc(var(--pointer, 50%) - 5px), calc(100% - 16px)); width: 9px; height: 9px; rotate: 45deg; background: var(--card); border-right: 2px solid var(--bubble-edge); border-bottom: 2px solid var(--bubble-edge); }
 .world-bubble strong, .world-bubble span { position: relative; z-index: 1; display: block; overflow-wrap: anywhere; }
 .world-bubble strong { margin-bottom: 2px; color: var(--brand-ink); font-size: 11px; font-weight: 600; }
 .world-bubble span { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }

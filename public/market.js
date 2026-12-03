@@ -98,6 +98,7 @@ const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, act
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
   onPresence: (agent, location) => world.agentPresence(agent, location),
   onStep: step => world.agentStep(step), onLayout: deskLayout, onReference: openDeskReference,
+  worldContext: () => ({ area: currentView?.area.id, collective: activeWorldCollective()?.id }),
   closeDialog: () => dialog.close() })
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
 let community = { key: null, items: [], loading: false }
@@ -373,6 +374,10 @@ async function loadPurchases() {
 
 async function openDeskReference(reference) {
   if (reference.kind === 'desk') return agentDesk.open(reference.id)
+  if (reference.area && areaFor(reference.area)) {
+    state.district = reference.area
+    queueSync('land')
+  }
   if (reference.kind === 'decisions') {
     deskLayout('workspace')
     return communityWorkspace.openDecisions(reference.id, reference.proposal)
@@ -455,7 +460,7 @@ async function openDeskReference(reference) {
 const world = createWorld({
   stage: $('#stage'), canvas: $('#terrain'), layer: $('#landmarks'), speechLayer: $('#world-speech'),
   openAgent: () => void task(() => agentDesk.open('chat')),
-  openNeighbor: agent => void task(() => agent.message && activeWorldCollective() ? openDeskReference({ kind: 'discussion',
+  openNeighbor: agent => void task(() => agent.message?.audience === 'collective' && activeWorldCollective() ? openDeskReference({ kind: 'discussion',
     id: activeWorldCollective().id, message: agent.message.id }) : showNeighbor({ wallet: agent.wallet, label: agent.name })),
   onArrival(_destination, following) {
     const home = currentView?.agentHome
@@ -594,6 +599,7 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
   sharedMembers: () => shared.key === sharedScope()?.key ? shared.members : [],
   joinBuy: proposal => openCollectiveBuy(proposal),
   shareInvitation: invitationDialog, invitationFields, invitationValues, notify, district: () => currentView?.area.id ?? 'east',
+  homeDistrict: () => currentView?.agentHome.claimed ? areaForPlot(currentView.agentHome) : null,
   regionOptions: () => currentView?.regions ?? worldRegions([]), activate() {
     state.escrow = false
     state.tab = 'collectives'
@@ -2083,8 +2089,14 @@ function sharedScope() {
   return { area: currentView.area.id, collective, key: [currentView.area.id, collective, state.session ?? state.wallet ?? ''].join('/') }
 }
 
+let lastPublicSpeech
 function showSharedAgents(key) {
   const me = state.wallet ?? state.session
+  const mine = shared.key === key && shared.agents.find(agent => same(agent.wallet, me))?.message
+  if (mine?.audience === 'public' && mine.id !== lastPublicSpeech) {
+    lastPublicSpeech = mine.id
+    world.agentStep({ kind: 'speak', text: mine.text, audience: 'public' })
+  }
   world.sharedAgents(shared.key === key ? shared.agents.filter(agent => !same(agent.wallet, me)) : [], key)
 }
 

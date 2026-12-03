@@ -101,6 +101,12 @@ export function marketCommand(text, drafts, snapshot) {
   const hasPurchase = drafts.some(item => !service || item.proposal.service === service)
     || snapshot?.mandates.some(row => !service || row.service === service)
     || snapshot?.orders.some(row => !service || row.service === service)
+  const bargainingService = service ?? drafts[0]?.proposal.service ?? snapshot?.orders[0]?.service ?? snapshot?.mandates[0]?.service
+  if (bargainingService && /\b(?:can we|could we|let us|let['’]s|please|start|open|prepare|draft)\b/.test(value)
+    && /\b(?:collective bargain\w*|group buy\w*|draft a bargain)\b/.test(value)
+    && !/\b(?:create|found|new collective|vote|private|charter|instead of|don['’]t|not|never|without|how|what)\b/.test(value)) {
+    return { tool: 'start_collective_bargain', args: { service: bargainingService } }
+  }
   if (hasPurchase && !budget && canPrepareCheckout(value)) return { tool: 'prepare_service_checkout', args: { ...(service && { service }) } }
   if (hasPurchase && !budget && !/\b(?:escrow|vault|new draft|another|again)\b/.test(value) && (
     /\b(?:proceed|continue|finish|complete|go ahead)\b.*\b(?:draft|proposal|purchase|order|checkout|payment)\b/.test(value)
@@ -163,7 +169,7 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
       + (view.remaining ? 'You have ' + view.remaining + ' units available to use.' : 'The receipt is ready in Purchases.'), view, refs)
     if (waiting) return done(view.quantity + ' units from ' + supplier + ' are ready for payment of ' + view.totalUSDC + ' USDC on Base Sepolia.', view, refs,
       { approval: { id: order.id, service: order.service, quantity: order.quantity, amount: order.amount, expires: order.expires,
-        external: order.external, checkout: order.checkout, payer: order.payer } })
+        external: order.external, checkout: order.checkout, payer: order.payer, mode: order.mode } })
     if (['uncertain', 'settling'].includes(order.state)) return done('The payment is being verified. Check the receipt in Purchases.', view, refs)
     return done(expired ? 'This checkout expired. Open the supplier catalog to start a new purchase.' : 'This order is ' + order.state + '.',
       expired ? { ...view, state: 'expired' } : view, refs)

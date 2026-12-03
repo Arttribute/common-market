@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { parseAsset } from '../public/assets.js'
 import { neighborhoodMessage, residenceFor, worldRegions } from '../public/neighborhood.js'
+import { areaForPlot } from '../public/areas.js'
 import { invitationRules } from './invitations.mjs'
 
 const lower = value => value?.toLowerCase()
@@ -15,6 +16,14 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
       rooms?.distinct('area', { group, area: /^region-/ }) ?? []
     ])
     return worldRegions(claims, locations)
+  }
+
+  async function homeDistrict(wallet, commonsAccount) {
+    const home = wallet && await homes.findById(key(wallet), { plotId: 1 }).lean()
+    const linked = !home?.plotId && commonsAccount && await homes.findOne({ group, commonsAccount, plotId: { $type: 'string' } }, { plotId: 1 }).lean()
+    const plot = residenceFor(home?.plotId ?? linked?.plotId)
+    const area = areaForPlot(plot)
+    return area === 'square' ? null : area
   }
 
   async function invitationFor(code, verifiedWallet) {
@@ -117,5 +126,5 @@ export function createNeighborhood({ group, homes, profiles, rooms, markets, cha
       ? { code: home.inviteCode, expires: home.inviteExpires, wallet: home.inviteRecipient, label: home.inviteLabel } : null }
   }
 
-  return { view, regions, place, invite, manageInvitation }
+  return { view, regions, homeDistrict, place, invite, manageInvitation }
 }

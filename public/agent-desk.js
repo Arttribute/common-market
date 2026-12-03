@@ -1,4 +1,5 @@
 import { cx, icon } from './ui.js'
+import { areaFor } from './areas.js'
 
 const locations = {
   home: 'Home', market: 'Supplier quarter', forum: 'Forum', vault: 'Escrow vault',
@@ -40,7 +41,7 @@ function asBase64(file) {
 
 export function createDeskUI({ api, node, button, iconButton, menu, field, notify, formDialog, empty: emptyState,
   currentAgent, hasAccount, onAccess, onFunding, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
-  host, toggles, avatar, onLayout, onPresence, onStep, onReference }) {
+  host, toggles, avatar, onLayout, onPresence, onStep, onReference, worldContext }) {
   let panelName = 'chat'
   let active
   let revision = 0
@@ -297,15 +298,21 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         : tool.status === 'failed' ? icon('circle-alert', { size: 14 })
           : icon('loader-circle', { size: 14, class: 'animate-spin' })
       return node('div', { class: 'step', 'data-tool': tool.name, 'data-status': tool.status }, glyph,
-        node('div', {}, node('span', { class: 'step-label' }, tool.label), tool.detail && node('small', {}, tool.detail),
+        node('div', {}, node('span', { class: 'step-label' }, tool.label), tool.detail && !tool.action && node('small', {}, tool.detail),
           references(tool.refs?.filter(ref => ref.kind !== 'proposal' || !tool.proposal))))
+    }
+
+    function replyText(item) {
+      const steps = item.tools?.filter(tool => tool.status === 'done' && tool.detail) ?? []
+      return steps.some(step => step.action) && item.text === steps.map(step => step.detail).join('\n\n') ? '' : item.text
     }
 
     function entry(item) {
       const user = item.role === 'user'
       const latest = item.turn === (pending?.id ?? messages.at(-1)?.turn)
-      const copy = item.text && !user && !item.live && navigator.clipboard && node('div', { class: 'msg-tools' },
-        iconButton('Copy reply', 'copy', () => navigator.clipboard.writeText(item.text).then(() => notify('Reply copied.')).catch(() => {}),
+      const text = replyText(item)
+      const copy = text && !user && !item.live && navigator.clipboard && node('div', { class: 'msg-tools' },
+        iconButton('Copy reply', 'copy', () => navigator.clipboard.writeText(text).then(() => notify('Reply copied.')).catch(() => {}),
           { size: 'sm' }))
       const tools = item.tools ?? []
       return node('article', { class: 'msg ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined,
@@ -320,7 +327,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
           tool.form === 'check-in' && onCheckIn(),
           tool.form === 'background' && onAutomation(id, tool.suggestion)
         ]),
-        item.text && node('div', { class: 'msg-text' }, user ? node('p', {}, item.text) : chatText(node, item.text)),
+        text && node('div', { class: 'msg-text' }, user ? node('p', {}, text) : chatText(node, text)),
         item.attachments?.length > 0 && node('div', { class: 'msg-files' },
           item.attachments.map(file => node('span', {}, icon('file-text', { size: 12 }), file.name))),
         item.proposal && proposalCard(item.proposal, item.turn),
@@ -330,7 +337,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
     }
 
     function actionReview(initial, expand) {
-      const labels = { about: 'Description', organization: 'Organization ID', service: 'Service ID', collective: 'Collective ID',
+      const labels = { about: 'Description', organization: 'Organization ID', service: 'Service', collective: 'Collective', area: 'District',
         rulesVersion: 'Charter version', joinPolicy: 'Joining rule', agentReads: 'Agent reading', agentWrites: 'Delegated actions', partnerPolicy: 'Partner applications',
         offerTopic: 'Offer topic', text: 'Message', welcome: 'Welcome list', days: 'Days until expiration', wallet: 'Recipient wallet' }
       const path = deskPath + '/actions/' + initial.id
@@ -344,14 +351,18 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         current = action
         summary.replaceChildren(node('span', {}, action.title),
           node('span', { class: cx('badge', action.state === 'applied' ? 'badge-success' : action.state === 'dismissed' ? 'badge-neutral' : 'badge-warning') },
-            action.state === 'applied' ? 'Done' : action.state === 'dismissed' ? 'Dismissed' : 'Review'))
-        const fields = Object.entries(action.input).flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
+            action.state === 'applied' ? 'Done' : action.state === 'dismissed' ? 'Dismissed' : action.state === 'needs-changes' ? 'Needs changes' : 'Review'))
+        const fields = Object.entries(action.input).filter(([key]) => key !== 'create').flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
           node('dd', {}, typeof value === 'boolean' ? (value ? 'Yes' : 'No') : typeof value === 'object'
-            ? Object.entries(value).map(([kind, ids]) => kind + ' · ' + ids.join(', ')).join('\n') : value)])
+            ? Object.entries(value).map(([kind, ids]) => kind + ' · ' + ids.join(', ')).join('\n') : key === 'area' ? areaFor(value)?.label ?? value
+              : key === 'service' ? ({ compute: 'Common OS compute', inference: 'CommonRouter inference' }[value] ?? value) : value)])
         const invitation = action.result?.share && new URL('/?' + new URLSearchParams(action.result.share), location.origin).href
         body.replaceChildren(...[node('dl', { class: 'dl' }, fields), action.wallet && node('small', { class: 'note' }, 'Wallet ' + action.wallet),
-          action.state === 'review' && node('div', { class: 'btn-group' },
-            button('Approve', () => decide('approve'), { variant: 'primary', size: 'sm', icon: 'check' }),
+          action.state === 'review' && node('p', { class: 'note' }, action.title === 'Make a public announcement'
+            ? 'Everyone in this district can see this message after you approve it.'
+            : action.title === 'Start collective bargaining' ? 'You approve opening the discussion and proposal. Collective members then vote on the purchase.'
+              : 'You approve this action from your signed-in wallet.'),
+          action.state === 'review' && node('div', { class: 'btn-group' }, button('Approve', () => decide('approve'), { variant: 'primary', size: 'sm', icon: 'check' }),
             button('Dismiss', () => decide('dismiss'), { variant: 'ghost', size: 'sm' })),
           action.result?.detail && node('p', {}, action.result.detail),
           invitation && field('Invitation link', 'invitation', { value: invitation, readonly: true }),
@@ -381,7 +392,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         if (!details.open || working || current.state !== 'review' || !hasAccount()) return
         try {
           const action = await api(path)
-          if (!working && action.state !== current.state) { decisions.set(action.id, action); paint(action) }
+          if (!working && JSON.stringify(action) !== JSON.stringify(current)) { decisions.set(action.id, action); paint(action) }
         } catch { /* The card can still submit a decision when the connection returns. */ }
       }
       paint(current)
@@ -449,7 +460,8 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
       }
       if (assistant && !seenReplies.has(assistant.turn)) {
         seenReplies.add(assistant.turn)
-        if (assistant.text && !assistant.interrupted) onStep({ kind: 'speak', text: assistant.text })
+        const text = replyText(assistant)
+        if (text && !assistant.interrupted) onStep({ kind: 'speak', text })
       }
       if (result.location) setLocation(result.location)
       else if (tools.some(tool => tool.scene?.kind === 'walk')) setLocation(tools.filter(tool => tool.scene?.kind === 'walk').at(-1).scene.to)
@@ -595,7 +607,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
       const draftFiles = attachments
       const fileIds = draftFiles.map(file => file.fileId)
       const sameDraft = retryDraft?.text === text && retryDraft?.usePaid === usePaid && retryDraft?.attachments.join() === fileIds.join()
-      const body = sameDraft ? retryDraft : { turnId: crypto.randomUUID(), text, usePaid, attachments: fileIds, conversation: session.id }
+      const body = sameDraft ? retryDraft : { turnId: crypto.randomUUID(), text, usePaid, attachments: fileIds, conversation: session.id, world: worldContext?.() }
       retryDraft = body
       sending = body.turnId
       pending = { id: sending, text, attachments: draftFiles, state: 'sending' }
