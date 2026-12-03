@@ -23,10 +23,11 @@ export function assessOffer(round, offer, referencePrice, identity, requireIdent
 }
 
 export async function evaluateOffers({ round, agents, referencePrice, verifySupplier, requireIdentity = false }) {
-  return Promise.all(round.offers.map(async offer => {
+  const reviewed = []
+  for (const offer of round.offers) {
     const identity = verifySupplier ? await verifySupplier(offer.supplier) : null
     const checks = assessOffer(round, offer, referencePrice, identity, requireIdentity)
-    const result = await agents.run({
+    const result = checks.issue ? { approve: false, source: 'Market policy', reason: checks.issue } : await agents.run({
       role: 'treasurer',
       task: 'review',
       input: {
@@ -41,7 +42,7 @@ export async function evaluateOffers({ round, agents, referencePrice, verifySupp
       }
     })
     if (typeof result.approve !== 'boolean') throw new Error('The treasurer returned no valid approval decision.')
-    return {
+    reviewed.push({
       id: offer.id,
       price: offer.price,
       latencyMs: offer.latencyMs,
@@ -50,8 +51,9 @@ export async function evaluateOffers({ round, agents, referencePrice, verifySupp
       approved: !checks.issue && result.approve,
       identity,
       agent: describeDecision(result)
-    }
-  }))
+    })
+  }
+  return reviewed
 }
 
 export async function recommendOffer(reviewed, agents) {

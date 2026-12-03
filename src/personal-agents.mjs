@@ -57,12 +57,13 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     if (!/^Bearer (?:csk_[A-Za-z0-9_-]{20,120}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.test(authorization ?? '')) {
       fail('Connect your Agent Commons account or use a valid project key.', 401)
     }
-    return async (path, body) => {
+    return async (path, body, method = body === undefined ? 'GET' : 'POST') => {
       const response = await fetcher(new URL(path, base.origin), {
-        method: body === undefined ? 'GET' : 'POST', redirect: 'error',
+        method, redirect: 'error',
         headers: { authorization, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(path === '/v1/agents/run' ? 44000 : 9500)
+        signal: AbortSignal.timeout(path === '/v1/agents/run' || path.endsWith('/x402-fetch') ? 44000
+          : path.endsWith('/workloads') ? 17000 : 9500)
       }).catch(() => null)
       if (!response?.ok) {
         if (response?.status === 401 || response?.status === 403) {
@@ -72,7 +73,7 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
         if (response?.status === 429) fail('Agent Commons is rate limiting requests. Try again shortly.', 429)
         fail('Agent Commons could not complete this request.', 503)
       }
-      return response.json()
+      return response.status === 204 || !response.headers.get('content-type')?.includes('json') ? {} : response.json()
     }
   }
 
@@ -95,6 +96,47 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     return (await catalog(client(authorization))).map(viewOf)
   }
 
+  async function run(authorization, id, messages, { sessionId, knowledgeId, model } = {}) {
+    const request = client(authorization)
+    const result = await request('/v1/agents/run', {
+      agentId: id, messages, ...(sessionId ? { sessionId } : {}),
+      knowledgeMode: knowledgeId ? 'selected' : 'off', ...(knowledgeId ? { knowledgeSpaceIds: [knowledgeId] } : {}),
+      ...(model ? { model } : {})
+    })
+    if (typeof result.content !== 'string' || !result.content.trim()) fail('The agent returned no reply.', 503)
+    return { text: result.content.slice(0, 5600), session: isId(result.sessionId) ? result.sessionId : null }
+  }
+
+  async function toggleTool(authorization, id, tool, enabled) {
+    const request = client(authorization)
+    await selectAgent(request, id)
+    if (!isId(tool) || typeof enabled !== 'boolean') fail('Choose a valid tool permission.', 400)
+    const { data } = await request('/v1/agents/' + encodeURIComponent(id) + '/tools')
+    if (!asList(data).some(item => item?.id === tool)) fail('This tool is outside the selected agent.', 403)
+    await request('/v1/agents/tools/' + encodeURIComponent(tool), { isEnabled: enabled }, 'PATCH')
+    return { enabled }
+  }
+
+  async function cancelSchedule(authorization, id, taskId) {
+    const request = client(authorization)
+    await selectAgent(request, id)
+    const existing = activeTasks((await request('/v1/tasks')).data, id).find(item => item.taskId === taskId)
+    if (!existing) fail('This check-in is unavailable.', 404)
+    await request('/v1/tasks/' + taskId + '/cancel', {})
+    return { cancelled: true }
+  }
+
+  async function checkInResult(authorization, id, taskId) {
+    const request = client(authorization)
+    await selectAgent(request, id)
+    const entry = activeTasks((await request('/v1/tasks')).data, id).find(item => item.taskId === taskId)
+    if (!isId(entry?.sessionId)) fail('No check-in results yet.', 404)
+    const { data } = await request('/v1/sessions/' + entry.sessionId)
+    const messages = asList(data?.history ?? data?.messages ?? data?.content)
+    return { task: taskView(entry), messages: messages.slice(-16).flatMap(message =>
+      message?.role === 'assistant' && typeof message.content === 'string' ? [message.content.slice(0, 4800)] : []) }
+  }
+
   async function inspect(authorization, id) {
     const request = client(authorization)
     const agent = await selectAgent(request, id)
@@ -111,6 +153,9 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
       agent,
       tools: tools ? asList(tools.data).filter(item => item?.isEnabled !== false)
         .map(item => nameOf(item.tool?.displayName ?? item.tool?.name, 'Custom tool')) : null,
+      toolLinks: asList(tools?.data).filter(item => isId(item?.id)).map(item => ({
+        id: item.id, name: nameOf(item.tool?.displayName ?? item.tool?.name, 'Custom tool'), enabled: item.isEnabled !== false
+      })),
       knowledge: asList(knowledge?.data).filter(space => space && isId(space.spaceId))
         .map(space => ({ id: space.spaceId, name: nameOf(space.name, 'Knowledge space') })),
       apps: connections ? asList(connections.connections).filter(item => item?.status === 'active')
@@ -143,7 +188,7 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
       agentId: id, messages: [{ role: 'user', content: prompt }],
       knowledgeMode: knowledgeId ? 'selected' : 'off', ...(knowledgeId ? { knowledgeSpaceIds: [knowledgeId] } : {})
     })
-    if (typeof result.content !== 'string' || !result.content.trim()) fail('The agent returned no briefing. Check its activity in Agent Commons.', 503)
+    if (typeof result.content !== 'string' || !result.content.trim()) fail('The agent returned no briefing. Try again shortly.', 503)
     return { agent, text: result.content.slice(0, 4800), session: isId(result.sessionId) ? result.sessionId : null }
   }
 
@@ -157,7 +202,7 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
       const existing = activeTasks((await request('/v1/tasks')).data, id)
         .find(item => item.title === label && item.description?.includes(marketId))
       if (existing) {
-        if (existing.cronExpression !== cron) fail('Manage the existing check-in in Agent Commons before changing its time.', 409)
+        if (existing.cronExpression !== cron) fail('Cancel the current check-in before setting a new time.', 409)
         return taskView(existing)
       }
       const sessions = asList((await request('/v1/sessions/agent/' + encodeURIComponent(id))).data)
@@ -179,5 +224,5 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     })
   }
 
-  return { list, inspect, brief, schedule }
+  return { list, inspect, brief, schedule, cancelSchedule, checkInResult, client, run, selectAgent, toggleTool }
 }

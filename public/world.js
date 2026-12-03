@@ -139,6 +139,7 @@ export function createWorld({ stage, canvas, layer, select }) {
   let visiting = false
   let activity
   let activityTimer
+  const marketJourneys = new Map()
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pins = new Map()
 
@@ -232,6 +233,13 @@ export function createWorld({ stage, canvas, layer, select }) {
       const step = Math.sin(progress * journey.path.length * Math.PI / 15)
       drawingOrder.push({ ...position, step, role: activity.role })
     } else if (activity) drawingOrder.push(activity)
+    for (const [id, trip] of marketJourneys) {
+      if (time >= trip.depart) { marketJourneys.delete(id); continue }
+      const progress = trip.path ? Math.max(0, Math.min(1, (time - trip.start) / 2100)) : 1
+      const position = trip.path ? positionAlong(trip.path, progress) : trip.end
+      drawingOrder.push({ ...position, role: trip.role,
+        step: progress < 1 ? Math.sin(progress * trip.path.length * Math.PI / 15) : 0 })
+    }
 
     for (const item of drawingOrder.sort((a, b) => a.y - b.y)) {
       if (item.role) character(item)
@@ -253,7 +261,7 @@ export function createWorld({ stage, canvas, layer, select }) {
       element.hidden = x < (compact ? 29 : 390) || x > size.width - 26 || y < 28 || y > mapHeight() - 11
       element.classList.toggle('selected', Boolean(place.selected))
     }
-    frame = moving ? requestAnimationFrame(render) : 0
+    frame = moving || marketJourneys.size ? requestAnimationFrame(render) : 0
   }
 
   function repaint() {
@@ -287,7 +295,7 @@ export function createWorld({ stage, canvas, layer, select }) {
   }
 
   function update(view) {
-    if (context !== view.context) stopJourney()
+    if (context !== view.context) { stopJourney(); marketJourneys.clear() }
     context = view.context
     delegated = view.delegated
     const nextHome = view.home ?? buildings.home
@@ -351,6 +359,20 @@ export function createWorld({ stage, canvas, layer, select }) {
     return duration
   }
 
+  function agentActivities(events) {
+    const now = performance.now()
+    const place = key => scene.find(item => item.key === key) ?? buildings[key] ?? buildings.market
+    events.forEach((event, index) => {
+      const from = place(event.from)
+      const to = place(event.to)
+      const [x, y] = gatePoint(to.gate)
+      const start = now + index * 390
+      marketJourneys.set(event.id, { role: event.role, start, depart: start + 3400, end: { x, y },
+        path: motion && !prefersReduced.matches ? routeBetween(from.gate, to.gate) : null })
+    })
+    repaint()
+  }
+
   function zoom(direction) {
     view.zoom = Math.max(.64, Math.min(2.15, view.zoom * (direction > 0 ? 1.16 : .86)))
     repaint()
@@ -398,5 +420,5 @@ export function createWorld({ stage, canvas, layer, select }) {
     repaint()
   }
 
-  return { update, journey: runJourney, center, focus, appearance }
+  return { update, journey: runJourney, agentActivities, center, focus, appearance }
 }

@@ -29,7 +29,10 @@ function fixture() {
       case '/v1/agents':
         return Response.json({ data: [{ agentId: 'my-agent', name: 'Scout', privateConfig: 'secret' }] })
       case '/v1/agents/my-agent/tools':
-        return Response.json({ data: [{ isEnabled: true, tool: { name: 'Web reader' } }, { isEnabled: false, tool: { name: 'Admin' } }] })
+        return Response.json({ data: [{ id: 'assigned-reader', isEnabled: true, tool: { name: 'Web reader' } },
+          { id: 'assigned-admin', isEnabled: false, tool: { name: 'Admin' } }] })
+      case '/v1/agents/tools/assigned-reader':
+        return Response.json({ data: { isEnabled: body.isEnabled } })
       case '/v1/knowledge':
         return Response.json({ data: [{ spaceId: 'research', name: 'Buyer research', providerConfig: 'secret' }] })
       case '/v1/knowledge/research':
@@ -70,8 +73,12 @@ test('workspace keys select real agents and expose only tool, knowledge, connect
   const details = await api.inspect(authorization, 'my-agent')
   assert.deepEqual(details, {
     agent: { id: 'my-agent', name: 'Scout' }, tools: ['Web reader'], apps: ['Google Drive'],
+    toolLinks: [{ id: 'assigned-reader', name: 'Web reader', enabled: true }, { id: 'assigned-admin', name: 'Admin', enabled: false }],
     knowledge: [{ id: 'research', name: 'Buyer research' }], wallet: market.address, tasks: []
   })
+  await assert.rejects(api.toggleTool(authorization, 'my-agent', 'someone-elses-tool', true), /outside the selected agent/)
+  await api.toggleTool(authorization, 'my-agent', 'assigned-reader', false)
+  assert.deepEqual(requests.at(-1), { path: '/v1/agents/tools/assigned-reader', method: 'PATCH', body: { isEnabled: false } })
 })
 
 test('the personal briefing uses public market data and the owner-selected knowledge scope', async () => {

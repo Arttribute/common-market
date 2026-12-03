@@ -16,7 +16,7 @@
     "smoke": "node --env-file-if-exists=.env.market-runtime scripts/smoke.mjs",
     "package:aws": "node scripts/package-aws.mjs",
     "deploy:events": "node scripts/deploy-live.mjs",
-    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account scripts/deploy-aws.mjs",
+    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce scripts/deploy-aws.mjs",
     "deploy:web": "node scripts/deploy-web.mjs"
   },
   "dependencies": {
@@ -26,6 +26,8 @@
     "viem": "^2.58.8"
   },
   "devDependencies": {
+    "@x402/core": "2.25.0",
+    "@x402/evm": "2.25.0",
     "esbuild": "^0.27.0",
     "mongodb-memory-server-core": "^11.4.0"
   }

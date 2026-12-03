@@ -5,7 +5,8 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
 
 export function createCommunityWorkspace(ui, initial) {
   const { node, title, section, card, row, actions, button, badge, field, choice, formDialog, empty,
-    api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit } = ui
+    api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
+    draftOrganizationOffer } = ui
   const state = { id: initial.id, access: initial.access, directory: null, room: null, channel: 'discussion',
     pane: 'overview', posts: [], error: null, loading: false, draft: '', session: null }
   let directoryRequest
@@ -184,6 +185,7 @@ export function createCommunityWorkspace(ui, initial) {
     return [actions(!organization && button('Discussion', () => switchTo('discussion'), state.channel === 'discussion' ? 'primary' : ''),
       button('Partner desk', () => switchTo('partners'), state.channel === 'partners' ? 'primary' : '')),
     section(state.channel === 'partners' ? 'Partner desk' : 'Discussion'),
+    organization && room.viewer.acceptsRules && draftOrganizationOffer && button('Draft offer with my agent', () => draftOrganizationOffer(room, load)),
     state.posts.length ? node('div', { class: 'community-thread' }, state.posts.map(post => node('article', { class: 'community-message' },
       node('header', {}, node('strong', {}, post.name), badge(labels[post.role] || 'Member'),
         node('time', { datetime: post.createdAt }, new Date(post.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),

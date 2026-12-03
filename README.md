@@ -78,3 +78,5 @@ The optional `.env.market-account` supplies the dedicated Commons Identity OAuth
 - **Bloxchain, Tachi and Uniswap** are future integration candidates for governed accounts, Bitcoin-specific procurement and treasury conversion respectively. The first purchase uses Hedera-native escrow and the market's own spending controls. [Bloxchain networks](https://github.com/PracticalParticle/Bloxchain-Protocol/blob/main/official-deployed-addresses.json), [Tachi EVM](https://docs.tachibtc.com/evm/), [Uniswap supported chains](https://developers.uniswap.org/docs/trading/swapping-api/supported-chains)
 
 [Art direction](docs/art.md)
+
+[Agent purchasing and USDC settlement](docs/agent-purchasing.md)

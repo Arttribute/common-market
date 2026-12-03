@@ -16,7 +16,10 @@ const envNames = [
   'ENS_RPC_URL', 'ENS_CHAIN_ID', 'ENS_UNIVERSAL_RESOLVER', 'SUPPLIER_ENS_NAMES',
   'MARKET_EVENTS_HTTP', 'MARKET_EVENTS_WS', 'MARKET_EVENTS_KEY',
   'COMMONS_IDENTITY_ISSUER', 'COMMONS_IDENTITY_CLIENT_ID', 'COMMONS_IDENTITY_CLIENT_SECRET',
-  'COMMONS_ACCOUNT_SECRET', 'COMMON_MARKET_ORIGIN'
+  'COMMONS_ACCOUNT_SECRET', 'COMMON_MARKET_ORIGIN',
+  'COMMON_ROUTER_URL', 'ROUTER_MARKET_SECRET', 'ROUTER_PAY_TO', 'COMPUTE_PAY_TO', 'MARKET_X402_FACILITATOR',
+  'COMMONS_COMPUTE_AGENT_ID', 'COMMONS_COMPUTE_API_KEY', 'COMMONS_COMPUTE_DAILY_LIMIT',
+  'COMMONS_ROUTER_SUPPLIER_AGENT_ID', 'COMMONS_OS_SUPPLIER_AGENT_ID'
 ]
 if (!process.env.MONGODB_URI) throw new Error('Set MONGODB_URI before deploying the API.')
 const variables = Object.fromEntries(envNames.filter(key => process.env[key]).map(key => [key, process.env[key]]))
@@ -80,6 +83,16 @@ try {
   if (!statements.some(statement => statement.Sid === 'CommonMarketPublicViaUrl')) {
     aws(['lambda', 'add-permission', '--function-name', name, '--statement-id', 'CommonMarketPublicViaUrl',
       '--action', 'lambda:InvokeFunction', '--principal', '*', '--invoked-via-function-url'])
+  }
+  if (variables.COMMON_ROUTER_URL && variables.MARKET_OPERATOR_TOKEN) {
+    const schedule = 'common-market-commerce'
+    const rule = aws(['events', 'put-rule', '--name', schedule, '--schedule-expression', 'rate(1 minute)', '--state', 'ENABLED'])
+    const config = aws(['lambda', 'get-function-configuration', '--function-name', name])
+    aws(['lambda', 'add-permission', '--function-name', name, '--statement-id', 'CommonMarketCommerceSchedule',
+      '--action', 'lambda:InvokeFunction', '--principal', 'events.amazonaws.com', '--source-arn', rule.RuleArn], 'ResourceConflictException')
+    const targets = aws(['events', 'put-targets', '--rule', schedule,
+      '--targets', JSON.stringify([{ Id: 'CommerceWorker', Arn: config.FunctionArn, RetryPolicy: { MaximumRetryAttempts: 0, MaximumEventAgeInSeconds: 60 } }])])
+    if (targets.FailedEntryCount) throw new Error('AWS could not schedule the commerce worker.')
   }
   writeFileSync('.market-build/api-url', url.FunctionUrl + '\n')
   console.log(url.FunctionUrl)

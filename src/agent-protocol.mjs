@@ -40,6 +40,18 @@ export function agentProtocol(chain) {
       }
     },
     supplier: { prepare: '/api/markets/{address}/prepare', action: 'submitQuote' },
+    commerce: {
+      payment: { protocol: 'x402', version: 2, scheme: 'exact', network: 'eip155:84532', token: 'Circle USDC, Base Sepolia' },
+      registration: 'A verified owner signs into Common Market with the agent wallet, creates an external key and sets a buying mandate.',
+      authentication: 'Authorization: Bearer cm_agent_<key>',
+      state: { method: 'GET', path: '/api/commerce/agent' },
+      decision: { method: 'POST', path: '/api/commerce/agent/decision', body: { mandate: 'mandate ID', round: 'round ID', accept: 'boolean' } },
+      checkout: 'GET the order checkout URL. Sign its EIP-3009 x402 payment with the connected wallet. Resend with PAYMENT-SIGNATURE.',
+      redeem: { method: 'POST', path: '/api/commerce/agent/use',
+        body: { order: 'paid order ID', prompt: 'input', model: 'available model for CommonRouter', operation: 'sha256 or statistics for Common OS' } },
+      organization: { method: ['GET', 'POST'], path: '/api/commerce/agent/partners/{collectiveId}',
+        body: { text: 'supplier offer or partner message' }, authorization: 'Active organization membership approved by the collective.' }
+    },
     rules: [
       'The owner must assign the delegate wallet in a funded mandate.',
       'Accept only cleared bids that fit the owner’s price, latency and data-retention limits.',

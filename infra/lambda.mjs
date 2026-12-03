@@ -9,6 +9,12 @@ export async function handler(event) {
       .then(async app => { await app.ready(); return app })
       .catch(error => { instance = undefined; throw error })
     const app = await instance
+    if (!event.requestContext && event.source === 'aws.events' && event['detail-type'] === 'Scheduled Event') {
+      const response = await app.inject({ method: 'POST', url: '/api/commerce/tick',
+        headers: { authorization: 'Bearer ' + process.env.MARKET_OPERATOR_TOKEN } })
+      if (response.statusCode !== 200) throw new Error('Market scheduler was rejected.')
+      return response.json()
+    }
     const incoming = event.requestContext.http
     const query = event.rawQueryString ? '?' + event.rawQueryString : ''
     const payload = event.body && (event.isBase64Encoded ? Buffer.from(event.body, 'base64') : event.body)

@@ -6,6 +6,7 @@ import { presenceMessage } from './presence.js'
 import { recommendationMessage } from './recommendations.js'
 import { createLiveConnection } from './live.js'
 import { createCommunityWorkspace } from './communities.js'
+import { createDeskUI } from './agent-desk.js'
 import { areas } from './areas.js'
 import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
@@ -56,6 +57,12 @@ let personalAgent = null
 let linkedAccount = null
 let currentView
 let externalAgent = null
+let serviceProducts = []
+let commerceActivity = []
+const agentDesk = createDeskUI({ api, node, button, field, modal, actions, card, notify, formDialog, select: choice,
+  currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess,
+  connectExternal: connectExternalCommerce,
+  onMotion: move => world.journey(move), close: () => dialog.close(), onConnect: () => personalAgent ? connectPersonalAgent() : personalAgentSetup() })
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
 let community = { key: null, items: [], loading: false }
 const localTransactions = new Set()
@@ -67,6 +74,7 @@ const liveConnection = createLiveConnection({
   },
   onEvent(room, type) {
     if (room === 'neighborhood' && type === 'land') queueSync('land')
+    if (room === 'commerce' && type === 'agent') queueSync('commerce')
     if (same(room, state.selected) && ['market', 'chain'].includes(type)) queueSync(type)
     if (type === 'community' && !state.escrow && state.tab === 'collectives' && room === 'c-' + communityWorkspace.state.id) {
       void communityWorkspace.load()
@@ -243,6 +251,7 @@ const world = createWorld({
       if (place.tab === 'neighbor') { showNeighbor(place.person); return }
       if (place.tab === 'inviter-preview') { meetInviter(); return }
       if (place.tab === 'community') { await communityWorkspace.open(place.communityId); return }
+      if (place.service) { await selectTab('market'); return }
       if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
       else await selectTab(place.tab)
       if (place.tab === 'market' && place.key.startsWith('0x')) {
@@ -254,7 +263,7 @@ const world = createWorld({
 })
 
 const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, actions, button, badge, field, choice,
-  formDialog, empty, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow,
+  formDialog, empty, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow, draftOrganizationOffer,
   async enableSupplier(market, wallet) {
     await selectMarket(market)
     if (!same(state.wallet, state.market?.coordinator)) throw new Error('Connect the escrow coordinator wallet.')
@@ -516,10 +525,6 @@ function commonsLink(label, path) {
   return node('a', { class: 'button', href: commonsSite + path, target: '_blank', rel: 'noopener noreferrer' }, label)
 }
 
-function agentPage(id, options) {
-  return '/studio/agents/' + encodeURIComponent(id) + (options ? '?' + new URLSearchParams(options) : '')
-}
-
 function choosePersonalAgent(token, agents) {
   if (!agents.length) throw new Error('Create an agent in Agent Commons and return to choose it.')
   formDialog('Choose your agent', [
@@ -531,7 +536,7 @@ function choosePersonalAgent(token, agents) {
     if (!token && linkedAccount) linkedAccount.agent = agentId
     personalAgent = { token, catalog: agents, ...details }
     render()
-    personalAgentSetup()
+    await personalAgentSetup()
     return { keepOpen: true }
   })
 }
@@ -594,15 +599,29 @@ function configureExternalAgent() {
   })
 }
 
+async function connectExternalCommerce() {
+  if (!state.session) await signInToMarket()
+  if (!state.session) return
+  formDialog('Connect an external agent', [
+    node('p', {}, 'This key can read its offers, decide within your mandate and access paid orders. The agent pays from wallet ' + short(state.session) + '.'),
+    field('Agent name', 'name', { maxlength: 50, minlength: 2, required: true, value: externalAgent?.name || '' })
+  ], 'Create connection key', async data => {
+    const result = await api('/commerce/external', { body: { name: data.get('name') } })
+    modal('External agent connection', node('div', { class: 'form' }, node('p', {}, 'Copy this key for your agent. It expires after 24 hours.'),
+      node('code', { class: 'desk-key' }, result.token), actions(
+        button('Copy key', async () => { await navigator.clipboard.writeText(result.token); notify('Key copied.') }),
+        node('a', { class: 'button', href: '/api/agent-protocol', target: '_blank', rel: 'noopener noreferrer' }, 'Agent protocol'),
+        button('Return to buying', () => agentDesk.open('buying')))))
+    return { keepOpen: true }
+  })
+}
+
 function personalAgentSetup() {
   if (!personalAgent) {
     modal('Your personal agent', node('div', { class: 'form' },
-      node('p', {}, 'Your agent researches collectives and reviews bids. You set what it can access and what it can approve.'),
-      actions(button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, 'primary'),
-        commonsLink('Create an agent', '/studio/agents/create')),
+      node('p', {}, 'Your agent compares offers, joins buying groups and can pay within the limits you set.'),
+      actions(button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, 'primary')),
       state.config.commonsSignIn && button('Use a project key', connectWithProjectKey, 'source-link'),
-      card('Tools and knowledge', 'Connect apps such as Google Drive, then choose which tools and knowledge spaces your agent can access.',
-        actions(commonsLink('Connected apps', '/studio/customize/apps'), commonsLink('Knowledge spaces', '/knowledge'))),
       card('Bring your own agent', externalAgent ? externalAgent.name + ' · ' + short(externalAgent.wallet)
         : 'Use any agent that can call the market API and sign with an EVM wallet.',
         actions(button('External agent setup', configureExternalAgent))),
@@ -610,29 +629,75 @@ function personalAgentSetup() {
     ))
     return
   }
-  const { agent, tools, apps, knowledge, wallet, tasks, token, catalog } = personalAgent
-  modal(agent.name, node('div', { class: 'form' },
-    actions(button('Ask for a briefing', () => requestBrief(), 'primary'), button('Schedule check-in', scheduleCheckIn)),
+  return agentDesk.open('chat')
+}
+
+function personalAgentAccess(id, options) {
+  const { tools, toolLinks, apps, knowledge, wallet, tasks, token, catalog } = personalAgent
+  return node('div', { class: 'form' },
+    actions(state.market && button('Schedule check-in', scheduleCheckIn), state.market && button('Brief me on this collective', () => requestBrief())),
     card('Tools and connected apps',
-      tools === null ? 'Check tool access in Agent Commons.' : tools.length + ' enabled agent tools'
+      tools === null ? 'Tool access is unavailable.' : tools.length + ' enabled agent tools'
         + (apps?.length ? ' · Your connected apps ' + [...new Set(apps)].join(', ') : ''),
-      actions(commonsLink('Manage agent tools', agentPage(agent.id, { section: 'tools' })),
-        commonsLink('Connect Google Drive or other apps', '/studio/customize/apps'))),
-    card('Knowledge and spending', 'Choose a knowledge space for each briefing. For buying, set wallet permissions on your funded mandate.',
-      actions(commonsLink('Knowledge permissions', '/knowledge'), commonsLink('Agent wallet', agentPage(agent.id, { section: 'wallet' })))),
+      toolLinks?.length ? node('div', { class: 'form' }, toolLinks.map(tool => node('div', { class: 'desk-line' },
+        node('span', {}, tool.name), button(tool.enabled ? 'Disable' : 'Enable', async () => {
+          await api('/agents/' + id + '/desk/tools/' + tool.id, { ...options, body: { enabled: !tool.enabled } })
+          await refreshAgentAccess()
+        })))) : tools?.length ? node('p', {}, tools.join(' · ')) : null),
+    card('Knowledge and spending', 'Choose a knowledge space for this chat. Set spending permissions in Buying.',
+      actions(knowledge.length > 0 && button('Choose chat knowledge', async () => {
+        const { knowledge: selected } = await api('/agents/' + id + '/desk', options)
+        formDialog('Chat knowledge', [choice('Knowledge space', 'space', [['', 'No knowledge space'],
+          ...knowledge.map(space => [space.id, space.name])], selected ?? '')], 'Save knowledge access', async data => {
+          await api('/agents/' + id + '/desk/settings', { ...options, body: { knowledge: data.get('space') } })
+          await agentDesk.open('access')
+          return { keepOpen: true }
+        })
+      }))),
     wallet && node('small', {}, state.config.chain.name + ' delegate wallet ' + short(wallet)),
     card('Scheduled check-ins', tasks.length ? null : 'Schedule a recurring review of the selected collective.',
       node('div', { class: 'form' }, tasks.map(item => node('div', {}, node('strong', {}, item.title),
         item.nextRunAt && node('p', {}, 'Next run ' + new Date(item.nextRunAt).toLocaleString()),
-        item.session && commonsLink('Open check-in results', agentPage(agent.id, { session: item.session }))
-      )), commonsLink('Manage schedules', agentPage(agent.id, { section: 'tasks' })))),
+        actions(item.session && button('Read check-in', async () => {
+          const result = await api('/agents/' + id + '/check-ins/' + item.id, options)
+          modal(item.title, node('div', { class: 'form' }, result.messages.length
+            ? result.messages.map(text => node('p', { class: 'desk-result' }, text)) : empty('No completed briefing yet.'),
+          actions(button('Return to access', () => agentDesk.open('access')))))
+        }), button('Cancel', async () => {
+          await api('/agents/' + id + '/check-ins/' + item.id + '/cancel', { ...options, body: {} })
+          await refreshAgentAccess()
+        }))
+      )))),
     actions(button('External agent setup', configureExternalAgent), catalog.length > 1 && button('Switch agent', () => choosePersonalAgent(token, catalog)),
-      button('Refresh access', async () => {
-        personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
-        render()
-        personalAgentSetup()
-      }), button('Disconnect', disconnectPersonalAgent))
-  ))
+      button('Refresh access', refreshAgentAccess), button('Disconnect', disconnectPersonalAgent))
+  )
+}
+
+function draftOrganizationOffer(room, refreshRoom) {
+  if (!personalAgent) return personalAgentSetup()
+  const { agent, token } = personalAgent
+  const path = '/communities/' + encodeURIComponent(room.id)
+  formDialog('Draft an offer with ' + agent.name, [
+    node('label', {}, 'Service and terms you can offer', node('textarea', { name: 'brief', rows: 4, required: true, maxlength: 750 }))
+  ], 'Ask my agent', async data => {
+    const result = await api(path + '/agent-offer', { token, body: { agentId: agent.id, brief: data.get('brief') } })
+    formDialog('Review the supplier offer', [
+      node('label', {}, 'Offer for the partner desk', node('textarea', { name: 'text', rows: 7, required: true, maxlength: 1500 }, result.text.slice(0, 1500)))
+    ], 'Post offer', async submitted => {
+      await api(path + '/conversations/partners', { body: { text: submitted.get('text') } })
+      await refreshRoom()
+      world.journey({ from: 'market', to: 'forum', role: 'supplier' })
+      notify('Offer posted to the partner desk.')
+    })
+    return { keepOpen: true }
+  })
+}
+
+async function refreshAgentAccess() {
+  const { token, catalog, agent } = personalAgent
+  personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
+  render()
+  await agentDesk.open('access')
 }
 
 async function disconnectPersonalAgent() {
@@ -653,7 +718,7 @@ function requestBrief(offer) {
       : 'Get a briefing on ' + market.title + ' and one practical next step.'),
     knowledge.length > 0 && choice('Knowledge for this briefing', 'knowledge',
       [['', 'No Knowledge Space'], ...knowledge.map(space => [space.id, space.name])], ''),
-    node('small', {}, 'This runs in Agent Commons with the tool permissions you configured there.')
+    node('small', {}, 'Your agent can use the knowledge you select for this briefing.')
   ], offer ? 'Review bid' : 'Run briefing', async data => {
     const result = await api('/markets/' + market.address + '/agent-brief', {
       token, body: { agentId: agent.id, knowledgeId: data.get('knowledge') || undefined, quote: offer?.id }
@@ -663,7 +728,7 @@ function requestBrief(offer) {
     render()
     modal(agent.name + '’s briefing', node('div', { class: 'form' },
       node('p', { class: 'agent-brief' }, result.text),
-      result.session && commonsLink('Open the Agent Commons session', agentPage(agent.id, { session: result.session }))
+      actions(button('Return to agent chat', () => agentDesk.open('chat')))
     ))
     return { keepOpen: true }
   })
@@ -674,7 +739,7 @@ function scheduleCheckIn() {
   const { agent, token, catalog } = personalAgent
   const market = state.market
   formDialog('Schedule a market check-in', [
-    node('p', {}, agent.name + ' will review the public market for ' + market.title + ' and save a briefing in Agent Commons.'),
+    node('p', {}, agent.name + ' will review ' + market.title + ' and save a briefing in your agent desk.'),
     choice('Repeat', 'cadence', [['daily', 'Daily'], ['weekdays', 'Weekdays'], ['monday', 'Every Monday']], 'daily'),
     field('Time (UTC)', 'time', { type: 'time', value: '06:00', required: true }),
     node('small', {}, 'Give your agent a web-reading tool so it can check live terms. This schedule grants no wallet authority.')
@@ -683,8 +748,8 @@ function scheduleCheckIn() {
       token, body: { agentId: agent.id, cadence: data.get('cadence'), time: data.get('time') }
     })
     personalAgent = { token, catalog, ...await api('/personal-agents/' + encodeURIComponent(agent.id), { token }) }
-    personalAgentSetup()
-    notify('Check-in scheduled in Agent Commons.')
+    await agentDesk.open('access')
+    notify('Check-in scheduled.')
     return { keepOpen: true }
   })
 }
@@ -1158,6 +1223,14 @@ async function loadHistory(animate = false) {
 }
 
 const pendingSync = new Set()
+async function loadCommerceActivity(animate = false) {
+  const next = await api('/commerce/activity')
+  const known = new Set(commerceActivity.map(event => event.id))
+  const fresh = next.filter(event => !known.has(event.id))
+  commerceActivity = next
+  if (state.tab === 'forum' && fresh.length) render()
+  if (animate && fresh.length) world.agentActivities(fresh.slice(-4))
+}
 let syncTimer
 let syncing = false
 
@@ -1174,6 +1247,7 @@ async function applySync() {
   const reconnect = pendingSync.has('reconnect')
   const reloadLand = reconnect || pendingSync.has('land')
   const reloadMarket = reconnect || pendingSync.has('market') || pendingSync.has('chain')
+  const reloadCommerce = reconnect || pendingSync.has('commerce')
   pendingSync.clear()
   await Promise.allSettled([
     reloadLand && loadLand().then(changed => {
@@ -1181,7 +1255,8 @@ async function applySync() {
       void communityWorkspace.loadDirectory().catch(() => {})
       if (state.tab === 'discover') void loadPeople(true)
     }),
-    reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true))
+    reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true)),
+    reloadCommerce && loadCommerceActivity(true)
   ])
   syncing = false
   if (pendingSync.size) syncTimer = setTimeout(applySync, 180)
@@ -1512,8 +1587,8 @@ function home(map) {
       node('div', {}, node('span', { class: 'eyebrow' }, 'Personal agent'),
         node('strong', {}, personalAgent?.agent.name ?? externalAgent?.name ?? 'Set up your agent'),
         node('p', {}, delegate ? 'Delegate wallet ' + short(delegate) : 'You decide what it can access and approve.'))),
-    actions(button(personalAgent ? 'Tools & access' : 'Set up my agent', personalAgentSetup),
-      personalAgent && button('Ask my agent', () => requestBrief())),
+    actions(button(personalAgent ? 'Open agent desk' : 'Set up my agent', personalAgentSetup, 'primary'),
+      (personalAgent || linkedAccount?.verified) && button('Buying & approvals', () => agentDesk.open('buying'))),
     account && metrics([['Current escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
@@ -1987,10 +2062,12 @@ function storefronts(market) {
 function marketView() {
   const market = state.market
   const round = market?.round
-  if (!round) return [title('Market', 'Supplier offers are attached to funded rounds.'), empty('No active supplier catalog yet.')]
+  const stores = agentDesk.marketCards(serviceProducts)
+  if (!round) return [title('Market'), ...stores, !stores.length && empty('No active suppliers yet.')]
   const offers = [...round.offers].sort((a, b) => a.price - b.price)
   return [
     title('Market', market.title),
+    ...stores,
     button('Browse supplier catalog', () => { catalog.hidden = false; renderCatalog(); $('#catalog-search').focus() }, 'primary wide'),
     section('Submitted bids', count(offers.length)),
     round.phase === 2 && !closed(round) && market.account?.supplier && button('Publish a bid', quoteForm, 'wide'),
@@ -2116,6 +2193,9 @@ function forum() {
   const replayable = [...logs].slice(0, 6).reverse()
   return [
     title('Forum', 'Agent decisions and signed actions from the selected collective.'),
+    commerceActivity.length > 0 && section('Collective purchases'),
+    commerceActivity.length > 0 && node('div', { class: 'feed' }, commerceActivity.slice(-7).reverse()
+      .map(item => row(item.title, item.text, '↗', () => world.journey(item)))),
     state.config?.agents === 'commons' && state.config.operatorEnabled && state.market?.round?.phase === 2
       && button('Request bargaining review', reviewBids, 'primary wide'),
     section('Agent sessions', tasks.length ? count(tasks.length) : null),
@@ -2144,12 +2224,13 @@ function render() {
     wallet: state.wallet, homeLabel: appearance.name, land: state.land,
     invitePreview: state.invitePreview, invitePlot: state.invitePlot, seed: state.wallet?.toLowerCase() || guestSeed,
     district: state.district, communities: communityWorkspace.state.directory?.public,
-    partners: communityWorkspace.state.directory?.partners, communityId: communityWorkspace.state.id,
+    partners: communityWorkspace.state.directory?.partners, communityId: communityWorkspace.state.id, serviceProducts,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
     recommendations: collectivePicks(),
     ...neighborhoodPreferences()
   })
   currentView = map
+  if (personalAgent && map.home) map.delegated = true
   const drafting = document.activeElement?.id === 'community-draft'
     ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null
   panel.replaceChildren(...views[state.tab](map).flat().filter(Boolean))
@@ -2196,6 +2277,10 @@ void (async () => {
     } else state.session = session.wallet
     communityWorkspace.sessionChanged(state.session)
     await refresh()
+    void Promise.all([agentDesk.products(), loadCommerceActivity()]).then(([products]) => {
+      serviceProducts = products
+      render()
+    }).catch(() => {})
     void restoreCommonsAgent().catch(() => notify('Agent Commons could not restore the linked agent.', true))
   } catch (error) {
     $('#network span').textContent = 'Connection interrupted'
@@ -2211,6 +2296,9 @@ setInterval(() => {
   }).catch(() => { /* Keep the last known market view. */ })
 }, 45000)
 setInterval(() => void checkChainActivity(), 9000)
+setInterval(() => {
+  if (!document.hidden && state.config && !state.live) void loadCommerceActivity(true).catch(() => {})
+}, 18000)
 setInterval(() => {
   if (!document.hidden && state.tab === 'collectives' && !state.escrow && communityWorkspace.state.id && !dialog.open) void communityWorkspace.load()
 }, 4000)

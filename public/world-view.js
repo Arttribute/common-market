@@ -22,7 +22,7 @@ function flag(key) {
 
 export function projectWorld({ entries, selected, market, wallet, homeLabel, affiliations = [], follows = [],
   interests = [], peopleFollowed = [], land = {}, previewPlot, invitePreview, invitePlot, seed = '', recommendations = [],
-  district, communities, partners = [], communityId }) {
+  district, communities, partners = [], communityId, serviceProducts = [] }) {
   const current = address(selected)
   const viewer = address(wallet)
   const selectedMarket = current && address(market?.address) === current ? market : null
@@ -108,7 +108,15 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     label: room.title, kind: index % 2 ? 'tilehouse' : 'tower', status: 'Collective hall', sign: 'glass',
     selected: communityId === room.id || (current && current === address(room.market)), color: flag(room.id)
   }))
-  const partnerSites = [...storefrontPlots, ...supplierPlots].filter(plot => areaForPlot(plot) === focus.id)
+  const commerceSites = { inference: supplierPlots[2], compute: supplierPlots[3] }
+  const services = serviceProducts.flatMap(product => {
+    const plot = commerceSites[product.id]
+    return plot && areaForPlot(plot) === focus.id ? [{ ...plot, key: product.id, label: product.name,
+      tab: 'market', status: product.unit, service: product.id, kind: product.id === 'compute' ? 'tilehouse' : 'glasshouse',
+      sign: 'glass', color: flag(product.id) }] : []
+  })
+  const partnerSites = [...storefrontPlots, ...supplierPlots].filter(plot => areaForPlot(plot) === focus.id
+    && !services.some(service => service.gate === plot.gate))
   const shops = partners.filter(partner => partner.area === focus.id).slice(0, partnerSites.length).map((partner, index) => ({
     ...partnerSites[index], key: 'partner/' + partner.id, label: partner.name, status: 'Collective partner',
     tab: 'community', communityId: partner.community, kind: partnerSites[index].kind || 'glasshouse', sign: 'glass'
@@ -124,7 +132,7 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
       { ...buildings.vault, key: 'vault', tab: 'collectives' },
       { ...buildings.forum, key: 'forum', tab: 'forum' },
       { ...buildings.market, key: 'market', tab: 'market' },
-      ...halls, ...shops, ...residentLots,
+      ...halls, ...services, ...shops, ...residentLots,
       ...(homePreview ? [homePreview] : []),
       ...(previewHost ? [{ ...previewHost, key: 'inviter-preview', tab: 'inviter-preview', inviter: true,
         label: invitePreview.label || 'Your inviter', status: 'Invited you · Home preview' }] : [])

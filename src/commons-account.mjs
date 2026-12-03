@@ -106,13 +106,21 @@ export function createCommonsAccount({ env, store, group, fail, fetcher = fetch 
   }
 
   async function authorization(request) {
-    let source = await current(request)
+    const source = await current(request)
     if (!source) fail('Connect your Agent Commons account.', 401)
+    return authorizationFor(source.record._id)
+  }
+
+  async function authorizationFor(id) {
+    async function load() {
+      const record = await store.commonsLinks.findOne({ _id: id, group, kind: 'account', expires: { $gt: new Date() } }).lean()
+      if (!record) fail('Reconnect your Agent Commons account.', 401)
+      return { record, account: unseal(record.payload) }
+    }
+    let source = await load()
     if (source.account.tokenExpires > Date.now() + 60000) return 'Bearer ' + source.account.token
-    const id = source.record._id
     return withMarketLock(store, 'commons-account:' + id, 'This account is refreshing. Try again shortly.', async () => {
-      source = await current(request)
-      if (!source) fail('Reconnect your Agent Commons account.', 401)
+      source = await load()
       if (source.account.tokenExpires > Date.now() + 60000) return 'Bearer ' + source.account.token
       if (!source.account.refresh) fail('Reconnect your Agent Commons account.', 401)
       const next = await exchange({ grant_type: 'refresh_token', refresh_token: source.account.refresh })
@@ -121,6 +129,12 @@ export function createCommonsAccount({ env, store, group, fail, fetcher = fetch 
         tokenExpires: Date.now() + Number(next.expires_in) * 1000 }) } })
       return 'Bearer ' + next.access_token
     })
+  }
+
+  async function delegate(request) {
+    const source = await current(request)
+    if (!source?.account.verified) fail('Connect a verified Agent Commons account.', 401)
+    return { id: source.account.id, name: source.account.name, agent: source.record.agent, link: source.record._id }
   }
 
   async function select(request, agent) {
@@ -135,5 +149,5 @@ export function createCommonsAccount({ env, store, group, fail, fetcher = fetch 
     return cookie(sessionCookie, '', 0)
   }
 
-  return { configured, start, finish, profile, authorization, select, disconnect }
+  return { configured, start, finish, profile, authorization, authorizationFor, delegate, select, disconnect }
 }

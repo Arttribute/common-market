@@ -331,3 +331,18 @@ dialog header { position: sticky; top: 0; background: var(--paper); border-botto
 
 :root[data-theme=dark] .stage { background: #1d3626; }
 dialog:has(.asset-tabs) { max-height: min(92dvh, 815px); }
+
+.desk { display: grid; gap: 15px; min-width: 0; }
+.desk-tabs { display: flex; gap: 6px; padding: 5px; border: 1px solid var(--line); background: var(--tile); border-radius: 14px; }
+.desk-tabs .button { flex: 1; min-width: 0; border-color: transparent; background: transparent; }
+.desk-tabs .button[aria-pressed="true"] { border-color: var(--accent-edge); background: var(--card); color: var(--ink); }
+.desk-thread { display: flex; flex-direction: column; align-items: stretch; gap: 10px; max-height: 45dvh; min-height: 100px; overflow: auto; }
+.desk-message { max-width: 94%; width: fit-content; padding: 10px 13px; border: 1px solid var(--line); border-radius: 13px; background: var(--card); overflow-wrap: anywhere; }
+.desk-message.user { align-self: end; border-color: var(--accent-edge); background: var(--accent-surface); }
+.desk-message strong { display: block; margin-bottom: 4px; font-size: 12px; color: var(--muted); }
+.desk-message p, .desk-result { white-space: pre-wrap; overflow-wrap: anywhere; }
+.desk-message button { margin-top: 8px; }
+.desk-composer textarea { min-height: 70px; }
+.desk-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.desk-line small { display: block; }
+.desk-key, .desk-wallets code { display: block; overflow-wrap: anywhere; }

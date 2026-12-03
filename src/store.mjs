@@ -147,6 +147,49 @@ conversationSchema.index({ communityId: 1, channel: 1, _id: -1 })
 conversationSchema.index({ communityId: 1, wallet: 1, _id: -1 })
 conversationSchema.index({ communityId: 1, wallet: 1, bucket: 1 }, { unique: true })
 
+const commerceMandateSchema = new Schema({
+  _id: String, group: String, owner: String, product: String, agent: String, name: String, link: String,
+  walletId: String, payer: String, grant: String, runtime: String, quantity: Number, ceiling: Number,
+  instruction: String, automatic: Boolean, status: String, round: String, expires: Date, createdAt: Date,
+  external: Boolean, externalDecision: Boolean
+}, { versionKey: false, collection: 'commerce_mandates' })
+commerceMandateSchema.index({ group: 1, product: 1, status: 1, expires: 1, createdAt: 1 })
+commerceMandateSchema.index({ group: 1, owner: 1, product: 1 }, { unique: true, partialFilterExpression: { status: 'open' } })
+
+const commerceRoundSchema = new Schema({
+  _id: String, group: String, product: String, step: String, members: [String], quantity: Number,
+  price: Number, initialPrice: Number, counter: Number, cursor: Number,
+  decisions: [Schema.Types.Mixed], events: [Schema.Types.Mixed], finished: Date, createdAt: Date, updatedAt: Date
+}, { versionKey: false, collection: 'commerce_rounds' })
+commerceRoundSchema.index({ group: 1, updatedAt: -1 })
+
+const commerceOrderSchema = new Schema({
+  _id: String, group: String, owner: String, product: String, mandate: String, round: String,
+  quantity: Number, price: Number, amount: Number, payTo: String, payer: String, state: String,
+  expires: Date, paidAt: Date, transaction: String, authorizationId: String, paymentNonce: String, paymentBlock: String,
+  delivery: String, redeemed: Number, result: Schema.Types.Mixed, createdAt: Date, external: Boolean,
+  queuedWork: Schema.Types.Mixed
+}, { versionKey: false, collection: 'commerce_orders' })
+commerceOrderSchema.index({ group: 1, owner: 1, createdAt: -1 })
+commerceOrderSchema.index({ mandate: 1 }, { unique: true })
+commerceOrderSchema.index({ authorizationId: 1 }, { unique: true, sparse: true })
+commerceOrderSchema.index({ group: 1, 'queuedWork.state': 1, createdAt: 1 })
+
+const agentDeskSchema = new Schema({
+  _id: String, group: String, owner: String, agent: String, session: String,
+  preferredKnowledge: String, messages: [Schema.Types.Mixed]
+}, { versionKey: false, collection: 'agent_desks' })
+
+const externalPermitSchema = new Schema({
+  _id: String, group: String, owner: String, name: String, wallet: String,
+  expires: { type: Date, expires: 0 }
+}, { versionKey: false, collection: 'commerce_external_permits' })
+externalPermitSchema.index({ group: 1, owner: 1 }, { unique: true })
+
+const commerceBudgetSchema = new Schema({
+  _id: String, uses: Number, expires: { type: Date, expires: 0 }
+}, { versionKey: false, collection: 'commerce_budgets' })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -172,14 +215,22 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const memberships = connection.model('CommunityMembership', membershipSchema)
     const communityInvites = connection.model('CommunityInvite', communityInviteSchema)
     const messages = connection.model('CommunityMessage', conversationSchema)
+    const commerceMandates = connection.model('CommerceMandate', commerceMandateSchema)
+    const commerceRounds = connection.model('CommerceRound', commerceRoundSchema)
+    const commerceOrders = connection.model('CommerceOrder', commerceOrderSchema)
+    const agentDesks = connection.model('AgentDesk', agentDeskSchema)
+    const externalPermits = connection.model('ExternalAgentPermit', externalPermitSchema)
+    const commerceBudgets = connection.model('CommerceBudget', commerceBudgetSchema)
     await Promise.all([
       markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
       presences.init(), homes.init(), recommendations.init(), transactions.init(), sessions.init(), commonsLinks.init(),
-      communities.init(), memberships.init(), communityInvites.init(), messages.init()
+      communities.init(), memberships.init(), communityInvites.init(), messages.init(),
+      commerceMandates.init(), commerceRounds.init(), commerceOrders.init(), agentDesks.init(), externalPermits.init(), commerceBudgets.init()
     ])
     return {
       markets, reports, signerLocks, usage, profiles, presences, homes, recommendations, transactions,
       sessions, commonsLinks, communities, memberships, communityInvites, messages,
+      commerceMandates, commerceRounds, commerceOrders, agentDesks, externalPermits, commerceBudgets,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }
