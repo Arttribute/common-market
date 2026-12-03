@@ -84,7 +84,7 @@ const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, act
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
   onAutomation: (id, suggestion) => linkedAccount?.verified ? backgroundAgentCard(id, suggestion) : button('Connect your account', connectPersonalAgent),
   onSetup: agentSetupView, signWallet: signInToMarket,
-  host: $('#agent-desk-panel'), toggles: [$('#agent-launcher'), $('#agent-header')],
+  host: $('#agent-desk-panel'), toggles: [$('#agent-launcher')],
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
   onPresence: (agent, location) => world.agentPresence(agent, location),
   onStep: step => world.agentStep(step), onLayout: deskLayout, onReference: openDeskReference,
@@ -1517,7 +1517,6 @@ function stateConfigExplorer(hash) {
 
 function setAgentAlert(on) {
   $('#agent-launcher').classList.toggle('has-update', on)
-  $('#agent-header').classList.toggle('has-update', on)
 }
 
 function offerAlertsView(id, options, runTask) {
@@ -1733,10 +1732,6 @@ function applyTheme() {
   const dark = appearance.theme === 'dark' || (appearance.theme === 'system' && systemTheme.matches)
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
   document.documentElement.dataset.accent = appearance.accent
-  const control = $('#theme')
-  control.replaceChildren(icon(dark ? 'sun' : 'moon', { size: 17 }))
-  control.dataset.tooltip = dark ? 'Use day theme' : 'Use night theme'
-  control.setAttribute('aria-label', control.dataset.tooltip)
   document.querySelector('meta[name="theme-color"]').content = landscapes[dark ? 'night' : 'day'].grass
   world.appearance({ dark, animate: appearance.animate, ...assetDesigns })
   render()
@@ -1909,10 +1904,10 @@ function customizeAppearance() {
   })
 }
 
-$('#theme').addEventListener('click', () => {
+function toggleTheme() {
   appearance.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
   saveAppearance()
-})
+}
 systemTheme.addEventListener('change', applyTheme)
 applyTheme()
 
@@ -3175,29 +3170,28 @@ function syncTabs() {
 function renderWallet() {
   const wallet = $('#wallet')
   if (state.wallet) {
-    wallet.className = 'btn btn-outline btn-sm wallet-button'
+    wallet.className = 'wallet-button'
     wallet.replaceChildren(node('span', { class: 'wallet-dot' }), node('span', { class: 'wallet-label' }, short(state.wallet)), icon('chevron-down', { size: 14 }))
     wallet.setAttribute('aria-haspopup', 'menu')
     wallet.setAttribute('aria-label', 'Wallet ' + short(state.wallet))
   } else {
-    wallet.className = 'btn btn-primary btn-sm wallet-button'
+    wallet.className = 'wallet-button is-connect'
     wallet.replaceChildren(icon('wallet', { size: 15 }), node('span', { class: 'wallet-label' }, 'Connect', node('span', { class: 'wallet-label-rest' }, ' wallet')))
     wallet.removeAttribute('aria-haspopup')
     wallet.setAttribute('aria-label', 'Connect wallet')
   }
 }
 
+// The launcher always shows the personal avatar, as the agent button does in Agent Commons.
 function renderLauncher() {
-  const idle = $('#agent-launcher .launcher-idle')
-  const design = personalAgent ? JSON.stringify(assetDesigns.avatars.personal ?? 'default') + document.documentElement.dataset.theme : null
+  const launcher = $('#agent-launcher')
+  const label = personalAgent ? 'Chat with ' + personalAgent.agent.name : 'Set up your agent'
+  launcher.setAttribute('aria-label', label)
+  launcher.dataset.tooltip = label
+  const design = JSON.stringify(assetDesigns.avatars.personal ?? 'default') + document.documentElement.dataset.theme
   if (design === launcherDesign) return
   launcherDesign = design
-  idle.replaceChildren(personalAgent ? avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')) : icon('bot', { size: 24 }))
-  const label = personalAgent ? 'Chat with ' + personalAgent.agent.name : 'Set up your agent'
-  for (const toggle of [$('#agent-launcher'), $('#agent-header')]) {
-    toggle.setAttribute('aria-label', label)
-    toggle.dataset.tooltip = label
-  }
+  $('#agent-launcher .launcher-avatar').replaceChildren(avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')))
 }
 
 function activityKey() {
@@ -3290,14 +3284,13 @@ $('#settings').addEventListener('click', event => showMenu(event.currentTarget, 
   { label: 'Asset workshop', icon: 'paintbrush', onSelect: () => openWorkshop() },
   { label: 'World map', icon: 'map', onSelect: switchDistrict },
   { label: document.documentElement.dataset.theme === 'dark' ? 'Day theme' : 'Night theme', icon: document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon',
-    onSelect: () => $('#theme').click() },
+    onSelect: toggleTheme },
   'separator',
   { label: 'Refresh market', icon: 'refresh-cw', onSelect: async () => { await refresh(); notify('Market refreshed.') } },
   { label: 'Agent protocol', icon: 'file-code', onSelect: () => { window.open('/api/agent-protocol', '_blank', 'noopener') } }
 ], { label: 'Settings', onError: error => notify(error.message, true) }))
 $('#activity').addEventListener('click', openActivity)
 $('#agent-launcher').addEventListener('click', toggleAgent)
-$('#agent-header').addEventListener('click', toggleAgent)
 $('#dialog-close').addEventListener('click', () => dialog.close())
 $('#catalog-close').addEventListener('click', () => { catalog.hidden = true })
 $('#catalog-search').addEventListener('input', renderCatalog)
