@@ -46,6 +46,7 @@ function taskView(item) {
 }
 
 const taskPrefix = 'Common Market check-in'
+const marketMemoryTag = 'common-market-preference'
 
 export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
   const base = new URL(env.AGENT_COMMONS_URL || 'https://api.agentcommons.io')
@@ -270,18 +271,44 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
     }
   }
 
-  async function marketMemories(authorization, id) {
-    const result = await client(authorization)('/v1/memory/agents/' + encodeURIComponent(id) + '?limit=80')
-    return asList(result.data).filter(item => item.tags?.includes('common-market-preference') && typeof item.content === 'string')
+  function isMarketMemory(item, agent) {
+    return item?.agentId === agent && item.isActive !== false && isId(item.memoryId)
+      && item.tags?.includes(marketMemoryTag) && typeof item.content === 'string'
+  }
+
+  async function readMarketMemory(request, agent, memoryId) {
+    if (!isId(memoryId)) return null
+    try {
+      const { data } = await request('/v1/memory/' + encodeURIComponent(memoryId))
+      return isMarketMemory(data, agent) ? data : null
+    } catch (error) {
+      if (error.statusCode !== 404) throw error
+      return null
+    }
+  }
+
+  async function marketMemories(authorization, id, references = []) {
+    const request = client(authorization)
+    const { data } = await request('/v1/memory/agents/' + encodeURIComponent(id) + '?type=semantic&limit=' + (references.length ? 80 : 200))
+    const listed = new Map(asList(data).filter(item => isMarketMemory(item, id)).map(item => [item.memoryId, item]))
+    const missing = [...new Set(references)].filter(memoryId => !listed.has(memoryId)).slice(0, 12)
+    const retrieved = await Promise.all(missing.map(memoryId => readMarketMemory(request, id, memoryId)))
+    return [...listed.values(), ...retrieved.filter(Boolean)]
       .sort((left, right) => String(right.updatedAt ?? right.createdAt ?? '').localeCompare(String(left.updatedAt ?? left.createdAt ?? '')))
       .slice(0, 12).map(({ memoryId, content }) => ({ id: memoryId, content: content.slice(0, 320) }))
   }
 
   async function addMarketMemory(authorization, id, content) {
     const result = await client(authorization)('/v1/memory', { agentId: id, memoryType: 'semantic', content,
-      summary: content.split(/\s+/).slice(0, 12).join(' '), importanceScore: 0.65, tags: ['common-market-preference'] })
+      summary: content.split(/\s+/).slice(0, 12).join(' '), importanceScore: 0.65, tags: [marketMemoryTag] })
     if (!result.data?.memoryId) fail('Agent Commons did not confirm the new memory.', 503)
     return { id: result.data.memoryId, content }
+  }
+
+  async function forgetMarketMemory(authorization, id, memoryId) {
+    const request = client(authorization)
+    if (!await readMarketMemory(request, id, memoryId)) fail('This Common Market preference is unavailable.', 404)
+    await request('/v1/memory/' + encodeURIComponent(memoryId), undefined, 'DELETE')
   }
 
   async function marketNotes(authorization, space, id, memories, preserve = false) {
@@ -361,5 +388,5 @@ export function createPersonalAgents({ env, chainId, store, fetcher = fetch }) {
   }
 
   return { list, inspect, brief, schedule, cancelSchedule, checkInResult, client, run, stream, media, selectAgent, toggleTool,
-    marketMemories, addMarketMemory, marketNotes }
+    marketMemories, addMarketMemory, forgetMarketMemory, marketNotes }
 }

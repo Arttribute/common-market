@@ -104,6 +104,26 @@ test('the transport distinguishes busy run slots from a request rate window', as
   await assert.rejects(run(), error => error.statusCode === 429 && error.reason === 'rate-limit' && error.retryAfterMs === 23000)
 })
 
+test('saved preferences can be read and removed outside the native importance-ranked list', async () => {
+  const preference = { agentId: 'my-agent', memoryId: 'market-memory', content: 'I prefer small compute batches.', tags: ['common-market-preference'] }
+  const unrelated = { agentId: 'my-agent', memoryId: 'other-memory', content: 'Project history.', tags: ['project'] }
+  const removed = []
+  const agents = createPersonalAgents({ env: {}, chainId: 296, store: {}, fetcher: async (url, options) => {
+    if (url.pathname === '/v1/memory/agents/my-agent') return Response.json({ data: [unrelated] })
+    if (url.pathname === '/v1/memory/other-memory') return Response.json({ data: unrelated })
+    if (url.pathname !== '/v1/memory/market-memory' || removed.length) return new Response(null, { status: 404 })
+    if (options.method !== 'DELETE') return Response.json({ data: preference })
+    removed.push(preference.memoryId)
+    return new Response(null, { status: 204 })
+  } })
+  const references = ['market-memory', 'missing-memory', 'other-memory']
+  assert.deepEqual(await agents.marketMemories(authorization, 'my-agent', references), [{ id: 'market-memory', content: preference.content }])
+  await assert.rejects(agents.forgetMarketMemory(authorization, 'my-agent', 'other-memory'), { statusCode: 404 })
+  await agents.forgetMarketMemory(authorization, 'my-agent', 'market-memory')
+  assert.deepEqual(removed, ['market-memory'])
+  assert.deepEqual(await agents.marketMemories(authorization, 'my-agent', references), [])
+})
+
 test('check-ins use bounded recurrence and reuse the existing native schedule on retry', async () => {
   const { api, tasks, sessions } = fixture()
   assert.equal(marketSchedule('weekdays', '06:20'), '20 6 * * 1-5')

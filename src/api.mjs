@@ -365,7 +365,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const actor = await commonsAccount.delegate(request)
     const authorization = await commonsAccount.authorizationFor(actor.link)
     await personalAgents.selectAgent(personalAgents.client(authorization), request.params.id)
-    return { memories: await personalAgents.marketMemories(authorization, request.params.id) }
+    return { memories: await agentAutomation.memories(actor.id, request.params.id, authorization) }
   })
   app.post('/api/agents/:id/automation/memory/:memory/remove', async request =>
     agentAutomation.forget(await commonsAccount.delegate(request), request.params.id, request.params.memory))

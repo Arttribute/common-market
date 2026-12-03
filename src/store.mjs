@@ -212,7 +212,7 @@ const agentDeskSchema = new Schema({
   conversation: String, title: String, updatedAt: Date, archived: Boolean,
   preferredKnowledge: String, readScope: String, readWallet: String, readProof: String, chatMemory: Boolean,
   actionModes: Schema.Types.Mixed, actionWallet: String, actionProof: String,
-  automation: Schema.Types.Mixed, automationLog: [Schema.Types.Mixed], learningQueue: [Schema.Types.Mixed],
+  automation: Schema.Types.Mixed, automationLog: [Schema.Types.Mixed], learningQueue: [Schema.Types.Mixed], marketMemoryRefs: [String],
   offerTopics: [String], alerts: [Schema.Types.Mixed], alertsCheckedAt: Date,
   location: String, messages: [Schema.Types.Mixed], pending: Schema.Types.Mixed,
   attachments: [{ _id: false, fileId: String, name: String }]

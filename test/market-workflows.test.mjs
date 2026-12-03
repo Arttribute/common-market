@@ -212,11 +212,13 @@ test('background checks wake for authorized events, reply once and sync explicit
   const notes = []
   const checks = []
   const personal = { client: () => ({}), selectAgent: async () => ({ id: agent, name: 'Scout' }),
-    marketMemories: async () => [...memories], addMarketMemory: async (_authorization, _agent, content) => {
+    marketMemories: async (_authorization, _agent, references = []) => memories.filter(item => references.includes(item.id)),
+    addMarketMemory: async (_authorization, _agent, content) => {
       const memory = { id: randomUUID(), content }
       memories.push(memory)
       return memory
-    }, marketNotes: async (_authorization, _space, _agent, list) => { if (list) notes.push(list) },
+    }, forgetMarketMemory: async (_authorization, _agent, memoryId) => { memories.splice(memories.findIndex(item => item.id === memoryId), 1) },
+    marketNotes: async (_authorization, _space, _agent, list) => { if (list) notes.push(list) },
     stream: async (_authorization, _agent, _messages, options) => {
       const instructions = JSON.parse(options.context).instructions
       checks.push(instructions)
@@ -251,7 +253,13 @@ test('background checks wake for authorized events, reply once and sync explicit
   assert.equal(await automation.tick(), true)
   assert.equal(memories.length, 1)
   assert.equal(notes.at(-1)[0].content, memories[0].content)
+  const stored = await automation.memories(actor.id, agent, 'auth')
+  assert.deepEqual(stored, memories)
+  assert.deepEqual(await automation.memoryContext(actor.id, agent, 'auth'), stored)
   assert.equal((await automation.state(actor.id, agent)).queuedPreferences, 0)
+  await automation.forget(actor, agent, stored[0].id)
+  assert.equal(await automation.tick(), true)
+  assert.deepEqual(notes.at(-1), [])
   await automation.configure(actor, agent, { ...config, enabled: false }, null)
   assert.equal((await automation.state(actor.id, agent)).enabled, false)
   assert.equal(await automation.tick(), false)

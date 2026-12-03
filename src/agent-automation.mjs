@@ -25,7 +25,7 @@ function decisionFrom(text) {
 export function createAgentAutomation({ group, store, personal, authorize, walletProof, communities, organizations, commerce, escrow, fail,
   origin = 'https://common-market.vercel.app' }) {
   const key = (owner, agent) => digest(group + '/' + owner + '/' + agent)
-  const fields = 'owner agent automation automationLog learningQueue readScope readWallet readProof actionModes actionWallet actionProof preferredKnowledge'
+  const fields = 'owner agent automation automationLog learningQueue marketMemoryRefs readScope readWallet readProof actionModes actionWallet actionProof preferredKnowledge'
   const profile = id => store.agentDesks.findById(id).select(fields).lean()
   const current = settings => ({ _id: settings._id, 'automation.revision': settings.automation.revision })
   const visible = record => {
@@ -101,7 +101,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
   async function memoryContext(owner, agent, authorization) {
     const record = await profile(key(owner, agent))
     if (!record?.automation?.learn) return []
-    const stored = await personal.marketMemories(authorization, agent).catch(() => [])
+    const stored = await personal.marketMemories(authorization, agent, record.marketMemoryRefs).catch(() => [])
     const preferences = [...stored, ...(record.learningQueue ?? [])]
     return [...new Map(preferences.map(item => [item.content.toLowerCase(), item])).values()].slice(0, 12)
   }
@@ -115,7 +115,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         const authorization = await authorize(record.automation.link)
         let readFailed = false
         let memoryError
-        const memories = await personal.marketMemories(authorization, record.agent).catch(error => {
+        const memories = await personal.marketMemories(authorization, record.agent, record.marketMemoryRefs).catch(error => {
           readFailed = true
           memoryError = error
           return []
@@ -124,6 +124,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
           try { memories.unshift(await personal.addMarketMemory(authorization, record.agent, item.content)) }
           catch (error) { memoryError = error }
         }
+        if (!readFailed) await store.agentDesks.updateOne({ _id: id }, { $set: { marketMemoryRefs: memories.slice(0, 12).map(row => row.id) } })
         const latest = await profile(id)
         if (latest.automation?.revision !== record.automation.revision || !latest.automation.learn) return true
         if (record.automation.notes) {
@@ -309,11 +310,10 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     await personal.selectAgent(personal.client(authorization), agent)
     const id = key(actor.id, agent)
     return withMarketLock(store, 'market-learning:' + id, 'The agent is syncing market preferences.', async () => {
-      const memories = await personal.marketMemories(authorization, agent)
-      if (!memories.some(item => item.id === memoryId)) fail('This Common Market preference is unavailable.', 404)
-      await personal.client(authorization)('/v1/memory/' + encodeURIComponent(memoryId), undefined, 'DELETE')
+      await personal.forgetMarketMemory(authorization, agent, memoryId)
       const record = await profile(id)
-      if (record?.automation?.notes) await store.agentDesks.updateOne(current(record), { $set: { 'automation.notePending': true } })
+      await store.agentDesks.updateOne({ _id: id }, { $pull: { marketMemoryRefs: memoryId }, ...(record?.automation?.notes && {
+        $set: { 'automation.notePending': true }, $unset: { 'automation.memoryRetryAt': 1 } }) })
       return { removed: true }
     })
   }
@@ -331,6 +331,10 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
   }
 
   return { configure, observe, rememberPurchase: remember, memoryContext, tick, forget,
+    memories: async (owner, agent, authorization) => {
+      const record = await profile(key(owner, agent))
+      return personal.marketMemories(authorization, agent, record?.marketMemoryRefs)
+    },
     state: async (owner, agent) => visible(await profile(key(owner, agent))),
     check: async (owner, agent) => { const id = key(owner, agent); await run(id, true); return visible(await profile(id)) } }
 }
