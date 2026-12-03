@@ -11,6 +11,7 @@ import { createDirectory } from './directory.mjs'
 import { interestSignature, normalizeInterests, normalizeProfileName } from '../public/interests.js'
 import { presenceMessage } from '../public/presence.js'
 import { createNeighborhood } from './neighborhood.mjs'
+import { createLiveEvents, createTransactionActivity } from './live-events.mjs'
 import { createPersonalAgents } from './personal-agents.mjs'
 import { createPresences } from './presence.mjs'
 import { createRecommendations } from './recommendations.mjs'
@@ -29,12 +30,20 @@ const publicFiles = {
   '/interests.js': ['interests.js', 'text/javascript; charset=utf-8'],
   '/recommendations.js': ['recommendations.js', 'text/javascript; charset=utf-8'],
   '/world-view.js': ['world-view.js', 'text/javascript; charset=utf-8'],
+  '/live.js': ['live.js', 'text/javascript; charset=utf-8'],
   '/town-map.js': ['town-map.js', 'text/javascript; charset=utf-8'],
   '/buildings.js': ['buildings.js', 'text/javascript; charset=utf-8'],
   '/assets.js': ['assets.js', 'text/javascript; charset=utf-8'],
   '/brand.svg': ['brand.svg', 'image/svg+xml'],
   '/market-atlas.webp': ['market-atlas.webp', 'image/webp']
 }
+
+const marketUpdates = new Set([
+  '/api/markets/:address/recommendations', '/api/markets/:address/recommendations/:kind/:target/vote',
+  '/api/markets/:address/presence', '/api/markets/:address/presence/:supplier/vote',
+  '/api/markets/:address/review', '/api/markets/:address/mandate-decision',
+  '/api/markets/:address/supplier-quote', '/api/markets/:address/redeem'
+])
 
 function fail(message, statusCode) {
   throw Object.assign(new Error(message), { statusCode })
@@ -77,6 +86,8 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   const group = env.MARKET_GROUP || 'hedera-testnet'
   const store = await connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
   const markets = createMarkets({ store, connection, group })
+  const live = createLiveEvents(env)
+  const activity = createTransactionActivity({ store, connection, markets, broadcast: live.publish, fail })
   const personalAgents = createPersonalAgents({ env, chainId, store })
   async function verifyWalletMessage(wallet, signature, signedAt, message) {
     if (!Number.isSafeInteger(signedAt) || Math.abs(Date.now() - signedAt) > 120000
@@ -113,10 +124,16 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
 
   const app = Fastify({ bodyLimit: 12 * 1024, requestTimeout: 60000 })
   app.addHook('onClose', async () => store.close())
-  app.addHook('onSend', async (_, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     if (!reply.hasHeader('Cache-Control')) reply.header('Cache-Control', 'no-store')
     reply.header('X-Content-Type-Options', 'nosniff')
-    reply.header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+    reply.header('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+      + (live.config ? "; connect-src 'self' wss://" + live.config.realtime : ''))
+    if (request.method === 'POST' && reply.statusCode < 300) {
+      const route = request.routeOptions.url
+      if (marketUpdates.has(route)) await live.publish(request.params.address, 'market')
+      if (route === '/api/world/neighborhood/home' || route === '/api/world/people') await live.publish('neighborhood', 'land')
+    }
     return payload
   })
   app.setErrorHandler((error, _, reply) => {
@@ -153,6 +170,7 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
       operatorEnabled: Boolean(env.MARKET_OPERATOR_TOKEN),
       admissionEnabled: Boolean(env.MARKET_MEMBERSHIP_SECRET),
       fulfilledSupplier: agents.mode === 'commons' && env.COMMONS_INFERENCE_AGENT_ID ? managedSupplier?.address ?? null : null,
+      live: live.config,
       agentsCanSign: {
         treasurer: managedTreasurer?.address ?? null,
         personal: managedDelegate?.address ?? null,
@@ -359,6 +377,14 @@ export async function createApp(env, { artifact, serveUI = true } = {}) {
   })
 
   app.get('/api/markets/:address/history', async request => jsonSafe(await markets.timeline(await entryFor(request))))
+
+  app.get('/api/markets/:address/revision', async (request, reply) => {
+    const result = await markets.revision(await entryFor(request))
+    reply.header('Cache-Control', 'public, max-age=0, s-maxage=4')
+    return result
+  })
+
+  app.post('/api/markets/:address/transactions', async request => activity.record(await entryFor(request), request.body?.hash))
 
   app.get('/api/transactions/:hash', async request => {
     const hash = request.params.hash

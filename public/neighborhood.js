@@ -9,25 +9,29 @@ export function neighborhoodMessage({ action, chain, wallet, signedAt, plot, inv
     'Name ' + JSON.stringify(label || ''), 'Building ' + JSON.stringify(design ?? null)].join('\n')
 }
 
-export function rankNeighbors(records, { wallet, interests = [], follows = [], members = [], invitedBy, recommended = [] }) {
+export function rankNeighbors(records, { wallet, interests = [], follows = [], members = [], invitedBy, visiting,
+  recommended = [], around }) {
   const viewer = addresses(wallet)
   const sharedMembers = new Set(members.map(addresses))
   const peopleFollowed = new Set(follows.map(addresses))
   return records.flatMap(record => {
     const person = addresses(record.wallet)
     if (!person || person === viewer || !byId.has(record.plotId)) return []
+    const plot = byId.get(record.plotId)
     const topics = (record.interests ?? []).filter(interest => interests.includes(interest))
     const union = new Set([...interests, ...(record.interests ?? [])]).size
+    const host = person === addresses(visiting)
     const invitation = person === addresses(invitedBy) || Boolean(record.invited)
     const following = peopleFollowed.has(person)
     const mutual = sharedMembers.has(person)
     const sponsor = recommended.find(item => addresses(item.target) === person)?.source.title
-    const score = (invitation ? 40 : 0) + (following ? 24 : 0) + (sponsor ? 20 : 0) + (mutual ? 16 : 0)
+    const nearby = around && walkingDistance(around, plot) <= 260
+    const score = (host ? 100 : 0) + (invitation ? 40 : 0) + (following ? 24 : 0) + (sponsor ? 20 : 0) + (mutual ? 16 : 0)
       + (union ? 12 * topics.length / union : 0)
-    if (!score) return []
-    return [{ ...record, topics, score, plot: byId.get(record.plotId),
-      reason: invitation ? 'Invitation' : following ? 'Following' : sponsor ? 'Recommended by ' + sponsor
-        : mutual ? 'Shared collective' : topics.join(' · ') }]
+    if (!score && !nearby) return []
+    return [{ ...record, topics, score, plot, host,
+      reason: host ? 'Your inviter' : invitation ? 'Invitation' : following ? 'Following' : sponsor ? 'Recommended by ' + sponsor
+        : mutual ? 'Shared collective' : topics.join(' · ') || 'Nearby resident' }]
   }).sort((a, b) => b.score - a.score || addresses(a.wallet).localeCompare(addresses(b.wallet)))
 }
 
@@ -39,7 +43,13 @@ function walkingDistance(from, to) {
   return travel.get(key)
 }
 
-export function rankPlots(records, ranked, { home, invitation, landmarks = [] } = {}) {
+function startingPlot(seed) {
+  let hash = 2166136261
+  for (const digit of seed) hash = Math.imul(hash ^ digit.charCodeAt(0), 16777619)
+  return residences[1 + (hash >>> 0) % (residences.length - 1)]
+}
+
+export function rankPlots(records, ranked, { home, invitation, landmarks = [], seed = '' } = {}) {
   const occupied = new Set(records.map(record => record.plotId))
   const host = invitation && byId.get(invitation.plotId)
   const localHalls = landmarks.filter(item => item.standing).slice(0, 4)
@@ -49,13 +59,20 @@ export function rankPlots(records, ranked, { home, invitation, landmarks = [] } 
     ...localHalls.map(item => ({ plot: item, weight: item.standing === 'funded' ? 16
       : item.standing === 'following' ? 10 : item.standing === 'recommended' ? 8 : 6 }))
   ]
-  if (!targets.length) targets.push({ plot: residences[0], weight: 1 })
+  if (!targets.length) targets.push({ plot: startingPlot(seed), weight: 1 })
   const total = targets.reduce((sum, target) => sum + target.weight, 0)
-  return residences.filter(plot => !occupied.has(plot.plotId) || plot.plotId === home).map(plot => ({
+  return residences.filter(plot => plot !== host && (plot.plotId === home || (plot.plotId !== 'square' && !occupied.has(plot.plotId))))
+    .map(plot => ({
     ...plot, distance: targets.reduce((sum, { plot: target, weight }) => sum + walkingDistance(plot, target) * weight, 0) / total
   })).sort((a, b) => a.distance - b.distance || a.plotId.localeCompare(b.plotId))
 }
 
 export function residenceFor(id) {
   return byId.get(id)
+}
+
+export function previewInvitation(url) {
+  const plotId = url.searchParams.get('near')
+  if (!residenceFor(plotId) || plotId === 'square') return null
+  return { plotId, label: (url.searchParams.get('host') ?? '').trim().slice(0, 24) }
 }

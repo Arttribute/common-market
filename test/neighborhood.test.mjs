@@ -33,3 +33,12 @@ test('an invitation suggests the nearest vacant residential plot by walkable dis
   assert.equal(options[0].distance, routeBetween(options[0].gate, hostPlot.gate).length)
   assert.ok(options[0].distance < routeBetween('home', hostPlot.gate).length)
 })
+
+test('new visitors get stable, varied residential previews and existing square claims still resolve', () => {
+  const seeds = ['guest-a', 'guest-b', 'guest-c', 'guest-d']
+  const chosen = seeds.map(seed => rankPlots([], [], { seed })[0].plotId)
+  assert.ok(chosen.every(plot => plot.startsWith('residence-')))
+  assert.ok(new Set(chosen).size > 1)
+  assert.deepEqual(seeds.map(seed => rankPlots([], [], { seed })[0].plotId), chosen)
+  assert.ok(rankPlots([{ plotId: 'square' }], [], { home: 'square' }).some(plot => plot.plotId === 'square'))
+})

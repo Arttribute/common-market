@@ -1,9 +1,10 @@
 import { createWorld } from './world.js'
-import { neighborhoodMessage } from './neighborhood.js'
+import { neighborhoodMessage, previewInvitation } from './neighborhood.js'
 import { projectWorld } from './world-view.js'
 import { collectiveInterests, interestOptions, interestSignature, normalizeInterests, normalizeProfileName } from './interests.js'
 import { presenceMessage } from './presence.js'
 import { recommendationMessage } from './recommendations.js'
+import { createLiveConnection } from './live.js'
 import { landscapes } from './buildings.js'
 import { avatarPresets, drawAvatar, generateAsset, newAsset, parseAsset, renderAsset, roles, styles } from './assets.js'
 
@@ -14,7 +15,14 @@ const provider = window.ethereum
 const zeroAddress = '0x' + '0'.repeat(40)
 const labels = ['Unopened', 'Joining', 'Bidding', 'Settled', 'Expired']
 const tabs = ['home', 'discover', 'collectives', 'market', 'forum']
-const initialTab = new URL(location.href).searchParams.get('tab')
+const arrival = new URL(location.href)
+const initialTab = arrival.searchParams.get('tab')
+const visitorInvitation = arrival.searchParams.has('invite') ? null : previewInvitation(arrival)
+let guestSeed = crypto.randomUUID()
+try {
+  guestSeed = localStorage.getItem('common-market-guest') || guestSeed
+  localStorage.setItem('common-market-guest', guestSeed)
+} catch { /* The current visit can use its own seed. */ }
 const state = {
   config: null,
   selected: new URL(location.href).searchParams.get('collective'),
@@ -22,9 +30,12 @@ const state = {
   wallet: null,
   affiliations: null,
   land: {},
-  invitation: new URL(location.href).searchParams.get('invite'),
-  tab: tabs.includes(initialTab) ? initialTab : 'home',
+  invitation: arrival.searchParams.get('invite'),
+  invitePreview: visitorInvitation,
+  invitePlot: null,
+  tab: (arrival.searchParams.has('invite') || visitorInvitation) ? 'home' : tabs.includes(initialTab) ? initialTab : 'home',
   history: null,
+  live: false,
   busy: false
 }
 let toastTimer
@@ -32,12 +43,25 @@ let refreshGeneration = 0
 let readingMarket = false
 let affiliationGeneration = 0
 let landGeneration = 0
+let historyGeneration = 0
 let playback = 0
 let personalAgent = null
 let currentView
 let externalAgent = null
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
 let community = { key: null, items: [], loading: false }
+const localTransactions = new Set()
+const liveConnection = createLiveConnection({
+  onConnection(connected) {
+    state.live = connected
+    showConnection()
+    if (connected) queueSync('reconnect')
+  },
+  onEvent(room, type) {
+    if (room === 'neighborhood' && type === 'land') queueSync('land')
+    if (same(room, state.selected) && ['market', 'chain'].includes(type)) queueSync(type)
+  }
+})
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-external-agent') || 'null')
   if (saved && /^0x[0-9a-f]{40}$/i.test(saved.wallet)) externalAgent = saved
@@ -157,6 +181,19 @@ function rememberView() {
   history.replaceState(null, '', url)
 }
 
+function showConnection() {
+  if (!state.config) return
+  const network = $('#network')
+  network.querySelector('span').textContent = state.config.chain.name + (state.live ? ' · Live' : '')
+  network.dataset.live = String(state.live)
+  network.classList.remove('offline')
+  $('#live-status').hidden = !state.live
+}
+
+function configureLive() {
+  liveConnection.configure(document.hidden ? null : state.config?.live ?? null, state.selected)
+}
+
 async function selectTab(tab) {
   state.tab = tab
   rememberView()
@@ -183,6 +220,7 @@ const world = createWorld({
   async select(place) {
     await task(async () => {
       if (place.tab === 'neighbor') { showNeighbor(place.person); return }
+      if (place.tab === 'inviter-preview') { meetInviter(); return }
       if (place.tab === 'collectives' && place.key.startsWith('0x')) await selectMarket(place.key)
       else await selectTab(place.tab)
       if (place.tab === 'market' && place.key.startsWith('0x')) {
@@ -247,6 +285,7 @@ function showNeighbor(person) {
       toggleNeighbor(person.wallet)
       showNeighbor(person)
     }, following ? '' : 'primary'),
+    person.plot && button('Find on map', () => { dialog.close(); world.focus(person.plot) }),
     person.published && !same(state.wallet, person.wallet) && state.market?.recommendations?.nominationKinds.includes('person')
       && button('Nominate in ' + state.market.title, () => nominateRecommendation(state.market, 'person', person))
   ))
@@ -258,27 +297,50 @@ function plotLabel(plot) {
   return area + (plot.y < 520 ? ' lane' : ' market road') + ' · Plot ' + plot.plotId.split('-').at(-1)
 }
 
+function meetInviter() {
+  const record = currentView?.people.find(person => person.host)
+  if (record) { showNeighbor(record); return }
+  const place = currentView?.landmarks.find(item => item.key === 'inviter-preview')
+  if (place) modal(place.label, card('Inviter’s home preview', plotLabel(place),
+    button('Find on map', () => { dialog.close(); world.focus(place) })))
+}
+
+function leaveNeighborhoodVisit() {
+  state.invitation = null
+  state.invitePreview = null
+  state.invitePlot = null
+  landGeneration++
+  state.land = { ...state.land, invitation: null }
+  const url = new URL(location.href)
+  for (const key of ['invite', 'near', 'host']) url.searchParams.delete(key)
+  history.replaceState(null, '', url)
+  render()
+}
+
 function choosePlot() {
   const options = currentView?.plotOptions ?? []
   if (!options.length) throw new Error('All open plots have been claimed.')
-  const field = choice('Available plot', 'plot', options.map(plot => [plot.plotId, plotLabel(plot)]), options[0].plotId)
+  const field = choice('Available plot', 'plot', options.map((plot, index) => [plot.plotId,
+    plotLabel(plot) + (index === 0 && currentView.inviterPlot ? ' · Nearest by road' : '')]),
+  currentView.home?.plotId ?? options[0].plotId)
   const selected = () => field.querySelector('select').value
-  const description = state.land.invitation
+  const description = currentView.inviterPlot
     ? 'The first plot is closest to your inviter by road.'
     : 'The first plot is closest to the people and collectives you’re connected to.'
   modal('Choose a home plot', node('div', { class: 'form' }, node('p', {}, description), field,
     actions(button('Preview plot', () => {
-      saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: selected() })
+      if (currentView.inviterPlot) { state.invitePlot = selected(); render() }
+      else saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: selected() })
       dialog.close()
     }, 'primary'), button(state.land.owned ? 'Move and publish home' : 'Claim a public plot', async () => {
       const plot = selected()
       if (!state.wallet) await connectWallet()
-      if (state.wallet) await publishHome(plot)
+      if (state.wallet) await publishHome(plot, Boolean(currentView.inviterPlot))
     }))
   ))
 }
 
-async function publishHome(plot) {
+async function publishHome(plot, visit = false) {
   const wallet = state.wallet
   if (!wallet) throw new Error('Connect your wallet to publish a home.')
   const signedAt = Date.now()
@@ -286,20 +348,16 @@ async function publishHome(plot) {
   const label = plot ? appearance.name.trim().slice(0, 24) : ''
   const selectedDesign = assetDesigns.building ?? currentHome?.design
   const design = plot && selectedDesign ? parseAsset(selectedDesign, 'building') : null
-  const invite = plot && state.land.invitation ? state.invitation : null
+  const invite = plot && visit && state.land.invitation ? state.invitation : null
   const request = { wallet, signedAt, plot, invite, label, design }
   const message = neighborhoodMessage({ ...request, action: 'place', chain: state.config.chain.id })
   const signature = await signMessage(wallet, message)
   const saved = await api('/world/neighborhood/home', { body: { ...request, signature } })
   if (!same(wallet, state.wallet)) { notify('Home updated for ' + short(wallet) + '.'); return }
   landGeneration++
-  state.land = saved
-  if (invite) {
-    state.invitation = null
-    const url = new URL(location.href)
-    url.searchParams.delete('invite')
-    history.replaceState(null, '', url)
-  }
+  state.land = { ...saved, invitation: state.land.invitation }
+  if (invite) leaveNeighborhoodVisit()
+  if (state.invitePreview && visit) state.invitePlot = plot
   saveNeighborhood({ ...neighborhoodPreferences(), previewPlot: null })
   dialog.close()
   notify(plot ? 'Public home saved.' : 'Your plot is available to other neighbors.')
@@ -340,9 +398,13 @@ function invitationDialog(heading, description, url, alternate) {
 }
 
 function inviteSomeone() {
-  const url = new URL('/?tab=discover', location.origin)
-  invitationDialog('Invite someone', 'Share this link to help someone find people and collectives in Common Market.', url,
-    state.land.owned && button('Invite near my home', inviteNeighbor))
+  if (state.land.owned) return inviteNeighbor()
+  const plot = currentView?.home
+  if (!plot) throw new Error('Choose a home preview to create a neighborhood invitation.')
+  const url = new URL('/', location.origin)
+  url.searchParams.set('near', plot.plotId)
+  if (appearance.name) url.searchParams.set('host', appearance.name.trim().slice(0, 24))
+  invitationDialog('Invite someone', 'This link shows your home preview and suggests the closest vacant plot by road.', url)
 }
 
 function shareCollective(market) {
@@ -351,15 +413,15 @@ function shareCollective(market) {
   invitationDialog('Invite to ' + market.title, 'Share a direct link to the collective and its recommendations.', url)
 }
 
-function landControls() {
+function landControls(map) {
   const owned = state.land.owned
   return [
-    section('Your plot'),
-    state.land.invitation && !owned && actions(button('Meet your inviter', () => {
-      const wallet = state.land.invitation.wallet
-      showNeighbor({ ...state.land.homes.find(home => same(home.wallet, wallet)), wallet, reason: 'Invited you' })
-    })),
-    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), owned && button('Invite a neighbor', inviteNeighbor)),
+    section('Your plot', map.home && (map.preview ? 'Preview' : 'Published')),
+    map.home && node('small', {}, plotLabel(map.home)),
+    map.inviterPlot && actions(button('Meet your inviter', meetInviter), button('Leave visit', leaveNeighborhoodVisit)),
+    state.invitation && !map.inviterPlot && state.land.homes && node('small', {}, 'This neighborhood invitation is unavailable.'),
+    state.invitation && !map.inviterPlot && state.land.homes && button('Dismiss invitation', leaveNeighborhoodVisit),
+    actions(button(owned ? 'Move home' : 'Choose a plot', choosePlot), button('Invite a neighbor', inviteSomeone, '', !map.home)),
     owned && actions(button('Publish home updates', () => publishHome(owned)), button('Release plot', () => confirm(
       'Release your home plot', 'This makes the land available for another neighbor to claim.',
       () => publishHome(null), 'Release plot'
@@ -885,22 +947,17 @@ applyTheme()
 async function refresh(includeConfig = true, { readAffiliations = includeConfig, readLand = includeConfig, silent = false } = {}) {
   if (silent && readingMarket) return
   const current = ++refreshGeneration
-  const landAtStart = landGeneration
   readingMarket = true
   try {
-    const params = new URLSearchParams()
-    if (state.wallet) params.set('wallet', state.wallet)
-    if (state.invitation) params.set('invite', state.invitation)
-    const [config, land] = await Promise.all([
+    const [config, landChanged] = await Promise.all([
       includeConfig || !state.config ? api('/world') : state.config,
-      readLand ? api('/world/neighborhood?' + params).catch(() => null) : null
+      readLand ? loadLand() : false
     ])
     if (current !== refreshGeneration) return
-    const landChanged = landAtStart === landGeneration && land && JSON.stringify(state.land) !== JSON.stringify(land)
-    if (landChanged) state.land = land
     const registryChanged = JSON.stringify(config.collectiveApi) !== JSON.stringify(state.config?.collectiveApi)
     state.config = config
     const entry = config.collectiveApi.find(item => same(item.address, state.selected)) || config.collectiveApi[0]
+    if (!same(entry?.address, state.selected)) state.history = null
     state.selected = entry?.address || null
     const wallet = state.wallet ? '?wallet=' + encodeURIComponent(state.wallet) : ''
     const market = entry ? await api(marketPath() + wallet) : null
@@ -911,13 +968,25 @@ async function refresh(includeConfig = true, { readAffiliations = includeConfig,
       rememberView()
       render()
     }
+    configureLive()
     void loadCommunity(includeConfig)
     if (state.tab === 'discover') void loadPeople(!silent && includeConfig)
-    if (!silent && state.tab === 'forum' && market) await loadHistory()
+    if (!silent && market && (state.tab === 'forum' || !state.history)) void loadHistory().catch(() => {})
     if (readAffiliations && state.wallet) void loadAffiliations()
   } finally {
     if (current === refreshGeneration) readingMarket = false
   }
+}
+
+async function loadLand() {
+  const generation = ++landGeneration
+  const params = new URLSearchParams()
+  if (state.wallet) params.set('wallet', state.wallet)
+  if (state.invitation) params.set('invite', state.invitation)
+  const result = await api('/world/neighborhood?' + params).catch(() => null)
+  if (generation !== landGeneration || !result || JSON.stringify(result) === JSON.stringify(state.land)) return false
+  state.land = result
+  return true
 }
 
 function snapshotKey(market) {
@@ -952,20 +1021,78 @@ function setWallet(wallet) {
   state.wallet = wallet || null
   state.affiliations = null
   landGeneration++
-  state.land = {}
+  state.land = { homes: state.land.homes?.map(record => ({ ...record, invited: false })), invitation: state.land.invitation }
   peopleRequest?.abort()
   Object.assign(directory, { key: null, people: [], loading: false, error: null })
   if (state.market) state.market = { ...state.market, account: null }
   render()
 }
 
-async function loadHistory() {
+const eventKey = event => [event.hash, event.name, JSON.stringify(event.data)].join('/')
+
+async function loadHistory(animate = false) {
+  if (!state.selected) return
   const path = marketPath()
+  const generation = ++historyGeneration
   const result = await api(path + '/history')
-  if (path === marketPath()) {
-    state.history = result
-    if (state.tab === 'forum') render()
+  if (generation !== historyGeneration || !state.selected || path !== marketPath()) return
+  const previous = state.history
+  if (result.indexingAvailable === false && previous) {
+    const known = new Set(result.logs.map(eventKey))
+    result.logs = [...result.logs, ...previous.logs.filter(item => !known.has(eventKey(item)))].slice(0, 100)
   }
+  state.history = result
+  if (state.tab === 'forum' && JSON.stringify(result) !== JSON.stringify(previous)) render()
+  if (!animate || !previous || state.busy || dialog.open || document.hidden) return
+  const known = new Set(previous.logs.map(eventKey))
+  const newEvent = result.logs.find(event => events[event.name] && !known.has(eventKey(event)) && !localTransactions.has(event.hash))
+  const newSession = result.recordings.find(session => !previous.recordings.some(item => item._id === session._id))
+  if (newEvent || newSession) world.journey(newEvent ? eventRow(newEvent) : sessionRow(newSession))
+}
+
+const pendingSync = new Set()
+let syncTimer
+let syncing = false
+
+function queueSync(kind) {
+  pendingSync.add(kind)
+  if (!syncTimer && !syncing && !document.hidden) syncTimer = setTimeout(applySync, 180)
+}
+
+async function applySync() {
+  syncTimer = null
+  if (document.hidden) return
+  if (readingMarket || state.busy) { syncTimer = setTimeout(applySync, 350); return }
+  syncing = true
+  const reconnect = pendingSync.has('reconnect')
+  const reloadLand = reconnect || pendingSync.has('land')
+  const reloadMarket = reconnect || pendingSync.has('market') || pendingSync.has('chain')
+  pendingSync.clear()
+  await Promise.allSettled([
+    reloadLand && loadLand().then(changed => {
+      if (changed) render()
+      if (state.tab === 'discover') void loadPeople(true)
+    }),
+    reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true))
+  ])
+  syncing = false
+  if (pendingSync.size) syncTimer = setTimeout(applySync, 180)
+}
+
+let revision
+let readingRevision = false
+async function checkChainActivity() {
+  if (!state.selected || document.hidden || readingRevision) return
+  const collective = state.selected
+  readingRevision = true
+  try {
+    const result = await api(marketPath() + '/revision', { signal: AbortSignal.timeout(10000) })
+    if (!same(collective, state.selected)) return
+    const key = JSON.stringify(result)
+    if (same(revision?.collective, collective) && revision.key !== key) queueSync('chain')
+    revision = { collective, key }
+  } catch { /* The live connection and the regular refresh can still deliver updates. */ }
+  finally { readingRevision = false }
 }
 
 function modal(heading, contents) {
@@ -1056,11 +1183,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function transact(action, input = {}, move = {}) {
   if (state.busy) throw new Error('A transaction is already in progress.')
   if (!provider || !state.wallet) throw new Error('Connect the wallet that has this permission first.')
+  const path = marketPath()
   state.busy = true
   const context = [state.wallet, state.selected].join('/')
   try {
     await switchChain()
-    const { transaction } = await api(marketPath() + '/prepare', {
+    const { transaction } = await api(path + '/prepare', {
       body: { wallet: state.wallet, action, input, round: state.market?.round?.id }
     })
     const hash = await provider.request({ method: 'eth_sendTransaction', params: [transaction] })
@@ -1069,6 +1197,9 @@ async function transact(action, input = {}, move = {}) {
       const receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] })
       if (receipt) {
         if (receipt.status !== '0x1') throw new Error('The network rejected the transaction ' + short(hash) + '.')
+        localTransactions.add(hash)
+        if (localTransactions.size > 40) localTransactions.delete(localTransactions.values().next().value)
+        void api(path + '/transactions', { body: { hash } }).catch(() => {})
         await refresh(false, { readAffiliations: true, readLand: true })
         if ([state.wallet, state.selected].join('/') === context) world.journey(move)
         notify('Confirmed ' + short(hash) + '.')
@@ -1209,8 +1340,11 @@ function home(map) {
   const account = state.market?.account
   const mandate = account?.mandate
   const delegate = mandate?.delegate && !same(mandate.delegate, zeroAddress) ? mandate.delegate : null
+  const showVisitFirst = Boolean(map.inviterPlot || state.invitation)
   const content = [
-    title(appearance.name || 'Your home', 'Buy together. Your agent checks offers against the limits you set.'),
+    title(appearance.name || 'Your home', map.inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
+      : 'Buy together. Your agent checks offers against the limits you set.'),
+    ...(showVisitFirst ? landControls(map) : []),
     gettingStarted(),
     node('div', { class: 'hero agent-card' },
       node('button', {
@@ -1226,7 +1360,7 @@ function home(map) {
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }), 'primary wide'),
     button('Open asset workshop', () => openWorkshop(), 'wide'),
-    ...landControls(),
+    ...(showVisitFirst ? [] : landControls(map)),
     section('Your neighborhood'),
     actions(button('Edit interests', editInterests), button('Find people', openDiscovery)),
     map.neighborhood.length ? node('div', { class: 'rows' }, map.neighborhood.map(item =>
@@ -1344,7 +1478,7 @@ function discover(map) {
     .map(entry => ({ ...entry, topics: collectiveInterests(entry, interests) }))
     .sort((a, b) => b.topics.length - a.topics.length)
   const alreadyRecommended = picks.filter(item => item.kind === 'person').map(item => item.target)
-  const local = map.people.filter(person => ['Invitation', 'Shared collective'].includes(person.reason))
+  const local = map.people.filter(person => ['Your inviter', 'Invitation', 'Shared collective', 'Nearby resident'].includes(person.reason))
   const connections = new Map([...local, ...people].filter(person => !alreadyRecommended.some(wallet => same(wallet, person.wallet)))
     .map(person => [person.wallet.toLowerCase(), person]))
   return [...result, ...communityRecommendations(), (matched.length > 0 || !entries.length)
@@ -1731,11 +1865,14 @@ const events = {
 
 function eventRow(event) {
   const [heading, from, destination] = events[event.name] || [event.name, 'forum', 'forum']
-  const to = ['Settled', 'StrikeActivated'].includes(event.name)
-    ? event.data.supplier || event.data.incumbent || destination
-    : destination
-  return { heading, from: event.name === 'QuoteSubmitted' ? event.data.supplier || from : from,
-    to, role: 'event', note: 'Block ' + event.block, event }
+  const owner = event.data.owner
+  const neighbor = owner && 'neighbor/' + owner.toLowerCase()
+  const ownerLocation = same(owner, state.wallet) ? 'home'
+    : currentView?.landmarks.some(place => place.key === neighbor) ? neighbor : 'collectives'
+  const to = ['Settled', 'StrikeActivated'].includes(event.name) ? event.data.supplier || event.data.incumbent || destination
+    : destination === 'home' && owner ? ownerLocation : destination
+  return { heading, from: event.name === 'QuoteSubmitted' ? event.data.supplier || from
+    : from === 'home' && owner ? ownerLocation : from, to, role: 'event', note: 'Block ' + event.block, event }
 }
 
 function sessionRow(session) {
@@ -1824,13 +1961,13 @@ function render() {
   })
   $('#wallet').textContent = state.wallet ? short(state.wallet) : 'Connect wallet'
   if (!state.config) return
-  $('#network span').textContent = state.config.chain.name
-  $('#network').classList.remove('offline')
+  showConnection()
   $('#footnote').textContent = (state.market ? 'Escrow ' + short(state.market.address) + ' · ' : '')
     + (state.config.chain.id === 296 ? 'Testnet' : state.config.chain.name)
   const map = projectWorld({
     entries: state.config.collectiveApi, selected: state.selected, market: state.market,
     wallet: state.wallet, homeLabel: appearance.name, land: state.land,
+    invitePreview: state.invitePreview, invitePlot: state.invitePlot, seed: state.wallet?.toLowerCase() || guestSeed,
     affiliations: same(state.affiliations?.wallet, state.wallet) ? state.affiliations.collectives : [],
     recommendations: collectivePicks(),
     ...neighborhoodPreferences()
@@ -1872,5 +2009,15 @@ void (async () => {
 
 setInterval(() => {
   if (!state.config || document.hidden || state.busy || dialog.open || !catalog.hidden) return
-  void refresh(true, { readAffiliations: false, silent: true }).catch(() => { /* Keep the last known market view. */ })
+  void refresh(true, { readAffiliations: false, silent: true }).then(() => {
+    if (state.tab === 'forum') return loadHistory(true)
+  }).catch(() => { /* Keep the last known market view. */ })
 }, 45000)
+setInterval(() => void checkChainActivity(), 9000)
+document.addEventListener('visibilitychange', () => {
+  configureLive()
+  if (!document.hidden && state.config) {
+    queueSync('reconnect')
+    void checkChainActivity()
+  }
+})

@@ -14,11 +14,11 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
   }
 
   async function view(wallet, invitation) {
-    const [parcels, host] = await Promise.all([
-      homes.find({ group, plotId: { $type: 'string' } }, { _id: 0, wallet: 1, plotId: 1, invitedBy: 1, design: 1, label: 1 }).lean(),
-      invitationFor(invitation)
-    ])
-    const owner = parcels.find(record => lower(record.wallet) === lower(wallet))
+    const parcels = await homes.find({ group, plotId: { $type: 'string' } },
+      { _id: 0, wallet: 1, plotId: 1, invitedBy: 1, design: 1, label: 1, inviteCode: 1 }).sort({ plotId: 1 }).lean()
+    const owner = wallet && (parcels.find(record => lower(record.wallet) === lower(wallet))
+      ?? await homes.findById(key(wallet), { plotId: 1, invitedBy: 1 }).lean())
+    const host = isInvitation(invitation) ? parcels.find(record => record.inviteCode === invitation) : null
     const interests = parcels.length ? await profiles.find({ group, wallet: { $in: parcels.map(record => record.wallet) } },
       { _id: 0, wallet: 1, interests: 1 }).lean() : []
     const byWallet = new Map(interests.map(record => [lower(record.wallet), record.interests]))
@@ -45,13 +45,14 @@ export function createNeighborhood({ group, homes, profiles, markets, chainId, v
     await verify(wallet, body.signature, signedAt, message)
     const _id = key(wallet)
     const current = await homes.findById(_id).lean()
+    if (plot === 'square' && current?.plotId !== 'square') fail('Choose a residential plot outside the town square.', 400)
     if (!plot && !current?.plotId) return view(wallet, null)
     if (plot && !current?.plotId && !await markets.isAdmitted(wallet)) {
       fail('An admitted collective wallet can claim a public plot. You can preview any open plot now.', 403)
     }
     const host = plot && invite ? await invitationFor(invite) : null
     if (plot && invite && !host) fail('This invitation no longer points to an occupied plot.', 409)
-    const invitedBy = current?.invitedBy ?? (host && lower(host.wallet) !== lower(wallet) ? host.wallet : null)
+    const invitedBy = host && lower(host.wallet) !== lower(wallet) ? host.wallet : current?.invitedBy ?? null
     try {
       const update = { $set: { group, wallet, plotId: plot, invitedBy, signedAt, label: plot ? label : '', design }, ...(plot ? {} : { $unset: { inviteCode: 1 } }) }
       await homes.updateOne({ _id, signedAt: { $lt: signedAt } }, update, { upsert: true })

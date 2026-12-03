@@ -15,7 +15,7 @@ test('membership, followed collectives and interests build distinct neighborhood
   const publicMap = projectWorld(defaults)
   assert.deepEqual(publicMap.neighborhood, [])
   assert.equal(publicMap.landmarks.length, 5)
-  assert.equal(publicMap.home.plotId, 'square')
+  assert.match(publicMap.home.plotId, /^residence-/)
   assert.equal(publicMap.landmarks.find(item => item.key === ai).gate, 'collective')
   const tailored = projectWorld({
     ...defaults, wallet, interests: ['energy', 'compute'], follows: [compute],
@@ -31,6 +31,23 @@ test('membership, followed collectives and interests build distinct neighborhood
   assert.ok(tailored.landmarks.find(item => item.key === 'home').color)
   assert.equal(tailored.delegated, true)
   assert.ok(projectWorld({ ...defaults, interests: ['energy'] }).landmarks.find(item => item.key === energy).standing === 'related')
+})
+
+test('each invitation previews a vacant plot beside its inviter even with an existing home or preview', () => {
+  const homes = [{ wallet: bidder, plotId: 'residence-13', label: 'Host home' }, { wallet, plotId: 'residence-2' }]
+  const visit = projectWorld({ ...defaults, wallet, previewPlot: 'residence-1', land: { owned: 'residence-2', homes,
+    invitedBy: incumbent, invitation: { wallet: bidder, plotId: 'residence-13' } } })
+  assert.equal(visit.home.plotId, visit.plotOptions[0].plotId)
+  assert.notEqual(visit.home.plotId, 'residence-2')
+  assert.equal(visit.inviterPlot.plotId, 'residence-13')
+  assert.equal(visit.people[0].wallet, bidder)
+  assert.equal(visit.landmarks.find(item => item.inviter).label, 'Host home')
+
+  const preview = projectWorld({ ...defaults, invitePreview: { plotId: 'residence-13', label: 'Guest preview' }, land: { homes } })
+  assert.notEqual(preview.inviterPlot.plotId, 'residence-13')
+  assert.notEqual(preview.home.plotId, preview.inviterPlot.plotId)
+  assert.equal(preview.landmarks.find(item => item.key === 'inviter-preview').label, 'Guest preview')
+  assert.ok(!preview.people.some(person => person.label === 'Guest preview'))
 })
 
 test('approved storefronts appear next to their chosen hall and unapproved bidders have no plot', () => {

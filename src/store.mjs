@@ -89,6 +89,14 @@ const recommendationSchema = new Schema({
 }, { versionKey: false, collection: 'collective_recommendations' })
 recommendationSchema.index({ marketId: 1, round: 1, proposedBy: 1, kind: 1 }, { unique: true })
 
+const transactionSchema = new Schema({
+  _id: { type: String, required: true },
+  marketId: { type: String, required: true },
+  events: [Schema.Types.Mixed],
+  createdAt: { type: Date, required: true, default: Date.now, expires: 3600 }
+}, { versionKey: false, collection: 'recent_collective_transactions' })
+transactionSchema.index({ marketId: 1, createdAt: -1 })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -107,12 +115,13 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const presences = connection.model('StorefrontApplication', presenceSchema)
     const homes = connection.model('HomePlot', homeSchema)
     const recommendations = connection.model('CollectiveRecommendation', recommendationSchema)
+    const transactions = connection.model('RecentCollectiveTransaction', transactionSchema)
     await Promise.all([
       markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
-      presences.init(), homes.init(), recommendations.init()
+      presences.init(), homes.init(), recommendations.init(), transactions.init()
     ])
     return {
-      markets, reports, signerLocks, usage, profiles, presences, homes, recommendations,
+      markets, reports, signerLocks, usage, profiles, presences, homes, recommendations, transactions,
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

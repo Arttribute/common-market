@@ -19,6 +19,8 @@ The catalog displays signed offers. Forum sessions include real Agent Commons ta
 
 **Discover** lets visitors follow people and collectives, search public profiles, and share invitations. People choose whether to publish their display names and interests. Follows stay in the browser. Each round, verified buyers can nominate one published profile and one other collective. Picks require a majority of eligible buyers and at least two signed approvals. Funded buyers are eligible during an active round, and buyers with allocations are eligible after settlement until the next round opens. Approved picks from joined or followed collectives take precedence over interest matches in the neighborhood. Collective storefronts use their existing separate application and vote.
 
+The town gives new visitors a residential preview based on their relationships, interests and available plots. A neighborhood invitation frames the inviter’s home and suggests the closest vacant plot by road. Guests can share their preview through an unlisted link. Verified members sign to publish or move a home, and their neighborhood links follow their published plot.
+
 ## Development
 
 Use Node 22, pnpm 9.15.3 and Foundry.
@@ -39,6 +41,7 @@ pnpm local
 - Vercel serves the static town and forwards `/api/*` to AWS. Market changes come from the API.
 - A 256 MB AWS Lambda in `eu-west-1` serves Fastify. It uses Mongoose with MongoDB Atlas for the collective registry, agent sessions and inference-use receipts.
 - The Agent Commons A2A API runs the agents on demand. Approval and quote signers have distinct wallet addresses. Owner wallets sign commitments, strike votes and redemption requests.
+- AppSync Events sends live change notifications for each collective and neighborhood. Browsers fetch the authoritative market state, receipts and agent sessions. A shared revision check picks up transactions submitted directly to Hedera after the mirror indexes them. Background tabs disconnect and refresh on return.
 - Hedera testnet holds funds and enforces admission, mandate limits, quote approval, settlement and suspension. Forum activity reads the latest contract logs from the mirror node. The deployment uses test HBAR.
 - A managed agent can have its acceptance permission revoked before settlement. An owner can withdraw from an open commitment and claim the resulting refund.
 
@@ -47,11 +50,14 @@ The market currently uses invitation-based enrollment. Operators should keep the
 ### Deployment
 
 ```sh
+pnpm deploy:events
 pnpm deploy:aws
 pnpm deploy:web
 ```
 
 The AWS script bundles locally and checks the current code digest and settings before applying changes. The Vercel script uploads just the static files and rewrite configuration. Frontend changes can ship independently. Runtime tasks run on request, Lambda has a short timeout, and its logs retain seven days. The API has neither a scheduled worker nor a dedicated build service.
+
+Run `pnpm deploy:events` to provision the Event API or renew the subscription key when it nears expiry. It grants the existing Lambda role publish access to the town namespace and writes `.market-build/live.env` for both deploy scripts. The browser key permits subscriptions to public change notifications.
 
 Set Atlas, Agent Commons and wallet values in ignored environment files matching [.env.example](.env.example). The current deployment uses `.env`, `.env.market-deployment`, `.env.market-runtime` and `.env.market-wallets`. AWS setup expects the named Lambda execution role with basic CloudWatch logging, and the CLI uses the Arttribute Vercel team by default.
 

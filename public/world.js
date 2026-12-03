@@ -135,6 +135,8 @@ export function createWorld({ stage, canvas, layer, select }) {
   let frame = 0
   let delegated = false
   let home = buildings.home
+  let neighborhoodFocus = buildings.home
+  let visiting = false
   let activity
   let activityTimer
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -185,8 +187,8 @@ export function createWorld({ stage, canvas, layer, select }) {
   function origin() {
     const compact = size.width <= 760
     const x = compact ? size.width / 2 : Math.max(size.width / 2, 388 + (size.width - 388) * .28)
-    return [x - scale() * (home.x + (compact ? 47 : 0)) + view.x,
-      mapHeight() / 2 - scale() * (home.y + (compact ? -22 : 45)) + view.y]
+    return [x - scale() * neighborhoodFocus.x + view.x,
+      mapHeight() / 2 - scale() * neighborhoodFocus.y + view.y]
   }
 
   function character({ x, y, role, step, facing }) {
@@ -235,12 +237,17 @@ export function createWorld({ stage, canvas, layer, select }) {
       if (item.role) character(item)
       else drawLandmark(item)
     }
+    const compact = size.width <= 760
+    const homeLabelY = top + pinY(scene.find(place => place.key === 'home') ?? home, compact) * factor
+    const labelGap = compact ? 42 : 53
     for (const place of scene) {
       const element = pins.get(place.key)
       if (!element) continue
       const x = left + place.x * factor
-      const compact = size.width <= 760
-      const y = top + pinY(place, compact) * factor
+      let y = top + pinY(place, compact) * factor
+      if (place.inviter && Math.abs(place.x - home.x) * factor < (compact ? 116 : 183) && Math.abs(y - homeLabelY) < labelGap) {
+        y = homeLabelY - labelGap >= 28 ? homeLabelY - labelGap : homeLabelY + labelGap
+      }
       element.style.left = x + 'px'
       element.style.top = y + 'px'
       element.hidden = x < (compact ? 29 : 390) || x > size.width - 26 || y < 28 || y > mapHeight() - 11
@@ -255,6 +262,13 @@ export function createWorld({ stage, canvas, layer, select }) {
 
   function center() {
     view = { zoom: 1, x: 0, y: 0 }
+    repaint()
+  }
+
+  function focus(place) {
+    view = { zoom: 1, x: 0, y: 0 }
+    view.x = (neighborhoodFocus.x - place.x) * scale()
+    view.y = (neighborhoodFocus.y - place.y) * scale()
     repaint()
   }
 
@@ -277,8 +291,12 @@ export function createWorld({ stage, canvas, layer, select }) {
     context = view.context
     delegated = view.delegated
     const nextHome = view.home ?? buildings.home
-    const relocated = home.gate !== nextHome.gate
+    const nextFocus = view.focus ?? nextHome
+    const relocated = home.gate !== nextHome.gate || visiting !== Boolean(view.inviterPlot)
+      || neighborhoodFocus.x !== nextFocus.x || neighborhoodFocus.y !== nextFocus.y
     home = nextHome
+    neighborhoodFocus = nextFocus
+    visiting = Boolean(view.inviterPlot)
     scene = view.landmarks
     if (relocated) center()
     for (const place of scene) {
@@ -301,6 +319,9 @@ export function createWorld({ stage, canvas, layer, select }) {
       pin.title = place.status ? place.label + ' · ' + place.status : place.label
       pin.dataset.sign = place.sign ?? 'wood'
       pin.dataset.standing = place.standing ?? ''
+      pin.dataset.key = place.key
+      pin.dataset.plot = place.plotId ?? ''
+      pin.classList.toggle('inviter', Boolean(place.inviter))
     }
     for (const [key, pin] of pins) {
       if (scene.some(place => place.key === key)) continue
@@ -377,5 +398,5 @@ export function createWorld({ stage, canvas, layer, select }) {
     repaint()
   }
 
-  return { update, journey: runJourney, center, appearance }
+  return { update, journey: runJourney, center, focus, appearance }
 }

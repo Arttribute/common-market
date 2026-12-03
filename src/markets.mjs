@@ -8,6 +8,13 @@ export function validAddress(value) {
 export function createMarkets({ store, connection, group }) {
   const key = address => group + ':' + address.toLowerCase()
   const binding = entry => useMarket(connection, entry.address)
+  const events = connection.artifact.abi.filter(fragment => fragment.type === 'event')
+
+  function eventFromLog(log, timestamp) {
+    const decoded = log.eventName ? log : decodeEventLog({ abi: events, data: log.data, topics: log.topics, strict: true })
+    return { name: decoded.eventName, data: decoded.args, index: log.logIndex,
+      block: log.blockNumber, hash: log.transactionHash, timestamp }
+  }
 
   async function register({ address, title, pack, deployedBlock }) {
     const market = useMarket(connection, getAddress(address))
@@ -102,40 +109,44 @@ export function createMarkets({ store, connection, group }) {
     return memberships.filter(Boolean)
   }
 
-  async function recentEvents(entry) {
+  async function recentEvents(entry, limit = 100) {
     const market = binding(entry)
-    const events = connection.artifact.abi.filter(fragment => fragment.type === 'event')
     if (connection.chain.id === 296) {
       const url = new URL('https://testnet.mirrornode.hedera.com/api/v1/contracts/' + market.address + '/results/logs')
-      url.search = 'limit=100&order=desc'
+      url.search = 'limit=' + limit + '&order=desc'
       const response = await fetch(url, { signal: AbortSignal.timeout(8500) })
       if (!response.ok) throw new Error('The Hedera mirror returned HTTP ' + response.status + '.')
       const result = await response.json()
-      return result.logs.map(log => {
-        const event = decodeEventLog({ abi: events, data: log.data, topics: log.topics, strict: true })
-        return {
-          name: event.eventName, data: event.args, index: log.index, block: log.block_number,
-          timestamp: log.timestamp, hash: log.transaction_hash
-        }
-      })
+      return result.logs.map(log => eventFromLog({ ...log, logIndex: log.index, blockNumber: log.block_number,
+        transactionHash: log.transaction_hash }, log.timestamp))
     }
     const logs = await connection.client.getLogs({
       address: market.address, events, fromBlock: BigInt(entry.deployedBlock), strict: true
     })
-    return logs.slice(-100).reverse().map(log => ({
-      name: log.eventName, data: log.args, index: log.logIndex,
-      block: log.blockNumber, hash: log.transactionHash
-    }))
+    return logs.slice(-limit).reverse().map(log => eventFromLog(log))
+  }
+
+  async function recentTransactions(entry, limit) {
+    return store.transactions.find({ marketId: entry._id }, { events: 1 }).sort({ createdAt: -1 }).limit(limit).lean()
   }
 
   async function timeline(entry) {
-    const [logs, recordings] = await Promise.all([
-      recentEvents(entry),
+    const [indexed, receipts, recordings] = await Promise.all([
+      recentEvents(entry).catch(() => null), recentTransactions(entry, 40),
       store.reports.find({ marketId: entry._id }, { kind: 1, round: 1, report: 1, createdAt: 1 })
-        .sort({ createdAt: -1 }).limit(24).lean()
+        .sort({ createdAt: -1, _id: -1 }).limit(24).lean()
     ])
-    return { logs, recordings }
+    const indexedHashes = new Set((indexed ?? []).map(log => log.hash.toLowerCase()))
+    const logs = [...(indexed ?? []), ...receipts.flatMap(receipt => receipt.events)
+      .filter(log => !indexedHashes.has(log.hash.toLowerCase()))]
+      .sort((a, b) => Number(b.block) - Number(a.block) || b.index - a.index).slice(0, 100)
+    return { logs, recordings, indexingAvailable: Boolean(indexed) }
   }
 
-  return { register, get, list, binding, describe, timeline, affiliations, isAdmitted }
+  async function revision(entry) {
+    const [[latest], [receipt]] = await Promise.all([recentEvents(entry, 1), recentTransactions(entry, 1)])
+    return { indexed: latest ? latest.hash + ':' + latest.index : null, received: receipt?._id ?? null }
+  }
+
+  return { register, get, list, binding, describe, timeline, affiliations, isAdmitted, eventFromLog, revision }
 }
