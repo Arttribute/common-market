@@ -66,6 +66,7 @@ let historyGeneration = 0
 let playback = 0
 let personalAgent = null
 let linkedAccount = null
+let commonsAccountLoad
 let commonsAgentRestore
 let currentView
 let externalAgent = null
@@ -870,7 +871,8 @@ function visitNotice(map) {
     const actual = Boolean(state.land.invitation)
     return callout('You’re visiting your inviter', actual ? 'Claim a nearby plot to appear in their neighborhood.' : 'This link opens a preview of your inviter’s home.',
       node('div', { class: 'btn-group' }, actual && button('Join this neighborhood', async () => {
-        if (!linkedAccount?.verified) { await connectPersonalAgent(); return }
+        const account = linkedAccount ?? await loadCommonsAccount()
+        if (!account?.verified) { await connectPersonalAgent(); return }
         if (!state.wallet) await connectWallet()
         if (state.wallet && currentView?.home) await publishHome(currentView.home.plotId, true)
       }, { variant: 'primary', size: 'sm' }), button('Meet your inviter', meetInviter, { variant: actual ? 'outline' : 'primary', size: 'sm' }),
@@ -994,6 +996,16 @@ async function connectPersonalAgent() {
   location.assign('/api/commons/connect?return=' + encodeURIComponent(returnTo))
 }
 
+function loadCommonsAccount() {
+  if (!commonsAccountLoad) {
+    commonsAccountLoad = api('/commons/account').then(({ account }) => {
+      linkedAccount = account
+      return account
+    }).finally(() => { commonsAccountLoad = null })
+  }
+  return commonsAccountLoad
+}
+
 function restoreCommonsAgentOnce() {
   if (!commonsAgentRestore) commonsAgentRestore = restoreCommonsAgent().finally(() => { commonsAgentRestore = null })
   return commonsAgentRestore
@@ -1001,8 +1013,7 @@ function restoreCommonsAgentOnce() {
 
 async function restoreCommonsAgent() {
   const status = new URL(location.href).searchParams.get('agent')
-  const { account } = await api('/commons/account')
-  linkedAccount = account
+  const account = await loadCommonsAccount()
   if (status) {
     const url = new URL(location.href)
     url.searchParams.delete('agent')
