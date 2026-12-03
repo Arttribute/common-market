@@ -66,6 +66,7 @@ let historyGeneration = 0
 let playback = 0
 let personalAgent = null
 let linkedAccount = null
+let commonsAgentRestore
 let currentView
 let externalAgent = null
 let shared = { key: null, agents: [], members: [] }
@@ -342,6 +343,7 @@ async function openPurchases(reference = null) {
 }
 
 async function openCollectiveBuy(proposal) {
+  if (!linkedAccount || !personalAgent) await restoreCommonsAgentOnce()
   if (!linkedAccount?.verified || !personalAgent) return connectPersonalAgent()
   if (!await signInToMarket()) return
   const snapshot = await api('/commerce/desk')
@@ -990,6 +992,11 @@ async function connectPersonalAgent() {
   if (!state.config.commonsSignIn) { connectWithProjectKey(); return }
   const returnTo = location.pathname + location.search
   location.assign('/api/commons/connect?return=' + encodeURIComponent(returnTo))
+}
+
+function restoreCommonsAgentOnce() {
+  if (!commonsAgentRestore) commonsAgentRestore = restoreCommonsAgent().finally(() => { commonsAgentRestore = null })
+  return commonsAgentRestore
 }
 
 async function restoreCommonsAgent() {
@@ -3459,7 +3466,7 @@ void (async () => {
       serviceProducts = products
       render()
     }).catch(() => {})
-    void restoreCommonsAgent().then(() => {
+    void restoreCommonsAgentOnce().then(() => {
       if (state.tab === 'market' && state.marketMode === 'purchases') return loadPurchases()
       if (state.tab === 'market' && state.marketMode === 'organizations') return loadOrganizations()
     }).catch(() => notify('Agent Commons could not restore the linked agent.', true))
