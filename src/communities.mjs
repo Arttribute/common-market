@@ -112,7 +112,8 @@ export function createCommunities({ group, store, connection, markets, organizat
     const members = await store.memberships.find({ communityId: room._id, kind: 'person', status: 'active' },
       { wallet: 1, name: 1, rulesVersion: 1 }).lean()
     const current = viewer.staff && viewer.role === 'owner' || viewer.member?.rulesVersion === room.rulesVersion
-    return { room, viewer, current, members: [{ wallet: room.owner, rulesVersion: room.rulesVersion }, ...members] }
+    return { room, viewer, current, members: [{ wallet: room.owner, rulesVersion: room.rulesVersion },
+      ...members.filter(member => member.wallet !== room.owner)] }
   }
 
   async function adoptCharter(id, wallet, rules, version) {
@@ -195,7 +196,11 @@ export function createCommunities({ group, store, connection, markets, organizat
       ...(viewer.role === 'organization' ? { kind: 'organization' } : {}) }).sort({ updatedAt: -1, _id: 1 }).limit(100).lean() : []
     const invites = viewer.staff ? await store.communityInvites.find({ communityId: room._id, revoked: false,
       expires: { $gt: since() } }, { audience: 1, expires: 1, wallet: 1, label: 1 }).sort({ createdAt: -1 }).limit(20).lean() : []
+    const leadership = room.visibility === 'public' || viewer.role
+      ? [{ role: 'owner', wallet: room.owner }, ...room.moderators.filter(wallet => wallet !== room.owner).map(wallet => ({ role: 'moderator', wallet }))]
+      : undefined
     return { ...summary(room), rules: room.rules, rulesVersion: room.rulesVersion, owner: viewer.role ? room.owner : undefined,
+      leadership,
       viewer: { role: viewer.role, status: viewer.member?.status ?? null, staff: viewer.staff,
         acceptsRules: viewer.staff || viewer.member?.rulesVersion === room.rulesVersion,
         canJoin: !organization && canJoin && permitted, canApply: canJoin && acceptsPartner(room, viewer.profile, invitation),
@@ -327,7 +332,7 @@ export function createCommunities({ group, store, connection, markets, organizat
     return { revoked: true }
   }
 
-  async function decide(id, wallet, subject, decision, organization) {
+  async function decide(id, wallet, subject, decision, organization, { pendingOnly = false } = {}) {
     const room = await get(id)
     await staff(room, wallet)
     const target = lower(subject)
@@ -342,9 +347,9 @@ export function createCommunities({ group, store, connection, markets, organizat
         ? { $addToSet: { moderators: target } } : { $pull: { moderators: target } })
     } else {
       if (!['approve', 'decline', 'remove'].includes(decision)) fail('Choose an approval or moderation decision.', 400)
+      const status = decision === 'remove' ? 'active' : pendingOnly ? 'pending' : { $in: ['pending', 'declined', 'removed'] }
       const result = await store.memberships.updateOne({ _id: organization ? organizationKey(room, organization) : memberKey(room, target),
-        ...(organization && { kind: 'organization', organization }),
-        status: decision === 'remove' ? 'active' : { $in: ['pending', 'declined', 'removed'] } },
+        ...(organization && { kind: 'organization', organization }), status },
       { $set: { status: { approve: 'active', decline: 'declined', remove: 'removed' }[decision], updatedAt: since() },
         ...(decision !== 'approve' && { $unset: releasePlot }) })
       if (!result.matchedCount) fail('This request or membership has changed.', 409)
@@ -499,7 +504,7 @@ export function createCommunities({ group, store, connection, markets, organizat
   async function post(id, wallet, channel, value, organization, topic, actionId, agentReply, humanApproved = false) {
     const room = await get(id)
     const viewer = await active(room, wallet, channelName(channel), organization)
-    if (agentReply && !humanApproved && (room.agentWrites === false || room.agentReads === false)) fail('This collective requires human-approved posts.', 403)
+    if (agentReply && !humanApproved && room.agentWrites === false) fail('This collective requires human-approved posts.', 403)
     if (!viewer.staff && viewer.member.rulesVersion !== room.rulesVersion) fail('Accept the latest charter to post.', 403)
     if (actionId && await store.messages.exists({ actionId, communityId: room._id, wallet: lower(wallet) })) return { posted: true }
     const content = text(value, 'Message', 1, 1500)

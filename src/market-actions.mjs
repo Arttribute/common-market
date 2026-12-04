@@ -2,11 +2,14 @@ import { createHash } from 'node:crypto'
 import { withMarketLock } from './automation.mjs'
 import { isCollectiveId } from './communities.mjs'
 import { areaFor } from '../public/areas.js'
+import { discussionPostRequest, forumAudience, namedDiscussionPost } from './market-agent-tools.mjs'
 
 export const actionScopes = [
   ['organizations', 'Organizations and services'],
   ['communities', 'Collective setup and moderation'],
-  ['participation', 'Membership, messages and storefronts'],
+  ['participation', 'Membership, partner messages and storefronts'],
+  ['discussion', 'Collective discussion posts'],
+  ['moderation', 'Personal membership requests'],
   ['governance', 'Collective proposals and votes'],
   ['announcements', 'Public district announcements']
 ]
@@ -28,6 +31,16 @@ const outcome = (detail, reference) => ({ detail, ...(reference && { refs: [refe
 const collectiveDirectory = link('dashboard', 'collectives', 'Browse collectives')
 const personRoles = new Set(['owner', 'moderator', 'member'])
 
+export function actionMode(settings, scope) {
+  const modes = settings?.actionModes
+  if (scope === 'discussion') return modes?.discussion ?? modes?.participation ?? 'direct'
+  return modes?.[scope] ?? 'review'
+}
+
+const isDiscussionPost = (name, input) => name === 'post_to_forum' ? Boolean(input.collective)
+  : name === 'post_collective_message' && input.channel === 'discussion' && !input.organization
+const routineModeration = input => !input.organization && ['approve', 'decline'].includes(input.decision)
+
 function isValid(value, schema) {
   if (schema.enum) return schema.enum.includes(value)
   if (schema.type === 'string') return typeof value === 'string' && value.length <= schema.maxLength
@@ -39,9 +52,10 @@ function isValid(value, schema) {
 }
 
 export function createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, sharedWorld, walletProof, catalog = () => [], fail }) {
-  async function placement(actor, wallet, pending, requested) {
+  async function placement(actor, wallet, pending, requested, allowSquare = false) {
     const [regions, home] = await Promise.all([neighborhood.regions(), neighborhood.homeDistrict(wallet, actor)])
     const open = new Set(regions.map(region => region.id))
+    if (allowSquare) open.add('square')
     const current = open.has(pending?.world?.area) ? pending.world.area : null
     const candidate = typeof requested === 'string' ? requested.trim().toLowerCase().replace(/\s+/g, '-') : ''
     const district = [...open].find(id => id === candidate || areaFor(id).label.toLowerCase().replace(/\s+/g, '-') === candidate)
@@ -142,18 +156,25 @@ export function createPlatformActions({ group, store, organizations, communities
         return outcome(room.viewer.role ? 'Joined ' + room.title + '.' : 'Application sent to ' + room.title + '.', roomLink(input))
       }, true),
     post_collective_message: operation('participation', 'Post to collective',
-      'Send a discussion message or partner offer. Use the actual collective ID and optional owned organization ID. Only approved partners can include an offer topic.',
-      { collective: text, channel: choice('discussion', 'partners'), text, organization: text, offerTopic: text },
-      ['collective', 'channel', 'text'], async (wallet, input, id, agentAuthor) => {
+      'Post to a collective discussion or partner desk. Omit the collective ID to use the open collective. Sending an authorized post works independently of reading earlier messages. A partner offer requires its organization.',
+      { collective: text, collectiveTitle: { type: 'string', maxLength: 64 }, channel: choice('discussion', 'partners'), text, organization: text, offerTopic: text },
+      ['channel', 'text'], async (wallet, input, id, agentAuthor) => {
         await communities.post(input.collective, wallet, input.channel, input.text, input.organization, input.offerTopic, id,
           { agentName: agentAuthor.name }, agentAuthor.approved)
-        return outcome('Posted to the collective.', roomLink(input, input.channel, 'Open conversation'))
+        return outcome('Posted in ' + (input.roomTitle ?? 'the collective') + '.', roomLink(input, input.channel, 'Open conversation'))
+      }),
+    post_to_forum: operation('announcements', 'Post to the forum',
+      'Use for an unqualified request to post to the discussion forum, or a request to post in the public district forum. Write a useful short original message if they leave the wording to you. Use post_collective_message instead when the user names a collective or its member discussion. Member reading access is not needed to post.',
+      { text: { type: 'string', maxLength: 240 } }, ['text'], async (wallet, input, id, author) => {
+        if (input.collective) return operations.post_collective_message.run(wallet, { ...input, channel: 'discussion' }, id, author)
+        const post = await sharedWorld.announce(author.owner, author.agent, wallet, input.area, input.text, id, author.name)
+        return outcome('Posted publicly in ' + areaFor(input.area).label + '.', link('district-forum', input.area, 'Open public post', { post }))
       }),
     announce_in_district: operation('announcements', 'Make a public announcement',
       'Say a short message publicly in a town district only when the owner asks for a public announcement. Everyone viewing that district can see it. Never publish direct chats or members’ discussions. Use the current district, or name a different district only when the owner asks.',
       { text: { type: 'string', maxLength: 240 }, area: text }, ['text'], async (wallet, input, id, author) => {
-        await sharedWorld.announce(author.owner, author.agent, wallet, input.area, input.text, id)
-        return outcome('Announced publicly in ' + areaFor(input.area).label + '.', link('world-map', input.area, 'Open district'))
+        const post = await sharedWorld.announce(author.owner, author.agent, wallet, input.area, input.text, id)
+        return outcome('Announced publicly in ' + areaFor(input.area).label + '.', link('district-forum', input.area, 'Open public post', { post }))
       }),
     propose_collective_decision: operation('governance', 'Open collective proposal',
       'Ask this collective to vote on a shared purchase, charter replacement, partner application or other decision. A purchase uses the listed service ID compute or inference. A partner vote needs the actual pending organization ID and moderator access.',
@@ -171,12 +192,12 @@ export function createPlatformActions({ group, store, organizations, communities
           link('decisions', input.collective, 'Open decision', { proposal: row.id }))
       }),
     moderate_collective_member: operation('communities', 'Review membership',
-      'Act on a real membership application or remove a member. Read the charter and membership requests first. Membership and moderation rules still apply.',
+      'Act on a real membership request. Read the charter and pending requests first. Routine personal approvals and declines can be delegated. Staff, removals and organization decisions require a human review.',
       { collective: text, member: text, organization: text, decision: choice('approve', 'decline', 'remove', 'moderator', 'member') },
-      ['collective', 'member', 'decision'], async (wallet, input) => {
-        await communities.decide(input.collective, wallet, input.member, input.decision, input.organization)
+      ['collective', 'member', 'decision'], async (wallet, input, _id, author) => {
+        await communities.decide(input.collective, wallet, input.member, input.decision, input.organization, { pendingOnly: !author.approved })
         return outcome('Collective membership updated.', link('room', input.collective, 'Open collective'))
-      }, true),
+      }, input => !routineModeration(input)),
     publish_storefront: operation('participation', 'Change storefront visibility',
       'Publish or remove the organization’s storefront in an approved public collective. A storefront needs a free plot and current charter acceptance.',
       { collective: text, organization: text, publish: flag }, ['collective', 'organization', 'publish'], async (wallet, input) => {
@@ -193,18 +214,39 @@ export function createPlatformActions({ group, store, organizations, communities
   const access = link('desk', 'access', 'Agent access')
   const tools = Object.entries(operations).map(([name, definition]) => ({ name, description: definition.description, parameters: definition.parameters }))
   const includes = name => Object.hasOwn(operations, name)
-  const view = row => ({ id: row._id, title: operations[row.name].title, state: row.state, input: row.input, wallet: row.wallet, result: row.result })
+  const view = row => ({ id: row._id, title: row.name === 'post_to_forum' ? row.input.collective ? 'Post to collective discussion' : 'Post publicly in district forum'
+    : operations[row.name].title, state: row.state, input: row.input, wallet: row.wallet, result: row.result })
   const scope = (owner, agent) => ({ group, owner, agent })
   const latest = (owner, agent) => store.agentDesks.findOne({ ...scope(owner, agent), conversation: { $exists: false } })
     .select('actionModes actionWallet actionProof').lean()
-  const mode = (settings, scope) => settings?.actionModes?.[scope] ?? 'review'
   const permissions = (settings, name, input) => {
+    if (isDiscussionPost(name, input)) return [actionMode(settings, 'discussion')]
+    if (name === 'moderate_collective_member' && routineModeration(input)) return [actionMode(settings, 'moderation')]
     const scopes = [operations[name].scope].flat()
     if (name === 'start_collective_bargain' && input.create) scopes.push('communities')
-    return scopes.map(scope => mode(settings, scope))
+    return scopes.map(scope => actionMode(settings, scope))
   }
 
   async function prepare(name, input, actor, wallet, pending) {
+    if (name === 'post_to_forum') {
+      if (!discussionPostRequest(pending.text)) fail('Ask your agent to post to the forum or discussion.', 400)
+      const audience = forumAudience(pending.text)
+      if (audience === 'collective') fail('Use the selected collective’s discussion for this post.', 400)
+      const collective = audience === 'district' ? null : pending.world?.collective
+      if (collective) input = { ...input, collective }
+      else input = { ...input, area: await placement(actor, wallet, { ...pending, text: pending.text + ' here' }, undefined, true) }
+    }
+    if (name === 'post_collective_message' && !input.collective) {
+      if (input.collectiveTitle) {
+        const explicit = namedDiscussionPost(pending.text)
+        if (!explicit || explicit.collectiveTitle !== input.collectiveTitle) fail('Open the intended collective to post here.', 400)
+        const result = await communities.agentDirectory(wallet, { query: explicit.collectiveTitle })
+        const exact = result.rooms.filter(room => room.title.toLowerCase() === explicit.collectiveTitle.toLowerCase())
+        const target = exact.find(room => room.id === pending.world?.collective) ?? (exact.length === 1 ? exact[0] : null)
+        if (!target) fail('Open the intended collective to post here.', 400)
+        input = { collective: target.id, channel: 'discussion', text: explicit.text }
+      } else input = { ...input, collective: pending.world?.collective ?? pending.lastCollective }
+    }
     if (name === 'start_collective_bargain') {
       const product = catalog().find(item => item.id === input.service)
       if (!product) fail('This supplier is unavailable.', 404)
@@ -229,15 +271,17 @@ export function createPlatformActions({ group, store, organizations, communities
       if (!publication.test(request) || privateRequest.test(request)) {
         fail('Ask to make a public announcement before sharing a message with the district.', 400)
       }
-      input.area = await placement(actor, wallet, { ...pending, text: request + ' here' }, input.area)
+      input.area = await placement(actor, wallet, { ...pending, text: request + ' here' }, input.area, true)
     }
     if (Object.hasOwn(input, 'collective')) {
       if (!isCollectiveId(input.collective)) fail('Choose a real collective to continue. The Forum is a landmark. Open an existing collective or start a new group.', 400)
       const room = await communities.detail(input.collective, wallet, undefined, input.organization)
       if (wallet && ['start_collective_bargain', 'propose_collective_decision', 'vote_collective_decision'].includes(name)
         && (!personRoles.has(room.viewer.role) || !room.viewer.acceptsRules)) fail('Join the collective and accept its current charter before opening a vote.', 403)
-      if (wallet && name === 'post_collective_message' && (!room.viewer.role || input.channel === 'discussion' && room.viewer.role === 'organization')) {
-        fail('Join the collective to post in its discussion.', 403)
+      if (name === 'post_collective_message' || name === 'post_to_forum') {
+        if (wallet && (!room.viewer.role || isDiscussionPost(name, input) && room.viewer.role === 'organization')) fail('Join this collective to post in its discussion.', 403)
+        if (wallet && !room.viewer.acceptsRules) fail('Accept the current charter before posting.', 403)
+        input = { ...input, roomTitle: room.title }
       }
     }
     return input
@@ -250,7 +294,7 @@ export function createPlatformActions({ group, store, organizations, communities
     return row
   }
 
-  async function apply(owner, agent, id, proof, decision = 'approve', manual = false) {
+  async function apply(owner, agent, id, proof, decision = 'approve', { manual = false, direct = false } = {}) {
     return withMarketLock(store, 'desk-action:' + id, 'The action is processing. Check again in a moment.', async () => {
       const row = await get(owner, agent, id)
       if (row.state !== 'review') return view(row)
@@ -262,9 +306,11 @@ export function createPlatformActions({ group, store, organizations, communities
       const settings = await latest(owner, agent)
       const modes = permissions(settings, row.name, row.input)
       if (modes.includes('off')) fail('This action is disabled in Agent Access.', 403)
-      if (!manual && (modes.some(mode => mode !== 'allow') || action.confirm)) return view(row)
-      const credential = await walletProof(manual ? proof?.id : settings?.actionProof)
-      if (!credential || (!manual && credential.wallet.toLowerCase() !== settings?.actionWallet?.toLowerCase())) {
+      const confirmation = typeof action.confirm === 'function' ? action.confirm(row.input) : action.confirm
+      const directPost = direct && isDiscussionPost(row.name, row.input) && modes.every(mode => ['direct', 'allow'].includes(mode))
+      if (!manual && (confirmation || !directPost && modes.some(mode => mode !== 'allow'))) return view(row)
+      const credential = await walletProof(manual || directPost ? proof?.id : settings?.actionProof)
+      if (!credential || (!manual && !directPost && credential.wallet.toLowerCase() !== settings?.actionWallet?.toLowerCase())) {
         if (!manual) return view(row)
         fail('Sign in with your market wallet to approve this action.', 403)
       }
@@ -299,8 +345,6 @@ export function createPlatformActions({ group, store, organizations, communities
         return { detail: error, result: { error } }
       }
       const settings = await latest(actor.id, agent)
-      const modes = permissions(settings, name, input)
-      if (modes.includes('off')) return { detail: 'This action is disabled in Agent Access.', result: { error: 'Action disabled.' }, refs: [access] }
       const argumentsInOrder = Object.fromEntries(Object.entries(definition.parameters.properties).filter(([key]) => Object.hasOwn(input, key))
         .map(([key]) => [key, input[key]]))
       const wallet = (actor.walletProof ?? (settings?.actionProof && await walletProof(settings.actionProof)))?.wallet
@@ -308,15 +352,24 @@ export function createPlatformActions({ group, store, organizations, communities
       try { normalized = await prepare(name, argumentsInOrder, actor.id, wallet, pending) }
       catch (error) {
         const detail = error.statusCode < 500 ? error.message : 'The action could not be prepared. Try again shortly.'
-        return { detail, result: { error: detail }, refs: name === 'start_collective_bargain' || argumentsInOrder.collective ? [collectiveDirectory] : undefined }
+        return { detail, result: { error: detail }, refs: name === 'start_collective_bargain' || name === 'post_to_forum' || argumentsInOrder.collective ? [collectiveDirectory] : undefined }
       }
-      const digest = createHash('sha256').update(JSON.stringify([group, actor.id, agent, pending.id, name, normalized])).digest('hex')
+      const modes = permissions(settings, name, normalized)
+      if (modes.includes('off')) return { detail: 'This action is disabled in Agent Access.', result: { error: 'Action disabled.' }, refs: [access] }
+      const discussion = isDiscussionPost(name, normalized) && discussionPostRequest(pending.text)
+      const targeted = discussion && forumAudience(pending.text) === 'collective'
+      const addressed = discussion && (pending.text.toLowerCase().includes(normalized.roomTitle.toLowerCase())
+        || normalized.collective === pending.world?.collective && (!targeted || /\b(?:this|our|the (?:current|open)) collective\b/i.test(pending.text)))
+      const direct = addressed && Boolean(actor.walletProof)
+      const actionArguments = name === 'post_to_forum' ? null : normalized
+      const digest = createHash('sha256').update(JSON.stringify([group, actor.id, agent, pending.id, name, actionArguments])).digest('hex')
       const id = [digest.slice(0, 8), digest.slice(8, 12), digest.slice(12, 16), digest.slice(16, 20), digest.slice(20, 32)].join('-')
       const row = await store.deskActions.findOneAndUpdate({ _id: id }, { $setOnInsert: {
         ...scope(actor.id, agent), name, agentName: pending.agentName, input: normalized, state: 'review', wallet: actor.walletProof?.wallet, createdAt: new Date()
       } }, { upsert: true, returnDocument: 'after' }).lean()
       try {
-        const action = modes.every(mode => mode === 'allow') ? await apply(actor.id, agent, id) : view(row)
+        const action = direct || (!targeted || addressed) && modes.every(mode => mode === 'allow')
+          ? await apply(actor.id, agent, id, direct ? actor.walletProof : undefined, 'approve', { direct }) : view(row)
         const detail = action.result?.detail ?? (action.state === 'dismissed' ? 'This action was dismissed.'
           : action.title + ' is ready for your approval in chat.')
         return { action, detail, refs: action.result?.refs, result: { action: id, state: action.state, detail, refs: action.result?.refs } }
@@ -337,6 +390,6 @@ export function createPlatformActions({ group, store, organizations, communities
 
   return { forTurn, recent, get: async (...args) => view(await get(...args)), decide: async (owner, agent, id, proof, decision) => {
     if (!['approve', 'dismiss'].includes(decision)) fail('Choose whether to approve or dismiss the action.', 400)
-    return apply(owner, agent, id, proof, decision, true)
+    return apply(owner, agent, id, proof, decision, { manual: true })
   } }
 }

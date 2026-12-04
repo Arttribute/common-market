@@ -2,11 +2,21 @@ import { createHash } from 'node:crypto'
 import { areaFor, areaForPlot } from '../public/areas.js'
 import { parseAsset } from '../public/assets.js'
 import { residenceFor } from '../public/neighborhood.js'
+import { withMarketLock } from './automation.mjs'
 
 const locations = new Set(['home', 'market', 'forum', 'vault', 'collectives', 'inference', 'compute'])
 const speechWindow = 120000
 
 export function createSharedWorld({ store, group, communities, publish, fail }) {
+  const forumKey = area => group + ':district:' + area
+
+  async function forum(area) {
+    if (!areaFor(area)) fail('Choose a town district.', 400)
+    const posts = await store.messages.find({ communityId: forumKey(area), channel: 'forum' },
+      { name: 1, text: 1, createdAt: 1 }).sort({ _id: -1 }).limit(30).lean()
+    return { area, posts: posts.map(post => ({ id: String(post._id), name: post.name, text: post.text, at: post.createdAt })) }
+  }
+
   async function connect(account, wallet, { name, avatar, sharing, displayName } = {}) {
     if (!account?.agent || !wallet) return null
     const address = wallet.toLowerCase()
@@ -54,18 +64,27 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
     if (updated.modifiedCount) await publish('neighborhood', 'agents')
   }
 
-  async function announce(owner, agent, wallet, area, text, id) {
+  async function announce(owner, agent, wallet, area, text, id, forumAuthor) {
     const message = typeof text === 'string' ? text.trim() : ''
     if (!areaFor(area) || !message || message.length > 240) fail('Choose a district and a message up to 240 characters.', 400)
-    const filter = { group, owner, agent, wallet: wallet.toLowerCase(), sharing: true }
-    const speaker = await store.worldAgents.findOne(filter, { announcement: 1 }).lean()
-    if (!speaker) fail('Show your agent to neighbors in Agent settings before making a public announcement.', 403)
-    if (speaker.announcement?.id === id) return
-    const now = new Date()
-    const result = await store.worldAgents.updateOne({ ...filter, $or: [{ announcement: { $exists: false } },
-      { 'announcement.at': { $lte: new Date(now.getTime() - 8000) } }] }, { $set: { announcement: { id, text: message, at: now, area } } })
-    if (!result.matchedCount) fail('Give the district a few seconds before posting again.', 429)
-    await publish('neighborhood', 'agents')
+    const address = wallet.toLowerCase()
+    const speaker = await store.worldAgents.findOne({ group, owner, agent, wallet: address, sharing: true }, { name: 1, displayName: 1 }).lean()
+    const name = speaker?.displayName || speaker?.name || forumAuthor
+    if (!name) fail('Show your agent to neighbors in Agent settings before making a public announcement.', 403)
+    const scope = { communityId: forumKey(area), channel: 'forum', wallet: address }
+    return withMarketLock(store, 'district-post:' + group + ':' + owner, 'Your public post is being published.', async () => {
+      const existing = await store.messages.findOne({ ...scope, actionId: id }, { _id: 1 }).lean()
+      if (existing) return String(existing._id)
+      const now = new Date()
+      if (await store.messages.exists({ communityId: scope.communityId, channel: scope.channel, speakerAccount: owner,
+        createdAt: { $gt: new Date(now.getTime() - 8000) } })) {
+        fail('Give the district a few seconds before posting again.', 429)
+      }
+      const post = await store.messages.create({ ...scope, actionId: id, name, text: message,
+        speakerAgent: agent, speakerAccount: owner, bucket: Math.floor(now.getTime() / 8000), createdAt: now })
+      await publish('neighborhood', 'forum')
+      return String(post._id)
+    })
   }
 
   async function view(area, collective, wallet) {
@@ -74,12 +93,16 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
       if ([403, 404].includes(error.statusCode)) return null
       throw error
     }) : null
-    const parcels = await store.homes.find({ group, plotId: { $type: 'string' } }, { wallet: 1, plotId: 1, label: 1 }).lean()
+    const cutoff = new Date(Date.now() - speechWindow)
+    const [parcels, publicPosts] = await Promise.all([
+      store.homes.find({ group, plotId: { $type: 'string' } }, { wallet: 1, plotId: 1, label: 1 }).lean(),
+      store.messages.find({ communityId: forumKey(area), channel: 'forum', createdAt: { $gt: cutoff } },
+        { wallet: 1, text: 1, speakerAgent: 1, actionId: 1, createdAt: 1 }).sort({ _id: -1 }).limit(40).lean()
+    ])
     const plots = new Map(parcels.map(home => [home.wallet.toLowerCase(), home]))
     const residents = [...plots].filter(([, home]) => areaForPlot(residenceFor(home.plotId)) === area).map(([wallet]) => wallet)
     const members = meeting?.members ?? []
-    const allowed = [...new Set([...residents, ...members.map(member => member.wallet)])]
-    const cutoff = new Date(Date.now() - speechWindow)
+    const allowed = [...new Set([...residents, ...members.map(member => member.wallet), ...publicPosts.map(post => post.wallet)])]
     const agents = await store.worldAgents.find({ group, sharing: true, $or: [{ wallet: { $in: allowed } },
       { 'announcement.area': area, 'announcement.at': { $gt: cutoff } }] }).lean()
     const recentPosts = meeting && agents.length ? await store.messages.find({ communityId: meeting.room._id, channel: 'discussion',
@@ -91,15 +114,17 @@ export function createSharedWorld({ store, group, communities, publish, fail }) 
       members: members.map(({ wallet, name }) => ({ wallet, name: name ?? plots.get(wallet)?.label ?? null,
         plotId: plots.get(wallet)?.plotId ?? null })),
       agents: agents.map(agent => {
-        const publicMessage = agent.announcement?.area === area && agent.announcement.at > cutoff ? agent.announcement : null
+        const post = publicPosts.find(row => row.wallet === agent.wallet && row.speakerAgent === agent.agent)
+        const publicMessage = post ? { id: post.actionId, text: post.text, at: post.createdAt, post: String(post._id) }
+          : agent.announcement?.area === area && agent.announcement.at > cutoff ? agent.announcement : null
         const discussion = speaking.get(agent.wallet)
         const message = publicMessage && (!discussion || publicMessage.at >= discussion.at)
-          ? { id: publicMessage.id, text: publicMessage.text, at: publicMessage.at, audience: 'public' } : discussion
+          ? { id: publicMessage.id, text: publicMessage.text, at: publicMessage.at, post: publicMessage.post, audience: 'public' } : discussion
         return { wallet: agent.wallet, name: agent.displayName || agent.name, avatar: agent.avatar, location: agent.location, movedAt: agent.movedAt,
           plotId: plots.get(agent.wallet)?.plotId ?? null, ...(message && { message }) }
       })
     }
   }
 
-  return { connect, walk, disconnect, view, announce }
+  return { connect, walk, disconnect, view, announce, forum }
 }

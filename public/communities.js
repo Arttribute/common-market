@@ -418,6 +418,14 @@ export function createCommunityWorkspace(ui, initial) {
     if (viewer.staff && state.pane === 'moderation') return [...header, ...moderation(room)]
     const organizations = room.people.filter(member => member.kind === 'organization')
     return [...header, section('Charter', area), node('p', { class: 'charter' }, room.rules),
+      room.leadership?.length > 0 && section('Leadership'),
+      room.leadership?.length > 0 && rows(room.leadership.map(person => node('div', { class: 'row' },
+        lead(labels[person.role], 'shield-check', person.wallet), node('span', { class: 'row-main' },
+          node('strong', {}, labels[person.role]), node('small', {}, short(person.wallet))),
+        iconButton('Copy ' + person.role + ' wallet', 'copy', async () => {
+          await navigator.clipboard.writeText(person.wallet)
+          notify('Wallet address copied.')
+        }, { size: 'sm' })))),
       ...welcomeList(room),
       viewer.role === 'organization' && room.visibility === 'public' && viewer.acceptsRules &&
         card('Public storefront', viewer.storefront ? 'Your storefront is visible in ' + area + '.'

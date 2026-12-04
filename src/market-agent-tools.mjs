@@ -20,6 +20,30 @@ const marketTool = (name, description, properties, required) => ({
 const canPrepareCheckout = text => /\b(?:buy|purchase|order)\b.{0,80}\b(?:now|right away|at (?:the )?list price)\b/i.test(text)
   && !/\b(?:don['’]t|do not|never|can we|can i|should we|should i|already|if)\b/i.test(text)
 
+const postInstruction = (text = '') => text.replace(/["“][^"”]*["”]/g, '').split(/[:\n]/, 1)[0]
+
+export function discussionPostRequest(text) {
+  const instruction = postInstruction(text)
+  return /\b(?:say|post|send|write|publish|share|reply|ask|put)\b/i.test(instruction)
+    && /\b(?:forum|discussion|thread|collective chat)\b/i.test(instruction)
+    && !/^\s*(?:what|who|why|how|did|when|where|has|have)\b/i.test(instruction)
+    && !/\b(?:do not|don['’]t|never)\s+(?:say|post|send|write|publish|share|reply|ask|put)|\b(?:draft only|just a draft|privately|keep (?:it|this) private)\b/i.test(instruction)
+}
+
+export function forumAudience(text) {
+  const instruction = postInstruction(text)
+  if (/\b(?:collective(?:[’']s)?\s+(?:forum|discussion|chat|thread)|members?[’']?\s+(?:chat|discussion|thread)|(?:in|on|to)\s+(?:the|this|our)\s+collective)\b/i.test(instruction)) return 'collective'
+  if (/\b(?:publicly|public forum|district forum|town forum|neighborhood forum|everyone in (?:this|the) district)\b/i.test(instruction)) return 'district'
+  return 'forum'
+}
+
+export function namedDiscussionPost(text) {
+  const match = /^\s*(?:please\s+)?(?:post|write|send)\s+(?:in|to|on)\s+(?:the\s+)?(?:member\s+)?(?:discussion|thread|forum)\s+(?:of|for|in)\s+["“]([^"”]+)["”]\s*:\s*([\s\S]+)$/i.exec(text)
+  if (!match) return null
+  const message = match[2].trim()
+  return { channel: 'discussion', collectiveTitle: match[1].trim(), text: /^["“][\s\S]*["”]$/.test(message) ? message.slice(1, -1) : message }
+}
+
 function marketTools(usePaid, products) {
   const quantity = { type: 'integer', minimum: 1, maximum: Math.max(1, ...products.map(item => item.maxQuantity)),
     description: 'Only supply a quantity if the owner explicitly named that exact number. Omit this field whenever the owner delegates quantity or asks how many they can afford.' }
@@ -30,6 +54,7 @@ function marketTools(usePaid, products) {
       { view: enumOf(Object.keys(views)), service: enumOf(['inference', 'compute']) }, ['view']),
     marketTool('catch_up', 'Read recent Common Market chats, collective discussions, or activity. For Common Market conversation history use this tool. Scope all includes chats, discussions and recent market activity. Optionally select a chat ID or a topic.',
       { scope: enumOf(['all', 'chats', 'collectives', 'town']), conversation: string, query: string }, ['scope']),
+    marketTool('explain_member_access', 'Explain who can give this agent read access to collective discussions.', {}, []),
     marketTool('draft_mandate', 'Prepare a buying mandate draft for human review. Pass the owner’s total budget in USDC when given. Otherwise a small starter draft is available. Omit quantity when the owner lets you choose. Only pass maxUnitPrice if the owner gave a separate per-unit cap.',
       { service: enumOf(['inference', 'compute']), budget: money, quantity, maxUnitPrice: money, instruction: string }, ['service']),
     marketTool('review_purchase', 'Read a Common OS or CommonRouter purchase. Use next_step to check whether it was bought, continue a draft, or show the next checkout action. Use proposal, mandate, or order to open a specific record. Omit ID for the latest matching purchase.',
@@ -83,10 +108,23 @@ function explicitWalk(text) {
   return null
 }
 
-export function marketCommand(text, drafts, snapshot) {
+export function marketCommand(text, drafts, snapshot, world) {
   const place = explicitWalk(text)
   if (place) return { tool: 'visit_place', args: { place } }
   const value = text.toLowerCase()
+  if (/^\s*who\b.*\b(?:grant|give|allow|enable|controls?)\b.*\b(?:read access|reading|permissions?)\b/i.test(text)) {
+    return { tool: 'explain_member_access', args: {} }
+  }
+  if (/^\s*who\s+(?:(?:is|are)\s+(?:the\s+)?(?:owners?|moderators?|owner\/moderator)(?:\s+of)?|owns|moderates)(?:\s+(?:(?:this|our|the open|the current)\s+collective|the collective we have open))?[.!?\s]*$/i.test(text)) {
+    return { tool: 'read_collective', args: {} }
+  }
+  const namedPost = namedDiscussionPost(text)
+  if (namedPost) return { tool: 'post_collective_message', args: namedPost }
+  const request = /^\s*(?:please\s+)?(approve|decline)\s+(?:the\s+)?(?:pending\s+)?(?:personal\s+)?membership\s+(?:application|request)\s+from\s+(?:wallet\s+)?(0x[a-f0-9]{40})(?:\s+in\s+(?:this|the open)\s+collective)?[.!\s]*$/i.exec(text)
+  if (request && world?.collective) return { tool: 'moderate_collective_member', args: { collective: world.collective, decision: request[1].toLowerCase(), member: request[2] } }
+  if (/^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?(?:say|post|write)\s+(?:something|a short message)\s+(?:on|in|to)\s+(?:the\s+)?(?:(?:public|district|town|neighborhood|discussion)\s+){0,2}forum[.!?\s]*$/i.test(text)) {
+    return { tool: 'post_to_forum', args: { text: 'What would make it worthwhile for us to bargain together? Which service and terms would you want to prioritize?' } }
+  }
   if (/\b(?:catch (?:me|us) up|up to date|what(?:'s| has| is) (?:generally )?(?:been )?happening)\b/.test(value)
     && !/\b(?:about|regarding|on [^ ]+ in)\b/.test(value)) {
     if (/\b(?:town|market activity|around here)\b/.test(value)) return { tool: 'catch_up', args: { scope: 'town' } }
@@ -118,7 +156,8 @@ export function marketCommand(text, drafts, snapshot) {
   if (!/\b(?:draft|propose|prepare)\b/.test(value)) return null
   if (!service || !budget) return null
   const quantity = value.match(/\b(\d+)\s+(?:(?:model|inference|compute)\s+)?(?:credits?|minutes?)\b/)
-  return { tool: 'draft_mandate', args: { service, budget: budget[1] ?? budget[2], ...(quantity && { quantity: Number(quantity[1]) }) } }
+  const immediate = /^prepare a buying proposal for (?:common\s*(?:os|router)) with a maximum budget of \d{1,9}(?:\.\d{1,6})? usdc\.?$/.test(value)
+  return { tool: 'draft_mandate', args: { service, budget: budget[1] ?? budget[2], ...(quantity && { quantity: Number(quantity[1]) }) }, immediate }
 }
 
 const productView = ({ id, name, unit, listPrice, maxQuantity, minimumBuyers }) =>
@@ -191,6 +230,10 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
   async function execute(name, args) {
     if (!available.some(tool => tool.name === name)) return blocked('This action is unavailable in this chat.')
     if (name === 'catch_up') return catchUp(args)
+    if (name === 'explain_member_access') {
+      const detail = 'You grant your agent member access in Agent settings under Market reading. Your signed-in wallet must belong to the collective, and its charter must allow agent reading. The public district forum is open to everyone.'
+      return done(detail, { reading: 'wallet owner', policy: 'collective charter' }, [reference('desk', 'access', 'Agent settings')])
+    }
     if (platform?.includes(name)) return platform.execute(name, args)
     if (reader?.includes(name)) return reader.read(name, args)
     if (name === 'visit_place') {

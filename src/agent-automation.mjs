@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { collectiveInterests, normalizeInterests } from '../public/interests.js'
 import { withMarketLock } from './automation.mjs'
+import { actionMode } from './market-actions.mjs'
 
 const minute = 60000
 const triggerNames = ['discussions', 'organizations', 'bids', 'decisions']
@@ -10,6 +11,10 @@ const defaults = { enabled: false, triggers: [], topics: [], interval: 0, instru
 const digest = value => createHash('sha256').update(value).digest('hex')
 const sameWallet = (a, b) => Boolean(a && b && a.toLowerCase() === b.toLowerCase())
 const plain = (value, length) => typeof value === 'string' ? value.trim().slice(0, length) : ''
+const watchesCollectives = triggers => triggers.includes('discussions') || triggers.includes('decisions')
+const mayReply = (settings, event) => settings.automation?.access ? event?.post?.channel !== 'partners'
+  : actionMode(settings, event?.post?.channel === 'partners' ? 'participation' : 'discussion') === 'allow'
+const mayVote = settings => Boolean(settings.automation?.access) || actionMode(settings, 'governance') === 'allow'
 const choices = ['quiet', 'notify', 'reply', 'accept', 'approve_proposal', 'decline_proposal']
 const decisionTool = { name: 'report_background_decision', description: 'Report the result of this Common Market background check. Select quiet when no action helps. Use the exact listed event key when recommending an action.',
   parameters: { type: 'object', properties: { decision: { type: 'string', enum: choices }, event: { type: 'string' }, text: { type: 'string', maxLength: 600 } },
@@ -28,11 +33,18 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
   const fields = 'owner agent automation automationLog learningQueue marketMemoryRefs readScope readWallet readProof actionModes actionWallet actionProof preferredKnowledge'
   const profile = id => store.agentDesks.findById(id).select(fields).lean()
   const current = settings => ({ _id: settings._id, 'automation.revision': settings.automation.revision })
+  async function memberWallet(settings) {
+    const access = settings.automation?.access ?? (settings.readScope === 'wallet' && {
+      wallet: settings.readWallet, proof: settings.readProof
+    })
+    const proof = access?.wallet && await walletProof(access.proof)
+    return sameWallet(proof?.wallet, access?.wallet) ? proof.wallet : null
+  }
   const visible = record => {
     const config = record?.automation ?? defaults
     const { enabled, triggers, topics, interval, instructions, replies, escrowAccept, votes, learn, notes, knowledge, nextSchedule, status, syncedAt, memoryStatus } = config
     return { enabled, triggers, topics, interval, instructions, replies, escrowAccept, votes, escrowAvailable: Boolean(escrow),
-      learn, notes, knowledge, nextSchedule, status, syncedAt, memoryStatus,
+      learn, notes, knowledge, nextSchedule, status, syncedAt, memoryStatus, wallet: (config.access ? config.access.wallet : record?.readWallet) ?? null,
       queuedPreferences: record?.learningQueue?.length ?? 0, activity: record?.automationLog ?? [] }
   }
 
@@ -47,22 +59,25 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     const triggers = [...new Set(input.triggers)]
     const enabled = input.enabled === true
     if (enabled && !triggers.length && !input.interval) fail('Choose an event or a scheduled check-in.', 400)
-    const watchCollective = enabled && triggers.some(name => name === 'discussions' || name === 'decisions')
-    const readProof = watchCollective ? await walletProof(previous?.readProof) : null
-    if (watchCollective && !(previous?.readScope === 'wallet' && sameWallet(readProof?.wallet, proof?.wallet))) {
-      fail('Enable collective reading in Agent Access with your signed-in wallet before watching collective activity.', 403)
-    }
-    const replyProof = input.replies === true && await walletProof(previous?.actionProof)
-    if (enabled && input.replies === true && (!triggers.includes('discussions') || previous?.actionModes?.participation !== 'allow'
-      || !sameWallet(replyProof?.wallet, readProof?.wallet))) {
-      fail('Allow membership and message actions in Agent Access before enabling discussion replies.', 403)
-    }
+    const scoped = input.access === 'background'
+    const watchCollective = enabled && watchesCollectives(triggers)
+    const replies = input.replies === true
     const escrowAccept = enabled && input.escrowAccept === true
-    if (escrowAccept && (!escrow || !proof?.wallet || !triggers.includes('bids'))) fail('Sign in with the mandate owner’s wallet and enable bid updates.', 403)
     const votes = enabled && input.votes === true
-    if (votes && (!decisions || !triggers.includes('decisions') || previous?.actionModes?.governance !== 'allow'
-      || !sameWallet((await walletProof(previous?.actionProof))?.wallet, readProof?.wallet))) {
-      fail('Allow collective proposals and votes in Agent Access before delegating background votes.', 403)
+    const needsWallet = watchCollective || escrowAccept
+    if (enabled && replies && !triggers.includes('discussions')) fail('Select new messages to let your agent reply.', 400)
+    if (votes && (!decisions || !triggers.includes('decisions'))) fail('Select collective proposals to let your agent vote.', 400)
+    if (escrowAccept && (!escrow || !triggers.includes('bids'))) fail('Select supplier bids to let your agent evaluate eligible escrow bids.', 400)
+    if (needsWallet && !proof?.wallet) fail('Confirm your wallet sign-in here to save these background permissions.', 403)
+    if (watchCollective && !scoped) {
+      const readProof = previous?.readScope === 'wallet' && await walletProof(previous.readProof)
+      if (!sameWallet(readProof?.wallet, proof.wallet)) fail('Save the selected background permissions with your signed-in wallet.', 403)
+      if (replies || votes) {
+        const actionProof = await walletProof(previous?.actionProof)
+        const allowed = (!replies || actionMode(previous, 'discussion') === 'allow' || actionMode(previous, 'participation') === 'allow')
+          && (!votes || actionMode(previous, 'governance') === 'allow')
+        if (!allowed || !sameWallet(actionProof?.wallet, proof.wallet)) fail('Save the requested background actions with your signed-in wallet.', 403)
+      }
     }
     let topics
     try { topics = normalizeInterests(input.topics ?? []) } catch (error) { fail(error.message, 400) }
@@ -76,7 +91,8 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     }
     const now = new Date()
     const automation = { enabled, triggers, topics, interval: input.interval, instructions: plain(input.instructions, 900),
-      replies: input.replies === true, votes, escrowAccept, escrowProof: escrowAccept ? proof.id : null, escrowWallet: escrowAccept ? proof.wallet : null,
+      replies, votes, escrowAccept, escrowProof: escrowAccept ? proof.id : null, escrowWallet: escrowAccept ? proof.wallet : null,
+      ...(scoped && { access: { scope: 'background', ...(needsWallet && { wallet: proof.wallet, proof: proof.id }) } }),
       learn: input.learn === true, notes, knowledge, link: actor.link, agentName: selected.name,
       cursor: previous?.automation?.enabled && enabled ? previous.automation.cursor ?? now : now,
       nextAt: now, status: enabled ? 'Listening' : 'Paused', revision: randomUUID(),
@@ -183,7 +199,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
   async function candidates(settings, wallet, now) {
     const { triggers, cursor, topics } = settings.automation
     const after = new Date(Math.max(new Date(cursor).getTime() || 0, now.getTime() - 24 * 60 * minute))
-    if (settings.readScope === 'off') return []
+    if (settings.readScope === 'off' && !settings.automation.access) return []
     const [posts, listings, offers, bids, proposals] = await Promise.all([
       wallet && triggers.includes('discussions') ? communities.recentPosts(wallet, null, after) : [],
       triggers.includes('organizations') ? organizations.recentListings(after) : [],
@@ -221,21 +237,20 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
       if (!manual && configuration.nextAt > now) return false
       if (manual && configuration.lastRun && now - configuration.lastRun < minute) fail('Wait a minute before running another check.', 429)
       const filter = current(settings)
-      const readProof = settings.readScope === 'wallet' && await walletProof(settings.readProof)
-      const wallet = sameWallet(readProof?.wallet, settings.readWallet) ? readProof.wallet : null
+      const wallet = await memberWallet(settings)
       const scheduled = manual || (configuration.nextSchedule && configuration.nextSchedule <= now)
       const due = await candidates(settings, wallet, now)
-      const listening = configuration.triggers.some(name => name === 'discussions' || name === 'decisions') && !wallet
+      const listening = (watchesCollectives(configuration.triggers) || configuration.access && configuration.escrowAccept) && !wallet
         ? 'Renew wallet sign-in to read collective activity' : 'Listening'
       if (!scheduled && !due.length) {
         await store.agentDesks.updateOne(filter, { $set: { 'automation.nextAt': new Date(now.getTime() + 2 * minute),
           'automation.cursor': now, 'automation.status': listening } })
         return false
       }
-      const delegated = wallet && (configuration.replies || configuration.votes) && await walletProof(settings.actionProof)
-      const readWrite = configuration.replies && due.some(event => event.post || event.ballot) && settings.actionModes?.participation === 'allow'
-        && sameWallet(delegated?.wallet, wallet)
-      const canVote = configuration.votes && settings.actionModes?.governance === 'allow' && sameWallet(delegated?.wallet, wallet)
+      const delegated = wallet && (configuration.replies || configuration.votes) && (configuration.access ? wallet : (await walletProof(settings.actionProof))?.wallet)
+      const readWrite = configuration.replies && due.some(event => (event.post || event.ballot) && mayReply(settings, event))
+        && sameWallet(delegated, wallet)
+      const canVote = configuration.votes && mayVote(settings) && sameWallet(delegated, wallet)
       const escrowProof = escrow && configuration.escrowAccept && await walletProof(configuration.escrowProof)
       const escrowWallet = sameWallet(escrowProof?.wallet, configuration.escrowWallet) ? escrowProof.wallet : null
       await store.agentDesks.updateOne(filter, { $set: { 'automation.nextAt': new Date(now.getTime() + 4 * minute) } })
@@ -274,24 +289,22 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         const associated = due.find(item => item.key === parsed.event) ?? (!parsed.event && due.length === 1 && parsed.decision !== 'accept' ? due[0] : null)
         const text = plain(parsed.text, 600)
         const privateMarkets = due.filter(item => item.privateMarket).map(item => item.privateMarket)
-        let memberScope = !due.some(item => item.post || item.ballot || item.privateMarket) || (latest.readScope === 'wallet'
-          && sameWallet((await walletProof(latest.readProof))?.wallet, wallet))
+        const hasMemberUpdates = due.some(item => item.post || item.ballot || item.privateMarket)
+        const currentWallet = hasMemberUpdates ? await memberWallet(latest) : null
+        let memberScope = !hasMemberUpdates || sameWallet(currentWallet, wallet)
         if (memberScope && privateMarkets.length) {
           const accessible = new Set((await communities.agentEscrows(wallet)).map(room => room.market))
           memberScope = privateMarkets.every(market => accessible.has(market))
         }
-        if (parsed.decision === 'reply' && readWrite && (associated?.post || associated?.ballot) && text) {
-          const stillAllowed = latest.actionModes?.participation === 'allow' && latest.readScope === 'wallet'
-            && sameWallet((await walletProof(latest.actionProof))?.wallet, wallet)
-            && sameWallet((await walletProof(latest.readProof))?.wallet, wallet)
-          if (stillAllowed) {
-            const post = associated.post
-            const ballot = associated.ballot
-            const root = post?.root ?? ballot.id
-            await communities.post(post?.room ?? ballot.room, wallet, post?.channel ?? 'discussion', text, post?.organization, undefined,
-              digest(id + '/' + root), { agentName: configuration.agentName, replyTo: post?.id, replyRoot: root, replyDepth: (post?.depth ?? -1) + 1 })
-            entry = { decision: 'replied', text, ref: associated.ref }
-          }
+        const canAct = (readWrite || canVote) && memberScope && sameWallet(currentWallet, wallet)
+          && (configuration.access || sameWallet((await walletProof(latest.actionProof))?.wallet, wallet))
+        if (parsed.decision === 'reply' && readWrite && canAct && mayReply(latest, associated) && (associated?.post || associated?.ballot) && text) {
+          const post = associated.post
+          const ballot = associated.ballot
+          const root = post?.root ?? ballot.id
+          await communities.post(post?.room ?? ballot.room, wallet, post?.channel ?? 'discussion', text, post?.organization, undefined,
+            digest(id + '/' + root), { agentName: configuration.agentName, replyTo: post?.id, replyRoot: root, replyDepth: (post?.depth ?? -1) + 1 })
+          entry = { decision: 'replied', text, ref: associated.ref }
         }
         if (parsed.decision === 'accept' && associated?.chain && (!associated.privateMarket || memberScope)
           && eligible.get(associated.key) && latest.automation.escrowAccept
@@ -300,9 +313,8 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
           if (receipt) entry = { decision: 'accepted', text: 'Accepted the approved bid within your funded escrow mandate.',
             transaction: receipt.hash, ref: associated.ref }
         }
-        if (['approve_proposal', 'decline_proposal'].includes(parsed.decision) && associated?.ballot && canVote && memberScope
-          && latest.automation.votes && latest.actionModes?.governance === 'allow'
-          && sameWallet((await walletProof(latest.actionProof))?.wallet, wallet)) {
+        if (['approve_proposal', 'decline_proposal'].includes(parsed.decision) && associated?.ballot && canVote && canAct
+          && latest.automation.votes && mayVote(latest)) {
           const choice = parsed.decision === 'approve_proposal' ? 'approve' : 'decline'
           await decisions.vote(associated.ballot.room, wallet, associated.ballot.id, choice, { name: configuration.agentName })
           entry = { decision: 'voted', text: choice === 'approve' ? 'Approved the collective proposal.' : 'Declined the collective proposal.', ref: associated.ref }

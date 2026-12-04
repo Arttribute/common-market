@@ -147,7 +147,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
     publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, collectiveDecisions: decisions,
     learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
-  const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, walletProof: sessions.walletProof,
+  const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, sharedWorld, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
   const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, sharedWorld,
     walletProof: sessions.walletProof, catalog: commerce.catalog, fail })
@@ -259,6 +259,7 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
 
   app.get('/api/world/agents', async request => sharedWorld.view(request.query.area, request.query.collective,
     request.query.collective ? await sessions.current(request) : null))
+  app.get('/api/world/forum', request => sharedWorld.forum(request.query.area))
   app.post('/api/world/agents', async request => {
     const actor = await commonsAccount.delegate(request)
     if (!actor.agent) fail('Choose an Agent Commons agent to share.', 409)

@@ -183,7 +183,7 @@ communityInviteSchema.index({ communityId: 1, createdAt: -1 })
 const conversationSchema = new Schema({
   communityId: String, channel: String, wallet: String, name: String, role: String,
   text: String, bucket: Number, offerTopic: String, organization: String, actionId: String,
-  agentName: String, replyTo: String, replyRoot: String, replyDepth: Number,
+  agentName: String, speakerAgent: String, speakerAccount: String, replyTo: String, replyRoot: String, replyDepth: Number,
   createdAt: { type: Date, default: Date.now }
 }, { versionKey: false, collection: 'community_messages' })
 conversationSchema.index({ communityId: 1, channel: 1, _id: -1 })

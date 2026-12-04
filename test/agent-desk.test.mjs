@@ -140,6 +140,10 @@ test('chat persists a real destination and a reviewable draft with a stable refe
     assert.notEqual(newChat.id, 'default')
     assert.deepEqual((await desk.open('owner', 'agent', 'test-key', newChat.id)).messages, [])
     assert.equal((await desk.open('owner', 'agent', 'test-key', newChat.id)).location, 'market')
+    const onboarding = await desk.chat('owner', 'agent', 'auth', { conversation: newChat.id,
+      text: 'Prepare a buying proposal for CommonRouter with a maximum budget of 0.150000 USDC.' }, { id: 'owner', link: 'connected' })
+    assert.equal(onboarding.messages[1].proposal.budget, 150000)
+    assert.equal(onboarding.messages[1].proposal.quantity, 3)
     assert.equal((await desk.conversations('owner', 'agent', 'test-key')).length, 2)
     assert.equal((await desk.editConversation('owner', 'agent', 'test-key', newChat.id, { title: 'Research first' })).title, 'Research first')
     assert.equal((await desk.editConversation('owner', 'agent', 'test-key', newChat.id, { archived: true })).archived, true)

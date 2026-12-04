@@ -13,6 +13,7 @@ import { createPlatformActions } from '../src/market-actions.mjs'
 import { createNeighborhood } from '../src/neighborhood.mjs'
 import { createOrganizations } from '../src/organizations.mjs'
 import { createSharedWorld } from '../src/shared-world.mjs'
+import { createMarketReader } from '../src/market-knowledge.mjs'
 import { areaForPlot } from '../public/areas.js'
 import { residenceFor } from '../public/neighborhood.js'
 import { connectStore } from '../src/store.mjs'
@@ -232,7 +233,7 @@ test('chat resumes purchases and recalls its own history, and organization actio
   assert.equal((await organizations.list(buyerWallet)).mine.length, 2)
 })
 
-test('background checks wake for authorized events, reply once and sync explicit preferences', async () => {
+test('background checks can be authorized in one save, reply once and sync explicit preferences', async () => {
   const group = 'automation'
   const actor = { id: 'buyer', link: 'verified-link' }
   const agent = 'automation-agent'
@@ -247,8 +248,7 @@ test('background checks wake for authorized events, reply once and sync explicit
   const hidden = await communities.create(buyerWallet, { ...charter, title: 'Private member notes', agentReads: false })
   await communities.join(room.id, supplierWallet, { rulesVersion: 1, name: 'Research neighbor' }, 'person')
   await communities.join(hidden.id, supplierWallet, { rulesVersion: 1, name: 'Research neighbor' }, 'person')
-  await store.agentDesks.create({ _id: id, group, owner: actor.id, agent, readScope: 'wallet', readWallet: buyerWallet,
-    readProof: proof.id, actionModes: { participation: 'allow' }, actionWallet: buyerWallet, actionProof: proof.id })
+  await store.agentDesks.create({ _id: id, group, owner: actor.id, agent, readScope: 'public', actionModes: { organizations: 'review' } })
   const memories = []
   const notes = []
   const checks = []
@@ -270,9 +270,18 @@ test('background checks wake for authorized events, reply once and sync explicit
     } }
   const automation = createAgentAutomation({ group, store, personal, authorize: async () => 'auth', fail, walletProof,
     communities, organizations, commerce: { publicActivity: async () => [] } })
-  const config = { enabled: true, triggers: ['discussions'], topics: ['compute'], interval: 0, replies: true,
+  const config = { enabled: true, access: 'background', triggers: ['discussions'], topics: ['compute'], interval: 0, replies: true,
     learn: true, notes: 'preference-space', instructions: 'Answer confirmed compute availability questions.' }
-  await automation.configure(actor, agent, config, proof)
+  await assert.rejects(automation.configure(actor, agent, config, null), { statusCode: 403 })
+  await assert.rejects(automation.configure(actor, agent, { ...config, triggers: ['bids'] }, proof), { statusCode: 400 })
+  assert.equal((await automation.state(actor.id, agent)).enabled, false)
+  const background = await automation.configure(actor, agent, config, proof)
+  assert.equal(background.wallet, buyerWallet)
+  const storedSettings = await store.agentDesks.findById(id).lean()
+  assert.equal(storedSettings.readScope, 'public')
+  assert.equal(storedSettings.readProof, undefined)
+  assert.equal(storedSettings.actionProof, undefined)
+  assert.deepEqual(storedSettings.actionModes, { organizations: 'review' })
   assert.equal(await automation.tick(), true)
   assert.equal(await automation.tick(), false)
   assert.equal(checks.length, 0)
@@ -455,6 +464,63 @@ test('chat reviews reject town landmarks and start bargaining in the founder’s
   assert.equal(requested.action.input.area, 'west')
   const moved = await execute('edit_collective', { collective: purchase.id, rulesVersion: 1, area: 'home' }, 'Move this collective near my home.')
   assert.equal(moved.action.input.area, 'east')
+})
+
+test('signed discussion requests can post without member reading and district forum posts stay public and separate', async () => {
+  const group = 'discussion-agency'
+  const actor = { id: 'forum-owner', agent: 'forum-agent', walletProof: { id: 'forum-session', wallet: buyerWallet } }
+  const walletProof = async id => id === actor.walletProof.id ? actor.walletProof : null
+  const neighborhood = createNeighborhood({ group, homes: store.homes, profiles: store.profiles, rooms: store.communities,
+    chainId: 296, fail, verify: async () => {} })
+  const events = []
+  const broadcast = async (...event) => events.push(event)
+  const communities = createCommunities({ group, store, fail, publish: broadcast })
+  const sharedWorld = createSharedWorld({ group, store, communities, fail, publish: broadcast })
+  const actions = createPlatformActions({ group, store, communities, neighborhood, sharedWorld, walletProof, fail })
+  const room = await communities.create(buyerWallet, { title: 'Agent discussion', area: 'east', visibility: 'public', joinPolicy: 'approval',
+    rules: 'Members can post to the discussion and vote on proposals.', agentReads: false })
+  const reader = createMarketReader({ communities, neighborhood, sharedWorld, walletProof })({ readScope: 'public' }, actor.walletProof, null, { collective: room.id })
+  assert.equal((await reader.read('read_collective', {})).result.leadership[0].wallet, buyerWallet)
+  assert.match((await reader.read('read_collective_channel', { collective: room.id, channel: 'discussion' })).result.error, /wallet owner/)
+  const turn = (text, collective = room.id, area = 'east') => actions.forTurn(actor, actor.agent, { id: randomUUID(), text,
+    world: { area, collective }, agentName: 'Desk scout' })
+  const execute = (tool, input, text, collective, area) => turn(text, collective, area).execute(tool, input)
+  const forumRequest = turn('Say something on the discussion forum')
+  const sent = await forumRequest.execute('post_to_forum', { text: 'Which compute terms should we prioritize?' })
+  assert.equal(sent.action.state, 'applied')
+  assert.equal((await forumRequest.execute('post_to_forum', { text: 'A retry with different wording.' })).action.id, sent.action.id)
+  assert.equal((await communities.conversation(room.id, buyerWallet, 'discussion')).posts.length, 1)
+  assert.equal((await sharedWorld.forum('east')).posts.length, 0)
+  assert.equal((await execute('post_to_forum', { text: 'Accidental post' }, 'What did you post on the discussion forum?')).action, undefined)
+  assert.equal((await execute('post_to_forum', { text: 'Accidental post' }, 'Do not write on the discussion forum.')).action, undefined)
+  const named = 'Say something on the Compute Circle collective discussion forum.'
+  assert.match((await execute('post_to_forum', { text: 'Wrong audience' }, named, null)).result.error, /collective’s discussion/)
+  assert.equal((await execute('post_collective_message', { collective: room.id, channel: 'discussion', text: 'Wrong collective' }, named)).action.state, 'review')
+  assert.equal((await execute('post_to_forum', { text: 'Square discussion' }, 'Post on the public forum.', null, 'square')).action.input.area, 'square')
+
+  const publicPost = await execute('post_to_forum', { text: 'Anyone in East can read this.' }, 'Post this in the public district forum.')
+  assert.equal(publicPost.action.state, 'review')
+  assert.equal((await sharedWorld.forum('east')).posts.length, 0)
+  await actions.decide(actor.id, actor.agent, publicPost.action.id, actor.walletProof, 'approve')
+  assert.equal((await sharedWorld.forum('east')).posts[0].text, 'Anyone in East can read this.')
+  assert.equal((await sharedWorld.forum('west')).posts.length, 0)
+  assert.equal((await sharedWorld.view('east', null, null)).agents.length, 0)
+  assert.ok(events.some(([channel, type]) => channel === 'neighborhood' && type === 'forum'))
+
+  const profile = createHash('sha256').update([group, actor.id, actor.agent].join('/')).digest('hex')
+  await store.agentDesks.create({ _id: profile, group, owner: actor.id, agent: actor.agent, actionWallet: buyerWallet,
+    actionProof: actor.walletProof.id, actionModes: { moderation: 'allow', communities: 'allow', discussion: 'off' } })
+  assert.equal((await execute('post_to_forum', { text: 'Post again' }, 'Post to the discussion forum.')).result.error, 'Action disabled.')
+  await communities.join(room.id, supplierWallet, { name: 'Pending member', rulesVersion: 1 }, 'person')
+  const admitted = await execute('moderate_collective_member', { collective: room.id, member: supplierWallet, decision: 'approve' }, 'Approve this member.')
+  assert.equal(admitted.action.state, 'applied')
+  assert.equal((await communities.detail(room.id, supplierWallet)).viewer.role, 'member')
+  const promoting = await execute('moderate_collective_member', { collective: room.id, member: supplierWallet, decision: 'moderator' }, 'Make this member a moderator.')
+  assert.equal(promoting.action.state, 'review')
+  await communities.decide(room.id, buyerWallet, supplierWallet, 'remove')
+  const restoring = await execute('moderate_collective_member', { collective: room.id, member: supplierWallet, decision: 'approve' }, 'Approve this member again.')
+  assert.equal(restoring.action.state, 'review')
+  assert.equal((await communities.detail(room.id, supplierWallet)).viewer.status, 'removed')
 })
 
 test('a collective vote opens a separate funded purchasing round for its members', async () => {

@@ -41,7 +41,7 @@ function asBase64(file) {
 
 export function createDeskUI({ api, node, button, iconButton, menu, field, notify, formDialog, empty: emptyState,
   currentAgent, hasAccount, onAccess, onFunding, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
-  host, toggles, avatar, onLayout, onPresence, onStep, onReference, worldContext }) {
+  host, toggles, avatar, onLayout, onPresence, onStep, onReference, onBuyingDraft, worldContext }) {
   let panelName = 'chat'
   let active
   let revision = 0
@@ -229,8 +229,12 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
       ], { label: 'Chat actions', size: 'sm' }))))
   }
 
-  async function runTask(text) {
-    await open('chat')
+  async function runTask(text, { newConversation = false } = {}) {
+    const agent = currentAgent()
+    if (newConversation && agent) {
+      const thread = await api('/agents/' + encodeURIComponent(agent.agent.id) + '/desk/conversations', { token: agent.token, body: {} })
+      await open('chat', thread.id)
+    } else await open('chat')
     conversation?.ask(text)
   }
 
@@ -352,13 +356,14 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         summary.replaceChildren(node('span', {}, action.title),
           node('span', { class: cx('badge', action.state === 'applied' ? 'badge-success' : action.state === 'dismissed' ? 'badge-neutral' : 'badge-warning') },
             action.state === 'applied' ? 'Done' : action.state === 'dismissed' ? 'Dismissed' : action.state === 'needs-changes' ? 'Needs changes' : 'Review'))
-        const fields = Object.entries(action.input).filter(([key]) => key !== 'create').flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
+        const fields = Object.entries(action.input).filter(([key]) => !['create', 'roomTitle'].includes(key)).flatMap(([key, value]) => [node('dt', {}, labels[key] ?? key[0].toUpperCase() + key.slice(1)),
           node('dd', {}, typeof value === 'boolean' ? (value ? 'Yes' : 'No') : typeof value === 'object'
             ? Object.entries(value).map(([kind, ids]) => kind + ' · ' + ids.join(', ')).join('\n') : key === 'area' ? areaFor(value)?.label ?? value
-              : key === 'service' ? ({ compute: 'Common OS compute', inference: 'CommonRouter inference' }[value] ?? value) : value)])
+              : key === 'collective' ? action.input.roomTitle ?? value
+                : key === 'service' ? ({ compute: 'Common OS compute', inference: 'CommonRouter inference' }[value] ?? value) : value)])
         const invitation = action.result?.share && new URL('/?' + new URLSearchParams(action.result.share), location.origin).href
         body.replaceChildren(...[node('dl', { class: 'dl' }, fields), action.wallet && node('small', { class: 'note' }, 'Wallet ' + action.wallet),
-          action.state === 'review' && node('p', { class: 'note' }, action.title === 'Make a public announcement'
+          action.state === 'review' && node('p', { class: 'note' }, ['Make a public announcement', 'Post publicly in district forum'].includes(action.title)
             ? 'Everyone in this district can see this message after you approve it.'
             : action.title === 'Start collective bargaining' ? 'You approve opening the discussion and proposal. Collective members then vote on the purchase.'
               : 'You approve this action from your signed-in wallet.'),
@@ -460,6 +465,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
       }
       if (assistant && !seenReplies.has(assistant.turn)) {
         seenReplies.add(assistant.turn)
+        if (assistant.proposal || tools.some(tool => tool.proposal)) onBuyingDraft?.(thread.agent.id)
         const text = replyText(assistant)
         if (text && !assistant.interrupted) onStep({ kind: 'speak', text })
       }
