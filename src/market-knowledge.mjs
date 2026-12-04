@@ -4,6 +4,7 @@ import { areaFor, areaForPlot } from '../public/areas.js'
 import { residenceFor } from '../public/neighborhood.js'
 import { jsonSafe } from './chain.mjs'
 import { isCollectiveId } from './communities.mjs'
+import { buyingProgress, buyingRef } from './collective-bargaining.mjs'
 
 const string = { type: 'string' }
 const tool = (name, description, properties, required = []) => ({
@@ -13,13 +14,15 @@ const ref = (kind, id, label) => ({ kind, id, label })
 const reply = (detail, result, refs = [], privateContext = false) => ({ detail, result, refs, privateContext })
 const collectiveTools = new Set(['read_collective', 'read_collective_channel', 'read_collective_decisions'])
 
-export function createMarketReader({ neighborhood, communities, markets, organizations, decisions, sharedWorld, walletProof, unit }) {
+export function createMarketReader({ neighborhood, communities, markets, organizations, decisions, bargaining, sharedWorld, walletProof, unit }) {
   return function reader(profile, currentProof, latestProfile, world = {}) {
     const mode = profile?.readScope ?? 'public'
     if (mode === 'off') return null
     const tools = [
       tool('read_world_map', 'List open districts and their IDs. Omit region to see all districts. Home and Forum are landmarks. District IDs such as east, west, and region-2 are used for collective halls.', { region: string }),
       ...(sharedWorld ? [tool('read_district_forum', 'Read the public discussion in the current district, or use an open district ID. Everyone can read it without member permissions.', { area: string })] : []),
+      ...(bargaining ? [tool('read_bargaining_activity', 'Find current collective purchases, votes, commitments, and buying rounds. Public buying activity is available even before joining the collective.',
+        { collective: string, area: string, service: { type: 'string', enum: ['compute', 'inference'] } })] : []),
       tool('find_collectives', 'Search the latest collective directory by name or interest. View public listings and any collectives the owner has delegated permission to find.', { query: string, before: string }),
       tool('read_collective', 'Read the charter, owner, moderators and membership rules of a collective. Omit its ID for the open collective. Pass an organization ID if acting through that organization.',
         { collective: string, organization: string }),
@@ -61,6 +64,13 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
         const result = await sharedWorld.forum(input.area ?? world.area ?? 'east')
         return reply(result.posts.length ? 'Read public posts in ' + areaFor(result.area).label + '.' : 'There are no public posts in this district yet.',
           result, [ref('district-forum', result.area, 'Open public forum')])
+      }
+      if (name === 'read_bargaining_activity') {
+        if (input.collective && !isCollectiveId(input.collective)) return reply('Choose a collective from the directory.', { error: 'Invalid collective.' })
+        const buys = await bargaining.activity({ wallet, owner: world.owner, area: input.area ?? world.area, collective: input.collective, service: input.service })
+        const updates = buys.slice(0, 5).map(buy => ({ title: buy.title, text: buyingProgress(buy), at: buy.at, ref: buyingRef(buy) }))
+        return { ...reply(buys.length ? 'Found ' + buys.length + ' current group ' + (buys.length === 1 ? 'buy.' : 'buys.') : 'No active group buys match this view.',
+          { buys }, updates.slice(0, 3).map(item => item.ref), Boolean(wallet && buys.some(buy => buy.visibility === 'private' || buy.member))), updates }
       }
       if (name === 'read_collective_decisions') {
         if (!wallet) return memberAccess()

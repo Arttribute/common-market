@@ -80,6 +80,8 @@ let serviceProducts = []
 let commerceActivity = []
 let districtForum = { area: null, posts: [] }
 let districtForumRequest
+let districtBuying = { key: null, buys: [] }
+let districtBuyingRequest
 let purchaseView = { data: null, drafts: [], loading: false, error: null }
 let purchaseFocus
 let organizationsState = { mine: [], public: [] }
@@ -95,6 +97,7 @@ const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, act
   currentAgent: () => personalAgent, hasAccount: () => Boolean(linkedAccount?.verified), onAccess: personalAgentAccess, onFunding: openAgentFunding,
   onTasks: personalAgentTasks, onCheckIn: checkInCard, proposalCard: purchases.proposalCard, inlineOrder: purchases.inlineOrder,
   onAutomation: (id, suggestion) => linkedAccount?.verified ? backgroundAgentCard(id, suggestion) : button('Connect your account', connectPersonalAgent),
+  onBuyingPlan: configureCollectiveBuying,
   onSetup: agentSetupView, signWallet: signInToMarket,
   host: $('#agent-desk-panel'), toggles: [$('#agent-launcher')],
   avatar: () => avatarThumbnail(assetDesigns.avatars.personal ?? newAsset('avatar', 'personal')),
@@ -117,6 +120,7 @@ const liveConnection = createLiveConnection({
   onEvent(room, type) {
     if (room === 'neighborhood' && type === 'land') queueSync('land')
     if (room === 'neighborhood' && type === 'agents') queueSync('agents')
+    if (room === 'neighborhood' && type === 'bargains') queueSync('buying-activity')
     if (room === 'neighborhood' && type === 'forum') {
       queueSync('agents')
       if (state.tab === 'forum') queueSync('district-forum')
@@ -321,6 +325,7 @@ async function selectTab(tab) {
   render()
   if (tab === 'collectives' && !state.escrow) await communityWorkspace.load()
   if (tab === 'discover') await loadPeople(true)
+  if (['home', 'forum'].includes(tab)) void loadDistrictBuying()
   if (tab === 'forum') await Promise.all([loadDistrictForum(), state.market && loadHistory()])
   if (tab === 'market' && state.marketMode === 'purchases') await loadPurchases()
   if (tab === 'market' && state.marketMode === 'organizations') await Promise.all([communityWorkspace.loadDirectory(), loadOrganizations()])
@@ -383,7 +388,14 @@ async function loadPurchases() {
 }
 
 async function openDeskReference(reference) {
+  if (reference.kind === 'desk' && reference.id === 'funding') return openAgentFunding()
   if (reference.kind === 'desk') return agentDesk.open(reference.id)
+  if (reference.kind === 'bargain') {
+    const room = await api('/communities/' + encodeURIComponent(reference.id))
+    deskLayout('workspace')
+    if (room.viewer.role && room.viewer.role !== 'organization') return communityWorkspace.openDecisions(reference.id, reference.proposal)
+    return communityWorkspace.open(reference.id)
+  }
   if (reference.kind === 'district-forum') {
     if (state.invitation || state.invitePreview) leaveNeighborhoodVisit()
     state.district = reference.id
@@ -954,14 +966,9 @@ function gettingStarted() {
       action: connectPersonalAgent, help: 'Your agent compares live offers and helps you buy on your own or bargain with a group.' },
     { id: 'buying', complete: Boolean(agent && guide.buyingAgent === agent), title: 'Start with something you need', label: 'Plan a purchase',
       action: startFirstPurchase, help: 'Choose a service and a budget. Your agent will prepare terms for you to review.' },
-    ...(linkedAccount?.verified ? [{ id: 'background', complete: guide.backgroundAgent === agent, title: 'Let your agent keep watch', label: 'Set up background checks',
-      action: async () => {
-        const id = encodeURIComponent(personalAgent.agent.id)
-        const current = await api('/agents/' + id + '/automation')
-        configureBackground(id, current.enabled || current.triggers.length || current.interval ? current : {
-          ...current, enabled: true, triggers: ['bids'], topics: neighborhoodPreferences().interests
-        })
-      }, help: 'Choose which updates to watch and whether your agent may reply or vote.' }] : [])
+    ...(linkedAccount?.verified ? [{ id: 'background', complete: guide.backgroundAgent === agent, title: 'Put your agent to work', label: 'Delegate a group buy',
+      action: () => configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id)),
+      help: 'Give your agent a quantity and price cap. It can find a buy, vote and join the bargain on your behalf.' }] : [])
   ]
   const next = steps.find(step => !step.complete && !guide.skipped.includes(step.id))
   if (!next) return null
@@ -1612,10 +1619,10 @@ function personalAgentTasks(id, options, runTask) {
 function configureBackground(id, settings, onSaved) {
   const triggers = [['discussions', 'New messages in my collectives'], ['decisions', 'New collective proposals'],
     ['organizations', 'New public organization services'], ['bids', 'New supplier bids']]
-  const actsOn = { replies: 'discussions', votes: 'decisions', escrowAccept: 'bids' }
+  const actsOn = { replies: 'discussions', votes: 'decisions', escrowAccept: 'bids', initiative: 'discussions' }
   const spaces = personalAgent?.knowledge ?? []
   const permission = node('aside', { class: 'callout', 'aria-live': 'polite', hidden: true })
-  const walletNeeded = data => data.has('enabled') && ['discussions', 'decisions', 'escrowAccept'].some(name => data.has(name))
+  const walletNeeded = data => data.has('enabled') && (settings.buying || ['discussions', 'decisions', 'escrowAccept'].some(name => data.has(name)))
   formDialog('Background activity', [
     field('Enable background checks', 'enabled', { type: 'checkbox', checked: settings.enabled }),
     node('fieldset', {}, node('legend', { class: 'text-[13px] font-medium mb-2' }, 'Wake on'),
@@ -1626,6 +1633,7 @@ function configureBackground(id, settings, onSaved) {
     node('label', {}, 'What should your agent look for?', node('textarea', { name: 'instructions', rows: 3, maxlength: 900 }, settings.instructions)),
     node('fieldset', {}, node('legend', { class: 'text-[13px] font-medium mb-2' }, 'Actions your agent may take'),
       field('Reply in eligible member discussions', 'replies', { type: 'checkbox', checked: settings.replies }),
+      field('Start a buying discussion at a quiet check-in', 'initiative', { type: 'checkbox', checked: settings.initiative }),
       field('Vote on eligible collective proposals', 'votes', { type: 'checkbox', checked: settings.votes }),
       settings.escrowAvailable && field('Accept eligible escrow bids within my funded mandate', 'escrowAccept', { type: 'checkbox', checked: settings.escrowAccept })),
     node('details', { class: 'disclosure', open: Boolean(settings.knowledge || settings.learn) }, node('summary', {}, 'Knowledge and memory'),
@@ -1639,7 +1647,7 @@ function configureBackground(id, settings, onSaved) {
     const enabled = data.has('enabled')
     const selected = triggers.filter(([name]) => data.has(name)).map(([name]) => name)
     const interval = Number(data.get('interval'))
-    if (enabled && !selected.length && !interval) throw new Error('Choose a wake-up event or a recurring check-in.')
+    if (enabled && !selected.length && !interval && !settings.buying) throw new Error('Choose a wake-up event or a recurring check-in.')
     if (walletNeeded(data)) {
       feedback.textContent = 'Confirm wallet sign-in to continue.'
       if (!await signInToMarket({ keepForm: true })) throw new Error('Connect and sign in with your wallet to save these permissions.')
@@ -1647,7 +1655,7 @@ function configureBackground(id, settings, onSaved) {
     feedback.textContent = 'Saving background settings…'
     const saved = await api('/agents/' + id + '/automation', { body: { access: 'background', enabled, triggers: selected, interval,
       topics: data.get('topics').split(',').map(value => value.trim()).filter(Boolean), instructions: data.get('instructions'),
-      replies: data.has('replies'), votes: data.has('votes'), escrowAccept: data.has('escrowAccept'),
+      replies: data.has('replies'), initiative: data.has('initiative'), votes: data.has('votes'), escrowAccept: data.has('escrowAccept'),
       learn: data.has('learn'), notes: data.get('notes') || null, knowledge: data.get('knowledge') || null } })
     if (saved.enabled && personalAgent && encodeURIComponent(personalAgent.agent.id) === id && guide.backgroundAgent !== personalAgent.agent.id) {
       saveGuide({ backgroundAgent: personalAgent.agent.id })
@@ -1666,6 +1674,8 @@ function configureBackground(id, settings, onSaved) {
       if (!sign) return
       const grants = [data.has('discussions') && 'Read new member discussions', data.has('decisions') && 'Read new collective proposals',
         data.has('replies') && 'Reply in eligible member discussions', data.has('votes') && 'Vote on eligible proposals',
+        data.has('initiative') && 'Start a buying discussion if an eligible collective is quiet',
+        settings.buying && 'Run the authorized collective buying plan',
         data.has('escrowAccept') && 'Accept eligible bids within a funded mandate that already names the Common Market delegate'].filter(Boolean)
       permission.replaceChildren(node('div', {}, node('strong', {}, 'Background permissions' + (wallet ? ' · ' + short(wallet) : '')),
         node('ul', { class: 'list-disc pl-4' }, grants.map(grant => node('li', {}, grant))),
@@ -1673,12 +1683,84 @@ function configureBackground(id, settings, onSaved) {
     }
     form.addEventListener('change', ({ target }) => {
       if (Object.hasOwn(actsOn, target.name) && target.checked) form.elements[actsOn[target.name]].checked = true
+      if (target.name === 'initiative' && target.checked) {
+        form.elements.replies.checked = true
+        if (form.elements.interval.value === '0') form.elements.interval.value = '1'
+      }
+      if (target.name === 'replies' && !target.checked || target.name === 'interval' && target.value === '0') form.elements.initiative.checked = false
       for (const [action, trigger] of Object.entries(actsOn)) {
         if (target.name === trigger && !target.checked && form.elements[action]) form.elements[action].checked = false
       }
       updatePermission()
     })
     updatePermission()
+  })
+}
+
+async function configureCollectiveBuying(id, selected = {}, onSaved) {
+  const path = '/agents/' + id + '/automation'
+  const [settings, products, funds, directory, drafts] = await Promise.all([api(path), purchases.products(), api('/commerce/funding'),
+    api('/communities'), api('/agents/' + id + '/desk/drafts').catch(() => [])])
+  if (!products.length) throw new Error('There are no listed suppliers right now.')
+  const wallets = funds.wallets.filter(wallet => wallet.id !== 'external')
+  if (!wallets.length) {
+    return modal('Set up a buying wallet', node('div', { class: 'form' },
+      node('p', {}, 'Your agent uses a Base Sepolia wallet to pay the supplier. Create one to continue the buying plan.'),
+      button('Create wallet and continue', async () => { await api('/commerce/wallet', { body: {} }); await configureCollectiveBuying(id, selected, onSaved) }, 'primary')))
+  }
+  const draft = drafts.find(item => !selected.service || selected.service === item.proposal.service)?.proposal
+  const plan = settings.buying ?? {}
+  const first = products.find(product => product.id === (selected.service ?? plan.service ?? draft?.service)) ?? products[0]
+  const startQuantity = plan.quantity ?? (draft?.service === first.id ? draft.quantity : 2)
+  const startPrice = plan.service === first.id ? plan.ceiling : draft?.service === first.id ? draft.ceiling : first.listPrice
+  const rooms = directory.joined.filter(room => room.membership === 'active' && room.agentReads && room.agentWrites)
+  const collective = rooms.some(room => room.id === (selected.collective ?? plan.collective)) ? selected.collective ?? plan.collective : ''
+  const summary = node('div', { class: 'callout', role: 'status' })
+  formDialog('Delegate a group buy', [
+    choice('Service', 'service', products.map(product => [product.id, product.name + ' · ' + product.unit + 's']), first.id),
+    node('div', { class: 'form-grid' },
+      field('Quantity', 'quantity', { type: 'number', min: 1, max: first.maxQuantity, value: startQuantity, required: true }),
+      field('Maximum USDC per unit', 'cap', { type: 'number', min: .000001, max: first.listPrice / 1e6, step: .000001, value: startPrice / 1e6, required: true })),
+    choice('Buying wallet', 'wallet', wallets.map(wallet => [wallet.id, wallet.label || short(wallet.address)]), plan.wallet ?? wallets[0].id),
+    choice('Collective', 'collective', [['', 'Look for a matching buy nearby'], ...rooms.map(room => [room.id, room.title])], collective),
+    field('Open a purchase vote here if one is needed', 'start', { type: 'checkbox', checked: plan.start === true }),
+    field('Let my agent pay within this limit', 'automatic', { type: 'checkbox', checked: plan.automatic === true }),
+    plan.id && field('Authorize a new purchase', 'restart', { type: 'checkbox' }),
+    node('label', {}, 'Buying preferences (optional)', node('textarea', { name: 'instructions', rows: 2, maxlength: 600 }, plan.instruction ?? '')),
+    summary
+  ], 'Authorize buying plan', async (data, feedback) => {
+    feedback.textContent = 'Confirm your membership wallet to authorize this plan.'
+    if (!await signInToMarket({ keepForm: true })) return { keepOpen: true }
+    const buying = { service: data.get('service'), quantity: Number(data.get('quantity')), ceiling: Math.round(Number(data.get('cap')) * 1e6),
+      wallet: data.get('wallet'), collective: data.get('collective') || null, start: data.has('start'), automatic: data.has('automatic'),
+      restart: data.has('restart'), instruction: data.get('instructions') }
+    feedback.textContent = 'Saving your buying limit…'
+    const { triggers, interval, topics, instructions, replies, initiative, votes, escrowAccept, learn, notes, knowledge } = settings
+    const saved = await api(path, { body: { access: 'background', enabled: true, triggers, interval, topics, instructions,
+      replies, initiative, votes, escrowAccept, learn, notes, knowledge, buying } })
+    if (personalAgent && encodeURIComponent(personalAgent.agent.id) === id) saveGuide({ backgroundAgent: personalAgent.agent.id })
+    notify('Buying plan authorized. Your agent is looking for its next action.')
+    const current = await api(path + '/check', { body: {} }).catch(() => saved)
+    render()
+    onSaved?.(current)
+    await agentDesk.open('tasks')
+  }, form => {
+    function update(event) {
+      const product = products.find(item => item.id === form.elements.service.value)
+      if (event?.target === form.elements.service) form.elements.cap.value = String(product.listPrice / 1e6)
+      form.elements.cap.max = String(product.listPrice / 1e6)
+      form.elements.quantity.max = String(product.maxQuantity)
+      form.elements.start.disabled = !form.elements.collective.value
+      if (form.elements.start.disabled) form.elements.start.checked = false
+      const wallet = wallets.find(item => item.id === form.elements.wallet.value)
+      const maximum = Math.round(Number(form.elements.quantity.value) * Number(form.elements.cap.value) * 1e6)
+      summary.replaceChildren(node('div', {}, node('strong', {}, 'One purchase up to ' + usdc(maximum)),
+        node('p', {}, 'Your agent can vote and join a buying round in collectives whose charter you’ve accepted.'),
+        node('small', {}, wallet.balance === null ? 'Wallet balance will be checked before joining.' : 'Wallet balance ' + usdc(Number(wallet.balance))),
+        (wallet.balance === null || Number(wallet.balance) < maximum) && button('Fund this wallet', () => openAgentFunding({ address: wallet.address, required: maximum }), 'link')))
+    }
+    form.addEventListener('input', update)
+    update()
   })
 }
 
@@ -1697,7 +1779,8 @@ function backgroundAgentCard(id, suggestion) {
         }, { size: 'sm' })))) : empty('Tell your agent what you prefer and it will remember it when learning is enabled.')))
   }
   function paint(state) {
-    const choices = { quiet: 'Stayed quiet', notified: 'Notified you', replied: 'Replied', accepted: 'Escrow bid accepted', voted: 'Voted' }
+    const choices = { quiet: 'Stayed quiet', notified: 'Notified you', replied: 'Replied', accepted: 'Escrow bid accepted', voted: 'Voted',
+      started: 'Started activity', commitment: 'Buying commitment', payment: 'Payment update', purchased: 'Purchased' }
     const labels = { discussion: 'Collective discussion', proposal: 'Collective proposal', organization: 'Service listing', bid: 'Supplier bid' }
     element.replaceChildren(...[
       node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, state.status ?? 'Paused'),
@@ -1707,11 +1790,17 @@ function backgroundAgentCard(id, suggestion) {
       badge(state.enabled ? 'On' : 'Off', state.enabled ? 'green' : ''),
       menu([
         state.enabled && { label: 'Check now', icon: 'play', onSelect: async () => paint(await api(path + '/check', { body: {} })) },
+        state.buying && { label: 'Stop buying plan', icon: 'square', onSelect: () => confirm('Stop this buying plan?',
+          'Your agent stops looking for this purchase. Any unpaid commitment it opened is withdrawn.',
+          async () => paint(await api(path + '/buying/stop', { body: {} })), 'Stop plan') },
         { label: 'Refresh activity', icon: 'refresh-cw', onSelect: async () => paint(await api(path)) },
         { label: 'Learned preferences', icon: 'brain', onSelect: showMemory }
       ], { label: 'Background activity actions', size: 'sm' })),
       button(suggestion ? 'Review suggested settings' : 'Configure', () => configureBackground(id,
         suggestion ? { ...state, enabled: true, ...suggestion } : state, paint), { variant: suggestion ? 'primary' : 'outline', block: true, size: 'sm' }),
+      state.nextDirective && node('small', {}, 'A buying discussion is queued for the next quiet check-in.'),
+      !suggestion && button(state.buying ? 'Review buying plan' : 'Delegate a group buy', () => configureCollectiveBuying(id, {}, paint),
+        { variant: 'outline', block: true, size: 'sm' }),
       state.activity.length > 0 && node('div', { class: 'stack-sm' }, state.activity.slice(-4).reverse().map(item => node('div', { class: 'activity-item' },
         node('header', {}, node('strong', {}, choices[item.decision]), node('small', {}, new Date(item.at).toLocaleString())),
         node('small', {}, labels[item.trigger] ?? item.trigger), node('p', {}, item.text),
@@ -2316,6 +2405,35 @@ async function loadDistrictForum() {
   })
   return request.work
 }
+
+async function loadDistrictBuying() {
+  const area = currentView?.area.id
+  if (!area || !['home', 'forum'].includes(state.tab)) return
+  const key = area + '/' + (state.session ?? '')
+  if (districtBuyingRequest?.key === key) return districtBuyingRequest.work
+  const request = { key }
+  districtBuyingRequest = request
+  request.work = api('/world/bargains?area=' + encodeURIComponent(area)).then(({ buys }) => {
+    if (districtBuyingRequest !== request || currentView?.area.id !== area || key !== area + '/' + (state.session ?? '')) return
+    const reading = { key, buys }
+    if (JSON.stringify(districtBuying) === JSON.stringify(reading)) return
+    districtBuying = reading
+    if (['home', 'forum'].includes(state.tab)) render()
+  }).catch(() => {}).finally(() => {
+    if (districtBuyingRequest === request) districtBuyingRequest = null
+  })
+  return request.work
+}
+
+function districtBargains(area) {
+  if (districtBuying.key !== area + '/' + (state.session ?? '') || !districtBuying.buys.length) return []
+  return [section('Collective buying'), rows(districtBuying.buys.slice(0, 5).map(buy => {
+    const stage = { voting: 'Voting', negotiating: 'Bargaining with supplier', payment: 'Orders ready', settled: 'Paid' }[buy.phase]
+      ?? buy.buyers + ' of ' + buy.minimumBuyers + ' buyers committed'
+    return row(buy.title, [buy.supplier, areaFor(buy.area)?.label, stage].join(' · '), undefined,
+      () => openDeskReference({ kind: 'bargain', id: buy.collective, proposal: buy.id }), lead(buy.title, 'handshake', buy.id))
+  }))]
+}
 let syncTimer
 let syncing = false
 
@@ -2335,6 +2453,7 @@ async function applySync() {
   const reloadCommerce = reconnect || pendingSync.has('commerce')
   const reloadAgents = reconnect || reloadLand || pendingSync.has('agents')
   const reloadForum = state.tab === 'forum' && (reconnect || reloadLand || pendingSync.has('district-forum'))
+  const reloadBuyingActivity = ['home', 'forum'].includes(state.tab) && (reconnect || reloadLand || pendingSync.has('buying-activity'))
   pendingSync.clear()
   await Promise.allSettled([
     reloadLand && loadLand().then(changed => {
@@ -2345,7 +2464,8 @@ async function applySync() {
     reloadMarket && refresh(false, { silent: true }).then(() => loadHistory(true)),
     reloadCommerce && loadCommerceActivity(true),
     reloadAgents && loadSharedAgents(),
-    reloadForum && loadDistrictForum()
+    reloadForum && loadDistrictForum(),
+    reloadBuyingActivity && loadDistrictBuying()
   ])
   syncing = false
   if (pendingSync.size) syncTimer = setTimeout(applySync, 180)
@@ -2732,6 +2852,7 @@ function home(map) {
     ], { label: 'Home actions' })),
     visitNotice(map),
     starter,
+    ...districtBargains(map.area.id),
     plotCard(map, { quiet: Boolean(starter) }),
     hasEscrow && section('Your escrow', state.market.title),
     hasEscrow && metrics([['In escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
@@ -3438,6 +3559,7 @@ function forum() {
   const pane = panes.some(item => item.value === state.forumPane) ? state.forumPane : panes[0].value
   const feedRow = (item, kind, action) => row(item.heading ?? item.title, item.note ?? item.text, undefined, action, lead(kind, feedIcons[kind], kind))
   const discussion = pane === 'discussion' && [
+    ...districtBargains(area.id),
     nearby?.error && callout('Forum is temporarily unavailable', nearby.error, button('Try again', loadDistrictForum, 'outline')),
     nearby?.posts.length ? node('div', { class: 'stack-sm' }, nearby.posts.map(post => node('article', {
       class: 'card', 'data-district-post': post.id, tabindex: '-1'
@@ -3571,6 +3693,7 @@ function render() {
   if (!catalog.hidden) renderCatalog()
   world.update(map)
   if (districtChanged && state.tab === 'forum') void loadDistrictForum()
+  if (districtChanged && ['home', 'forum'].includes(state.tab)) void loadDistrictBuying()
   const sharedKey = sharedScope()?.key
   showSharedAgents(sharedKey)
   if (shared.key !== sharedKey) void loadSharedAgents()
@@ -3674,6 +3797,7 @@ setInterval(() => {
   if (!state.live || activeWorldCollective()?.visibility === 'private') queueSync('agents')
   if (!state.live) queueSync('land')
   if (!state.live && state.tab === 'forum') queueSync('district-forum')
+  if (!state.live && ['home', 'forum'].includes(state.tab)) queueSync('buying-activity')
 }, 8000)
 document.addEventListener('visibilitychange', () => {
   configureLive()

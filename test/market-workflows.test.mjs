@@ -8,6 +8,7 @@ import { createAgentAutomation } from '../src/agent-automation.mjs'
 import { createCommerce } from '../src/commerce.mjs'
 import { baseSepoliaUSDC } from '../src/checkout.mjs'
 import { createCollectiveDecisions } from '../src/collective-decisions.mjs'
+import { createCollectiveBargaining } from '../src/collective-bargaining.mjs'
 import { createCommunities } from '../src/communities.mjs'
 import { createPlatformActions } from '../src/market-actions.mjs'
 import { createNeighborhood } from '../src/neighborhood.mjs'
@@ -577,4 +578,95 @@ test('a collective vote opens a separate funded purchasing round for its members
   assert.ok(!round.members.includes(unrelated.id))
   assert.equal((await commerce.publicActivity()).length, 0)
   assert.match((await decisions.list(room.id, supplierWallet)).proposals[0].latest.title, /pooled demand/)
+})
+
+test('independent agents find a public buy, include a late member, and bargain from bounded buying plans', async () => {
+  const group = 'autonomous-collectives'
+  const founderWallet = getAddress('0xaabbbccddd111222333444555666777888999000')
+  const actors = [{ id: 'founder', agent: 'scout', link: 'first', name: 'Scout' }, { id: 'neighbor', agent: 'neighbor-agent', link: 'second', name: 'Neighbor' }]
+  const proofs = [{ id: 'first-proof', wallet: founderWallet }, { id: 'second-proof', wallet: supplierWallet }]
+  const grants = []
+  let payAttempts = 0
+  const personal = {
+    client: link => async (path, body) => {
+      if (path.endsWith('/payment-sessions')) { grants.push(body); return { id: randomUUID() } }
+      return [{ id: walletId, isActive: true, walletType: 'eoa', chainId: 84532, address: link === 'first' ? buyerWallet : supplierWallet }]
+    },
+    selectAgent: async (_request, id) => ({ id, name: id }),
+    run: async (_credential, _id, messages) => ({ text: messages[0].content.includes('Decide whether') ? '{"accept":true}' : '{"tier":"upper"}' })
+  }
+  const communities = createCommunities({ group, store, fail, publish })
+  const decisions = createCollectiveDecisions({ group, store, communities, publish, catalog: () => commerce.catalog(), fail })
+  const commerce = createCommerce({ group, store, personal, publish, fail, collectiveDecisions: decisions,
+    env: { COMPUTE_PAY_TO: strangerWallet, COMMONS_OS_SUPPLIER_AGENT_ID: 'supplier', COMMONS_COMPUTE_AGENT_ID: 'compute', COMMONS_BARGAINING_AGENT_ID: 'negotiator' },
+    commons: { authorizationFor: async link => link }, readBalance: async () => 1_000_000n,
+    pay: async (_row, order) => {
+      if (++payAttempts === 1) fail('Wallet service temporarily unavailable', 503)
+      await store.commerceOrders.updateOne({ _id: order._id }, { $set: { state: 'paid', transaction: '0x' + 'd'.repeat(64) } })
+    } })
+  const neighborhood = { homeDistrict: async () => 'east' }
+  const bargaining = createCollectiveBargaining({ group, store, communities, decisions, commerce, neighborhood, fail })
+  const walletProof = async id => proofs.find(proof => proof.id === id)
+  const automation = createAgentAutomation({ group, store, communities, decisions, commerce, personal, bargaining, neighborhood, walletProof,
+    authorize: async link => link, fail })
+  const charter = { rules: 'Members choose their own limits and vote on buying decisions.', area: 'east' }
+  const room = await communities.create(founderWallet, { ...charter, title: 'Compute Buying Circle', visibility: 'public', joinPolicy: 'open' })
+  const roomSecret = await communities.create(founderWallet, { ...charter, title: 'Private buyers', visibility: 'private', joinPolicy: 'invite' })
+  await decisions.propose(roomSecret.id, founderWallet, { kind: 'purchase', service: 'compute', title: 'Private terms', description: 'Do not publish this description.' })
+  await communities.post(room.id, founderWallet, 'discussion', 'A member-only budget comment must stay private.')
+  const plan = { access: 'background', enabled: true, triggers: [], interval: 0,
+    buying: { service: 'compute', quantity: 3, ceiling: 12000, wallet: walletId, collective: room.id, start: true, automatic: true } }
+  await automation.configure(actors[0], actors[0].agent, plan, proofs[0])
+  await automation.tick()
+  const publicBuys = await bargaining.activity({ area: 'east' })
+  assert.equal(publicBuys.length, 1)
+  assert.equal(publicBuys[0].title, room.title)
+  assert.equal(publicBuys[0].phase, 'voting')
+  assert.doesNotMatch(JSON.stringify(publicBuys), /Private buyers|budget comment|Private terms/)
+  const outsider = await automation.coordinate(actors[1].id, actors[1].agent, actors[1], { area: 'east' })
+  assert.match(outsider.text, /Review the charter/)
+  assert.equal(outsider.ref.id, room.id)
+  await communities.join(room.id, supplierWallet, { name: 'Neighbor', rulesVersion: 1 }, 'person')
+  assert.equal((await decisions.list(room.id, supplierWallet)).proposals[0].canVote, true)
+  await automation.configure(actors[1], actors[1].agent, { ...plan, buying: { ...plan.buying, start: false, automatic: false } }, proofs[1])
+  const advance = actor => automation.coordinate(actor.id, actor.agent, actor, { area: 'east', collective: room.id })
+  assert.equal((await advance(actors[0])).decision, 'voted')
+  assert.equal((await advance(actors[1])).decision, 'voted')
+  assert.equal((await decisions.list(room.id, founderWallet)).proposals[0].approvals, 2)
+  assert.equal((await advance(actors[0])).decision, 'commitment')
+  assert.equal((await advance(actors[1])).decision, 'commitment')
+  assert.equal((await advance(actors[1])).decision, 'commitment')
+  const mandates = await store.commerceMandates.find({ group }).sort({ owner: 1 }).lean()
+  assert.equal(mandates.length, 2)
+  assert.ok(mandates.every(row => row.decision === publicBuys[0].id && row.quantity === 3 && row.ceiling === 12000))
+  assert.equal(grants.length, 1)
+  assert.equal(grants[0].policy.maxPaymentUnits, '36000')
+  for (let step = 0; step < 12 && payAttempts === 0; step++) await commerce.tick()
+  assert.equal(payAttempts, 1)
+  assert.equal((await store.commerceMandates.findById(mandates[0]._id)).status, 'ordered')
+  await commerce.tick()
+  assert.equal(payAttempts, 1)
+  await store.commerceMandates.updateOne({ _id: mandates[0]._id }, { $set: { nextPaymentAt: new Date(0) } })
+  await commerce.tick()
+  await commerce.tick()
+  assert.equal(payAttempts, 2)
+  const orders = await store.commerceOrders.find({ group }).lean()
+  assert.equal(orders.length, 2)
+  assert.ok(orders.every(order => order.price <= 12000 && order.price < compute.listPrice))
+  assert.equal(orders.find(order => order.owner === actors[0].id).state, 'paid')
+  assert.equal(orders.find(order => order.owner === actors[1].id).state, 'waiting')
+  assert.equal((await bargaining.activity({ area: 'east' }))[0].phase, 'payment')
+  assert.equal((await automation.stopBuying(actors[1], actors[1].agent)).buying, null)
+  assert.equal((await store.commerceOrders.findOne({ group, owner: actors[1].id })).state, 'cancelled')
+
+  const quiet = await communities.create(founderWallet, { ...charter, title: 'Quiet buying circle', area: 'west', visibility: 'private', joinPolicy: 'invite' })
+  await automation.configure(actors[0], actors[0].agent, { enabled: true, access: 'background', triggers: ['discussions'], interval: 1, replies: true }, proofs[0])
+  const queued = await automation.requestInitiative(actors[0].id, actors[0].agent,
+    'Start something in the next check-in if there is no activity.', { area: 'west', collective: quiet.id })
+  assert.equal(queued.result.state, 'queued')
+  const now = new Date()
+  await store.agentDesks.updateOne({ group, owner: actors[0].id }, { $set: { 'automation.nextSchedule': new Date(0), 'automation.nextAt': new Date(0), 'automation.cursor': now } })
+  await automation.tick()
+  assert.equal((await communities.conversation(quiet.id, founderWallet, 'discussion')).posts.length, 1)
+  assert.equal((await automation.state(actors[0].id, actors[0].agent)).activity.at(-1).decision, 'started')
 })

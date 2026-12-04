@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { collectiveInterests, normalizeInterests } from '../public/interests.js'
 import { withMarketLock } from './automation.mjs'
 import { actionMode } from './market-actions.mjs'
+import { buyingProgress, buyingRef } from './collective-bargaining.mjs'
+import { asksForInitiative } from './market-agent-tools.mjs'
 
 const minute = 60000
 const triggerNames = ['discussions', 'organizations', 'bids', 'decisions']
@@ -27,7 +29,8 @@ function decisionFrom(text) {
   catch { return {} }
 }
 
-export function createAgentAutomation({ group, store, personal, authorize, walletProof, communities, organizations, commerce, escrow, decisions, fail,
+export function createAgentAutomation({ group, store, personal, authorize, walletProof, communities, organizations, commerce, escrow, decisions,
+  bargaining, neighborhood, onWalk, fail,
   origin = 'https://common-market.vercel.app' }) {
   const key = (owner, agent) => digest(group + '/' + owner + '/' + agent)
   const fields = 'owner agent automation automationLog learningQueue marketMemoryRefs readScope readWallet readProof actionModes actionWallet actionProof preferredKnowledge'
@@ -44,6 +47,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     const config = record?.automation ?? defaults
     const { enabled, triggers, topics, interval, instructions, replies, escrowAccept, votes, learn, notes, knowledge, nextSchedule, status, syncedAt, memoryStatus } = config
     return { enabled, triggers, topics, interval, instructions, replies, escrowAccept, votes, escrowAvailable: Boolean(escrow),
+      buying: config.buying ?? null, initiative: config.initiative ?? (replies && asksForInitiative(instructions)), nextDirective: config.nextDirective ?? null,
       learn, notes, knowledge, nextSchedule, status, syncedAt, memoryStatus, wallet: (config.access ? config.access.wallet : record?.readWallet) ?? null,
       queuedPreferences: record?.learningQueue?.length ?? 0, activity: record?.automationLog ?? [] }
   }
@@ -52,21 +56,29 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     const authorization = await authorize(actor.link)
     const selected = await personal.selectAgent(personal.client(authorization), agent)
     const id = key(actor.id, agent)
+    return withMarketLock(store, 'desk:' + id, 'Your agent is finishing an action. Save again when it completes.',
+      () => saveConfiguration(id, actor, agent, input, proof, authorization, selected))
+  }
+
+  async function saveConfiguration(id, actor, agent, input, proof, authorization, selected) {
     const previous = await profile(id)
     if (!Array.isArray(input.triggers) || input.triggers.some(name => !triggerNames.includes(name)) || !intervals.includes(input.interval)) {
       fail('Choose valid triggers and a check-in interval.', 400)
     }
     const triggers = [...new Set(input.triggers)]
     const enabled = input.enabled === true
-    if (enabled && !triggers.length && !input.interval) fail('Choose an event or a scheduled check-in.', 400)
+    const planRequested = input.buying === undefined ? Boolean(previous?.automation?.buying) : Boolean(input.buying)
+    if (enabled && !triggers.length && !input.interval && !planRequested) fail('Choose an event, a buying plan or a scheduled check-in.', 400)
     const scoped = input.access === 'background'
     const watchCollective = enabled && watchesCollectives(triggers)
     const replies = input.replies === true
+    const initiative = input.initiative === true || (input.initiative === undefined && replies && asksForInitiative(input.instructions))
     const escrowAccept = enabled && input.escrowAccept === true
     const votes = enabled && input.votes === true
-    const needsWallet = watchCollective || escrowAccept
+    const needsWallet = watchCollective || escrowAccept || enabled && planRequested
     if (enabled && replies && !triggers.includes('discussions')) fail('Select new messages to let your agent reply.', 400)
     if (votes && (!decisions || !triggers.includes('decisions'))) fail('Select collective proposals to let your agent vote.', 400)
+    if (enabled && initiative && (!replies || !input.interval)) fail('Choose a recurring check and allow discussion posts to let your agent start a discussion.', 400)
     if (escrowAccept && (!escrow || !triggers.includes('bids'))) fail('Select supplier bids to let your agent evaluate eligible escrow bids.', 400)
     if (needsWallet && !proof?.wallet) fail('Confirm your wallet sign-in here to save these background permissions.', 403)
     if (watchCollective && !scoped) {
@@ -79,6 +91,9 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         if (!allowed || !sameWallet(actionProof?.wallet, proof.wallet)) fail('Save the requested background actions with your signed-in wallet.', 403)
       }
     }
+    if (planRequested && (!scoped || !bargaining)) fail('Save the buying plan with your signed-in wallet in Background activity.', 403)
+    if (input.buying === null && previous?.automation?.buying) fail('Use Stop buying plan to withdraw this authorization.', 409)
+    const buying = bargaining ? await bargaining.prepare({ ...actor, agent, name: selected.name }, input.buying, previous?.automation?.buying, proof?.wallet) : null
     let topics
     try { topics = normalizeInterests(input.topics ?? []) } catch (error) { fail(error.message, 400) }
     const notes = input.learn === true && input.notes ? input.notes : null
@@ -91,10 +106,11 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     }
     const now = new Date()
     const automation = { enabled, triggers, topics, interval: input.interval, instructions: plain(input.instructions, 900),
-      replies, votes, escrowAccept, escrowProof: escrowAccept ? proof.id : null, escrowWallet: escrowAccept ? proof.wallet : null,
+      replies, votes, initiative, buying, escrowAccept, escrowProof: escrowAccept ? proof.id : null, escrowWallet: escrowAccept ? proof.wallet : null,
       ...(scoped && { access: { scope: 'background', ...(needsWallet && { wallet: proof.wallet, proof: proof.id }) } }),
       learn: input.learn === true, notes, knowledge, link: actor.link, agentName: selected.name,
-      cursor: previous?.automation?.enabled && enabled ? previous.automation.cursor ?? now : now,
+      cursor: previous?.automation?.enabled && enabled ? previous.automation.cursor ?? now : bargaining && enabled ? new Date(now - 15 * minute) : now,
+      ...(enabled && previous?.automation?.nextDirective && { nextDirective: previous.automation.nextDirective }),
       nextAt: now, status: enabled ? 'Listening' : 'Paused', revision: randomUUID(),
       notePending: Boolean(notes && (notes !== previous?.automation?.notes || previous.automation.notePending)),
       nextSchedule: input.interval ? new Date(now.getTime() + input.interval * 60 * minute) : null,
@@ -196,16 +212,17 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     })
   }
 
-  async function candidates(settings, wallet, now) {
+  async function candidates(settings, wallet, now, scheduled) {
     const { triggers, cursor, topics } = settings.automation
     const after = new Date(Math.max(new Date(cursor).getTime() || 0, now.getTime() - 24 * 60 * minute))
     if (settings.readScope === 'off' && !settings.automation.access) return []
-    const [posts, listings, offers, bids, proposals] = await Promise.all([
+    const [posts, listings, offers, bids, proposals, publicBuys] = await Promise.all([
       wallet && triggers.includes('discussions') ? communities.recentPosts(wallet, null, after) : [],
       triggers.includes('organizations') ? organizations.recentListings(after) : [],
       triggers.includes('bids') ? commerce.publicActivity() : [],
       triggers.includes('bids') ? chainBids(after, now, wallet) : [],
-      wallet && triggers.includes('decisions') && decisions ? decisions.recent(wallet, after, now) : []
+      wallet && triggers.includes('decisions') && decisions ? decisions.recent(wallet, scheduled ? new Date(now - 7 * 86400000) : after, now) : [],
+      bargaining && (watchesCollectives(triggers) || triggers.includes('bids')) ? bargaining.activity({ owner: settings.owner }) : []
     ])
     const events = [
       ...posts.map(post => ({ kind: 'discussion', key: post.id, title: post.title + ' · ' + post.name, text: post.text, at: post.at,
@@ -217,12 +234,115 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         kind: 'bid', key: item.id, title: item.title, text: item.product + ' · ' + (item.text ?? ''), at: item.createdAt,
         ref: { kind: 'dashboard', id: 'forum', label: 'Open market activity' }
       })), ...bids,
+      ...publicBuys.filter(buy => (buy.at > after || scheduled && ['voting', 'committing'].includes(buy.phase))
+        && !proposals.some(proposal => proposal.id === buy.id)).map(buy => ({
+        kind: 'buying', key: buy.id, title: buy.title, text: buyingProgress(buy), at: buy.at, ref: buyingRef(buy) })),
       ...proposals.map(proposal => ({ kind: 'proposal', key: proposal.id, title: proposal.collective + ' · ' + proposal.title,
         text: proposal.description, at: proposal.at, ballot: proposal,
         ref: { kind: 'decisions', id: proposal.room, proposal: proposal.id, label: 'Open collective proposal' } }))
     ]
     return events.filter(item => new Date(item.at) <= now && (!topics.length || collectiveInterests({ title: item.title, pack: item.text }, topics).length))
       .sort((left, right) => new Date(right.at) - new Date(left.at)).slice(0, 6)
+  }
+
+  async function progressPurchase(settings, wallet, area) {
+    const config = settings.automation
+    const actor = { id: settings.owner, agent: settings.agent, link: config.link, name: config.agentName }
+    try {
+      if (wallet) await authorize(config.link)
+      return await bargaining.progress(actor, wallet, config.buying, area, config.agentName)
+    } catch (error) {
+      if (!error.statusCode || error.statusCode >= 500) return { key: 'buying:retry', decision: 'notified',
+        text: 'A purchasing or wallet service is temporarily unavailable. Your agent will retry this plan.' }
+      return { key: 'buying:' + error.statusCode + ':' + error.message, decision: 'notified', text: error.message,
+        ref: error.statusCode === 402 ? { kind: 'desk', id: 'funding', label: 'Fund agent wallet' }
+          : error.statusCode === 401 ? { kind: 'desk', id: 'access', label: 'Open agent settings' }
+          : { kind: 'dashboard', id: 'buying', label: 'Open purchases' } }
+    }
+  }
+
+  async function stopBuying(actor, agent) {
+    const id = key(actor.id, agent)
+    return withMarketLock(store, 'desk:' + id, 'Your agent is finishing a buying action. Try again shortly.', async () => {
+      const settings = await profile(id)
+      const plan = settings?.automation?.buying
+      if (!plan) return visible(settings)
+      const mandate = await store.commerceMandates.findOne({ group, owner: actor.id, product: plan.service, sourceTurn: plan.id }).lean()
+      if (mandate && ['open', 'negotiating', 'ordered', 'payment-review'].includes(mandate.status)) await commerce.withdraw(actor, mandate._id)
+      await store.agentDesks.updateOne(current(settings), { $set: { 'automation.buying': null, 'automation.revision': randomUUID(),
+        'automation.enabled': settings.automation.enabled && Boolean(settings.automation.triggers?.length || settings.automation.interval),
+        'automation.status': 'Buying plan stopped' }, $unset: { 'automation.lastBargain': 1 } })
+      return visible(await profile(id))
+    })
+  }
+
+  async function logBargaining(settings, entry, { now = new Date(), scheduled, cursor = false, directive = false } = {}) {
+    const config = settings.automation
+    const destination = { started: 'forum', replied: 'forum', voted: 'forum', commitment: 'forum', purchased: 'vault' }[entry.decision]
+    const unique = config.lastBargain !== entry.key
+    await store.agentDesks.updateOne(current(settings), {
+      $set: { 'automation.lastBargain': entry.key, 'automation.nextAt': new Date(now.getTime() + minute),
+        ...((unique || scheduled) && { 'automation.lastRun': now }),
+        'automation.status': entry.decision === 'notified' ? entry.text : 'Listening',
+        ...(cursor && { 'automation.cursor': now }), ...(directive && { 'automation.nextDirective': null }),
+        ...(unique && destination && { location: destination }),
+        ...(scheduled && config.interval && { 'automation.nextSchedule': new Date(now.getTime() + config.interval * 60 * minute) }) },
+      ...(unique && { $push: { automationLog: { $each: [{ ...entry, ...(destination && { destination }), at: now, trigger: 'Collective buying' }], $slice: -20 } } })
+    })
+    if (unique && destination && onWalk) await onWalk(settings.owner, settings.agent, destination).catch(() => {})
+    return unique
+  }
+
+  async function requestInitiative(owner, agent, text, world) {
+    const record = await profile(key(owner, agent))
+    const config = record?.automation
+    const wallet = config?.enabled && await memberWallet(record)
+    const wants = { interval: config?.interval || 1, initiative: true, replies: true,
+      triggers: [...new Set([...(config?.triggers ?? []), 'discussions'])], instructions: plain(text, 900) }
+    if (!wallet || !config.nextSchedule || !config.replies || !mayReply(record)) {
+      const detail = 'Review this setup to let me start a buying discussion when the next scheduled check finds the collective quiet.'
+      return { detail, result: { state: 'review' }, form: 'background', suggestion: wants }
+    }
+    await store.agentDesks.updateOne(current(record), { $set: { 'automation.nextDirective': {
+      text: plain(text, 600), area: world?.area, collective: world?.collective, queuedAt: new Date()
+    } } })
+    const detail = 'I’ve queued this for your next check-in. If the collective is quiet, I’ll start a buying discussion under your saved permissions.'
+    return { detail, result: { state: 'queued', at: config.nextSchedule }, refs: [{ kind: 'desk', id: 'tasks', label: 'Open scheduled activity' }] }
+  }
+
+  async function coordinate(owner, agent, actor, world, { directlyAsked = false, agentName } = {}) {
+    const settings = await profile(key(owner, agent))
+    const config = settings?.automation
+    const wallet = settings && await memberWallet(settings)
+    if (config?.enabled && config.buying) {
+      const entry = await progressPurchase(settings, wallet, world?.area)
+      await logBargaining(settings, entry)
+      return entry
+    }
+    const direct = directlyAsked && world?.collective && ['direct', 'allow'].includes(actionMode(settings, 'discussion')) && actor?.walletProof?.wallet
+    const background = config?.enabled && config.replies && wallet && mayReply(settings)
+    const readableWallet = direct || wallet || (settings?.readScope === 'wallet' && sameWallet(actor?.walletProof?.wallet, settings.readWallet) ? settings.readWallet : null)
+    const buys = await bargaining.activity({ wallet: readableWallet, owner, area: world?.area, collective: world?.collective })
+    const buy = buys.find(item => ['voting', 'committing'].includes(item.phase)) ?? buys[0]
+    if (!buy) return { text: 'No collective buy is active in this view. I can watch the district for the next one.',
+      ref: { kind: 'dashboard', id: 'forum', label: 'Open district activity' } }
+    if ((direct || background) && !['settled', 'payment', 'negotiating'].includes(buy.phase)) {
+      await authorize(direct ? actor.link : config.link)
+      const entry = await bargaining.contribute(direct || wallet, buy, agentName ?? config?.agentName ?? 'Member agent').catch(error => {
+        if (error.statusCode !== 429) throw error
+        return null
+      })
+      if (entry) {
+        if (config?.enabled) await logBargaining(settings, entry)
+        return { ...entry, privateContext: buy.visibility === 'private' }
+      }
+    }
+    const canSetPlan = buy.member && buy.allowsAgent && ['voting', 'committing'].includes(buy.phase)
+    return { text: buy.title + ' has a buying proposal. ' + buyingProgress(buy) + ' ' + (!buy.member
+      ? 'Review the charter to join and let your agent participate.' : ['voting', 'committing'].includes(buy.phase)
+        ? 'Set a buying plan to let your agent vote and join within your limits.' : 'Open the buy to see the latest round.'), ref: buyingRef(buy),
+      privateContext: buy.visibility === 'private',
+      ...(canSetPlan && { plan: { service: buy.service, collective: buy.collective } }) }
   }
 
   async function run(id, manual = false) {
@@ -239,9 +359,34 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
       const filter = current(settings)
       const wallet = await memberWallet(settings)
       const scheduled = manual || (configuration.nextSchedule && configuration.nextSchedule <= now)
-      const due = await candidates(settings, wallet, now)
-      const listening = (watchesCollectives(configuration.triggers) || configuration.access && configuration.escrowAccept) && !wallet
+      const due = await candidates(settings, wallet, now, scheduled)
+      const listening = (watchesCollectives(configuration.triggers) || configuration.access && (configuration.escrowAccept || configuration.buying)) && !wallet
         ? 'Renew wallet sign-in to read collective activity' : 'Listening'
+      const directive = configuration.nextDirective
+      const initiative = configuration.initiative ?? (configuration.replies && asksForInitiative(configuration.instructions))
+      if (scheduled && bargaining && wallet && configuration.replies && mayReply(settings) && (directive || initiative)) {
+        const area = directive?.area ?? await neighborhood?.homeDistrict(wallet, settings.owner)
+        const busy = directive?.collective ? due.some(event => event.ref?.id === directive.collective) : due.length > 0
+        const entry = !busy ? await authorize(configuration.link).then(() =>
+          bargaining.startDiscussion(wallet, area, directive?.collective, configuration.agentName)).catch(() => null) : null
+        if (entry) {
+          await logBargaining(settings, entry, { now, scheduled, cursor: true, directive: Boolean(directive) })
+          return true
+        }
+        if (directive && !busy) {
+          await logBargaining(settings, { key: 'quiet:' + directive.queuedAt, decision: 'notified',
+            text: 'No quiet collective available for an authorized buying discussion.', ref: { kind: 'dashboard', id: 'collectives', label: 'Open collectives' }
+          }, { now, scheduled, cursor: true, directive: true })
+          return true
+        }
+        if (directive) await store.agentDesks.updateOne(filter, { $set: { 'automation.nextDirective': null } })
+      }
+      if (configuration.buying && bargaining) {
+        const entry = await progressPurchase(settings, wallet)
+        if (configuration.lastBargain !== entry.key || !due.length && !scheduled) {
+          return logBargaining(settings, entry, { now, scheduled })
+        }
+      }
       if (!scheduled && !due.length) {
         await store.agentDesks.updateOne(filter, { $set: { 'automation.nextAt': new Date(now.getTime() + 2 * minute),
           'automation.cursor': now, 'automation.status': listening } })
@@ -336,6 +481,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
         ...(destination && { location: destination }),
         ...(scheduled && configuration.interval && { 'automation.nextSchedule': new Date(now.getTime() + configuration.interval * 60 * minute) }) },
       $push: { automationLog: { $each: [{ ...entry, ...(destination && { destination }), at: now, trigger: scheduled ? 'Check-in' : due[0].kind }], $slice: -20 } } })
+      if (destination && onWalk) await onWalk(settings.owner, settings.agent, destination).catch(() => {})
       return true
     })
   }
@@ -365,7 +511,7 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     return learning ? syncPreferences(learning._id).catch(() => false) : false
   }
 
-  return { configure, observe, rememberPurchase: remember, memoryContext, tick, forget,
+  return { configure, observe, rememberPurchase: remember, memoryContext, tick, forget, requestInitiative, coordinate, stopBuying,
     memories: async (owner, agent, authorization) => {
       const record = await profile(key(owner, agent))
       return personal.marketMemories(authorization, agent, record?.marketMemoryRefs)

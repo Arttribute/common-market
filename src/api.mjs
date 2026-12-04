@@ -22,6 +22,7 @@ import { createPersonalAgents } from './personal-agents.mjs'
 import { createAgentDesk } from './agent-desk.mjs'
 import { createPlatformActions } from './market-actions.mjs'
 import { createAgentAutomation } from './agent-automation.mjs'
+import { createCollectiveBargaining } from './collective-bargaining.mjs'
 import { createEscrowAutomation } from './escrow-automation.mjs'
 import { createMarketReader } from './market-knowledge.mjs'
 import { createCommerce } from './commerce.mjs'
@@ -147,14 +148,16 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
     publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, collectiveDecisions: decisions,
     learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
-  const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, sharedWorld, walletProof: sessions.walletProof,
+  const bargaining = createCollectiveBargaining({ group, store, decisions, communities, commerce, neighborhood, fail })
+  const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, bargaining, sharedWorld, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
   const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, sharedWorld,
     walletProof: sessions.walletProof, catalog: commerce.catalog, fail })
   const escrowAutomation = createEscrowAutomation({ markets, readRound: delegateRound, signer: managedDelegate, store,
     unit: connection.chain.nativeCurrency.symbol, shareTransaction, communities })
   const agentAutomation = createAgentAutomation({ store, group, personal: personalAgents, authorize: commonsAccount.authorizationFor,
-    walletProof: sessions.walletProof, communities, organizations, commerce, decisions, escrow: escrowAutomation, fail, origin: env.COMMON_MARKET_ORIGIN })
+    walletProof: sessions.walletProof, communities, organizations, commerce, decisions, bargaining, neighborhood, onWalk: sharedWorld.walk,
+    escrow: escrowAutomation, fail, origin: env.COMMON_MARKET_ORIGIN })
   const desk = createAgentDesk({ store, group, personal: personalAgents, commerce, marketReader, platformActions, agentAutomation, fail,
     offers: communities.offers, recentCollectives: communities.recentPublic, walletProof: sessions.walletProof, onWalk: sharedWorld.walk,
     origin: new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin })
@@ -260,6 +263,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.get('/api/world/agents', async request => sharedWorld.view(request.query.area, request.query.collective,
     request.query.collective ? await sessions.current(request) : null))
   app.get('/api/world/forum', request => sharedWorld.forum(request.query.area))
+  app.get('/api/world/bargains', async request => ({ buys: await bargaining.activity({ area: request.query.area,
+    collective: request.query.collective, service: request.query.service, wallet: await sessions.current(request) }) }))
   app.post('/api/world/agents', async request => {
     const actor = await commonsAccount.delegate(request)
     if (!actor.agent) fail('Choose an Agent Commons agent to share.', 409)
@@ -393,6 +398,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const actor = await commonsAccount.delegate(request)
     return agentAutomation.check(actor.id, request.params.id)
   })
+  app.post('/api/agents/:id/automation/buying/stop', async request =>
+    agentAutomation.stopBuying(await commonsAccount.delegate(request), request.params.id))
   app.get('/api/agents/:id/automation/memory', async request => {
     const actor = await commonsAccount.delegate(request)
     const authorization = await commonsAccount.authorizationFor(actor.link)
@@ -465,8 +472,10 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     const scheduled = request.body?.scheduled === true
     if (scheduled) {
       await desk.checkOfferAlerts().catch(error => console.warn('Offer check delayed', safeError(error)))
-      if (await desk.advance(commonsAccount.authorizationFor)) return [{ service: 'agent-desk' }]
-      if (Math.floor(Date.now() / 60000) % 2 === 0 && await agentAutomation.tick()) return [{ service: 'agent-background' }]
+      if (Math.floor(Date.now() / 60000) % 2 === 0) {
+        if (await agentAutomation.tick()) return [{ service: 'agent-background' }]
+        if (await desk.advance(commonsAccount.authorizationFor)) return [{ service: 'agent-desk' }]
+      }
     }
     return commerce.tick({ scheduled })
   })

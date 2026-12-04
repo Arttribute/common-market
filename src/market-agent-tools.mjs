@@ -19,6 +19,9 @@ const marketTool = (name, description, properties, required) => ({
 })
 const canPrepareCheckout = text => /\b(?:buy|purchase|order)\b.{0,80}\b(?:now|right away|at (?:the )?list price)\b/i.test(text)
   && !/\b(?:don['’]t|do not|never|can we|can i|should we|should i|already|if)\b/i.test(text)
+export const asksForInitiative = text => /\b(?:start|create|open|kick off|initiate)\b/i.test(text ?? '')
+  && /\b(?:quiet|no activity|nothing (?:is )?(?:happening|visible))\b/i.test(text ?? '')
+  && !/\b(?:never|do not|don['’]t)\s+(?:start|create|open|initiate)\b/i.test(text ?? '')
 
 const postInstruction = (text = '') => text.replace(/["“][^"”]*["”]/g, '').split(/[:\n]/, 1)[0]
 
@@ -44,7 +47,7 @@ export function namedDiscussionPost(text) {
   return { channel: 'discussion', collectiveTitle: match[1].trim(), text: /^["“][\s\S]*["”]$/.test(message) ? message.slice(1, -1) : message }
 }
 
-function marketTools(usePaid, products) {
+function marketTools(usePaid, products, coordination) {
   const quantity = { type: 'integer', minimum: 1, maximum: Math.max(1, ...products.map(item => item.maxQuantity)),
     description: 'Only supply a quantity if the owner explicitly named that exact number. Omit this field whenever the owner delegates quantity or asks how many they can afford.' }
   return [
@@ -63,6 +66,8 @@ function marketTools(usePaid, products) {
       { id: string, service: enumOf(['inference', 'compute']) }, []),
     marketTool('show_check_in_form', 'Show the real schedule picker. Use when the owner wants your agent to check in on this collective automatically.',
       {}, []),
+    ...(coordination ? [marketTool('coordinate_collective_buy', 'Find an active buying proposal and take the next permitted action. Use when asked to act on activity, move a collective bargain forward, or choose a useful action. Use existing buying authority and respect the charter.', {}, []),
+      marketTool('queue_quiet_check_in', 'Queue a useful buying discussion when the next scheduled check finds the collective quiet. Uses saved discussion permission or presents the actual setup card for review.', {}, [])] : []),
     marketTool('prepare_background_settings', 'Propose what should wake this agent and what it should look for. Use when the owner asks to watch market events or change a recurring background check. The owner reviews the suggested settings.',
       { triggers: { type: 'array', items: enumOf(['discussions', 'organizations', 'bids', 'decisions']), maxItems: 4 },
         topics: { type: 'array', items: string, maxItems: 12 }, interval: { type: 'integer', enum: [0, 1, 6, 24, 168] }, instructions: string }, []),
@@ -112,6 +117,12 @@ export function marketCommand(text, drafts, snapshot, world) {
   const place = explicitWalk(text)
   if (place) return { tool: 'visit_place', args: { place } }
   const value = text.toLowerCase()
+  if (asksForInitiative(text) && /\b(?:next|scheduled)\s+check[- ]?in\b/i.test(text)) return { tool: 'queue_quiet_check_in', args: {} }
+  if (/\b(?:act on (?:it|(?:the|this|that) (?:fresh )?activity)|keep (?:it|things|the bargain) (?:rolling|moving)|move (?:it|the bargain|the buy) forward|(?:do|take) (?:whatever|something|the next step)\b.{0,85}\b(?:collective|bargain|activity|permissions?))\b/i.test(text)
+    && !/\b(?:never|do not|don['’]t)\s+(?:act|move|do|take)\b/i.test(text)) return { tool: 'coordinate_collective_buy', args: {} }
+  if (/\b(?:collective hall|fresh activity|active group buys)\b/i.test(text) && /^(?:what|which|where|is|there is|show|check)\b/.test(value)) {
+    return { tool: 'catch_up', args: { scope: 'collectives' } }
+  }
   if (/^\s*who\b.*\b(?:grant|give|allow|enable|controls?)\b.*\b(?:read access|reading|permissions?)\b/i.test(text)) {
     return { tool: 'explain_member_access', args: {} }
   }
@@ -179,12 +190,14 @@ export function marketToolLabel(name, args = {}) {
     case 'prepare_service_checkout': return 'Prepare checkout'
     case 'show_check_in_form': return 'Open check-in scheduler'
     case 'prepare_background_settings': return 'Prepare background settings'
+    case 'coordinate_collective_buy': return 'Advance collective buying'
+    case 'queue_quiet_check_in': return 'Set a task for the next check-in'
     case 'queue_paid_work': return 'Queue paid workload'
     default: return name.replace(/[_-]+/g, ' ').slice(0, 90)
   }
 }
 
-export function createMarketTools({ commerce, snapshot, proposals, pending, actor, reader, catchUp, platform }) {
+export function createMarketTools({ commerce, snapshot, proposals, pending, actor, reader, catchUp, platform, coordinate, requestInitiative }) {
   const productFor = id => snapshot.products.find(item => item.id === id)
   const context = {
     location: pending.location,
@@ -195,7 +208,7 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
   }
   const blocked = error => ({ result: { error }, detail: error })
   const done = (detail, result, refs, extra) => ({ detail, result, refs, ...extra })
-  const available = [...marketTools(pending.usePaid && Boolean(actor), snapshot.products), ...(reader?.tools ?? []), ...(platform?.tools ?? [])]
+  const available = [...marketTools(pending.usePaid && Boolean(actor), snapshot.products, actor && coordinate), ...(reader?.tools ?? []), ...(platform?.tools ?? [])]
   const review = item => ({ review: { turn: item.turn, proposal: item.proposal } })
 
   function showOrder(order) {
@@ -230,6 +243,12 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
   async function execute(name, args) {
     if (!available.some(tool => tool.name === name)) return blocked('This action is unavailable in this chat.')
     if (name === 'catch_up') return catchUp(args)
+    if (name === 'coordinate_collective_buy') {
+      const entry = await coordinate()
+      return done(entry.text, { message: entry.text, action: entry.decision }, entry.ref ? [entry.ref] : [],
+        { ...(entry.plan && { form: 'buying-plan', suggestion: entry.plan }), ...(entry.privateContext && { privateContext: true }) })
+    }
+    if (name === 'queue_quiet_check_in') return requestInitiative()
     if (name === 'explain_member_access') {
       const detail = 'You grant your agent member access in Agent settings under Market reading. Your signed-in wallet must belong to the collective, and its charter must allow agent reading. The public district forum is open to everyone.'
       return done(detail, { reading: 'wallet owner', policy: 'collective charter' }, [reference('desk', 'access', 'Agent settings')])

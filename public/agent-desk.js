@@ -41,7 +41,7 @@ function asBase64(file) {
 
 export function createDeskUI({ api, node, button, iconButton, menu, field, notify, formDialog, empty: emptyState,
   currentAgent, hasAccount, onAccess, onFunding, onTasks, onCheckIn, onAutomation, proposalCard, inlineOrder, closeDialog, onSetup, signWallet,
-  host, toggles, avatar, onLayout, onPresence, onStep, onReference, onBuyingDraft, worldContext }) {
+  host, toggles, avatar, onLayout, onPresence, onStep, onReference, onBuyingDraft, onBuyingPlan, worldContext }) {
   let panelName = 'chat'
   let active
   let revision = 0
@@ -329,6 +329,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
           tool.action && actionReview(tool.action, latest),
           tool.review && proposalCard(tool.review.proposal, tool.review.turn, false, null, latest),
           tool.form === 'check-in' && onCheckIn(),
+          tool.form === 'buying-plan' && button('Delegate this buy', () => onBuyingPlan(id, tool.suggestion), 'outline'),
           tool.form === 'background' && onAutomation(id, tool.suggestion)
         ]),
         text && node('div', { class: 'msg-text' }, user ? node('p', {}, text) : chatText(node, text)),

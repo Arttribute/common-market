@@ -124,13 +124,13 @@ export function createPlatformActions({ group, store, organizations, communities
         const room = input.create ? await communities.create(wallet, input, id) : await communities.get(input.collective)
         const collective = input.create ? room.id : input.collective
         const label = product.unit + 's from ' + product.name
-        const ballot = await decisions.propose(collective, wallet, { kind: 'purchase', service: product.id,
-          title: 'Group buy for ' + label, description: 'Consider bargaining together for ' + label + '. Members set their own limits and join the approved group buy if the terms suit them.' }, agentAuthor, id)
-        await communities.post(collective, wallet, 'discussion', 'We’re proposing a group buy for ' + label + '. What quantity and terms would make it worthwhile for you?',
+        const { proposal: ballot, started } = await decisions.openPurchase(collective, wallet, product, agentAuthor, id)
+        if (started) await communities.post(collective, wallet, 'discussion', 'We’re proposing a group buy for ' + label + '. What quantity and terms would make it worthwhile for you?',
           undefined, undefined, id, { agentName: agentAuthor.name }, agentAuthor.approved)
         return { detail: (input.create ? 'Founded ' + room.title + ' in ' + areaFor(room.area).label + ' and opened a purchase vote.'
-          : 'Opened a purchase vote in ' + room.title + '.') + ' Members can discuss the terms. The supplier starts bargaining when enough funded buyers join.',
-        refs: [link('decisions', collective, 'Open purchase vote', { proposal: ballot.id, area: room.area }),
+          : started ? 'Opened a purchase vote in ' + room.title + '.' : 'Found the existing purchase proposal in ' + room.title + '.') + ' Members can discuss the terms. The supplier starts bargaining when enough funded buyers join.',
+        refs: [link('bargain', collective, 'Open purchase vote', { proposal: ballot.id, area: room.area, service: product.id }),
+          link('decisions', collective, 'View collective decision', { proposal: ballot.id, area: room.area }),
           link('discussion', collective, 'Open discussion', { area: room.area }), link('room', collective, 'Open collective', { area: room.area })] }
       }),
     invite_to_collective: operation('communities', 'Invite to collective',

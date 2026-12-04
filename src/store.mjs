@@ -196,7 +196,7 @@ const commerceMandateSchema = new Schema({
   _id: String, group: String, owner: String, product: String, agent: String, name: String, link: String,
   walletId: String, payer: String, grant: String, runtime: String, quantity: Number, ceiling: Number,
   instruction: String, automatic: Boolean, status: String, round: String, expires: Date, createdAt: Date,
-  external: Boolean, externalDecision: Boolean, sourceTurn: String, mode: String, requestId: String,
+  external: Boolean, externalDecision: Boolean, sourceTurn: String, mode: String, requestId: String, paymentAttempts: Number, nextPaymentAt: Date,
   decision: String, communityId: String, memberWallet: String
 }, { versionKey: false, collection: 'commerce_mandates' })
 commerceMandateSchema.index({ group: 1, product: 1, status: 1, expires: 1, createdAt: 1 })

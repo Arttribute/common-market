@@ -8,6 +8,7 @@ const key = () => randomBytes(16).toString('hex')
 const limit = 6
 const minimumBuyers = 2
 const grantHours = 12
+const automaticPaymentAttempts = 3
 const maxMandateQuantity = 12
 const fundingChain = { id: baseSepolia.id, name: baseSepolia.name, unit: baseSepolia.nativeCurrency.symbol,
   rpcUrl: baseSepolia.rpcUrls.default.http[0], explorer: baseSepolia.blockExplorers.default.url }
@@ -184,21 +185,27 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       state: { $in: ['settling', 'uncertain'] } })) fail('Open your existing purchase to finish it or withdraw it before buying again.', 409)
   }
 
-  async function mandate(actor, input, pool) {
-    const row = { ...await buyingTerms(actor, input), ...pool }
-    const product = productFor(row.product)
-    const scope = { group, owner: actor.id, product: row.product }
-    return mandateLock(actor, row.product, async () => {
-      if (row.sourceTurn) {
-        const prior = await store.commerceMandates.findOne({ ...scope, sourceTurn: row.sourceTurn }).lean()
+  async function mandate(actor, input, pool, { requireFunds = false } = {}) {
+    const product = productFor(input.service)
+    const scope = { group, owner: actor.id, product: product.id }
+    return mandateLock(actor, product.id, async () => {
+      if (/^[a-f0-9-]{36}$/i.test(input.sourceTurn ?? '')) {
+        const prior = await store.commerceMandates.findOne({ ...scope, sourceTurn: input.sourceTurn }).lean()
         if (prior) return viewMandate(prior)
       }
       await ensureVacant(scope)
+      const row = { ...await buyingTerms(actor, input), ...pool }
+      if (requireFunds) {
+        const funds = await balance(row.payer).catch(() => null)
+        if (funds === null) fail('The agent wallet balance is temporarily unavailable.', 503)
+        if (funds < BigInt(row.quantity * row.ceiling)) fail('Fund the selected agent wallet with ' + usd(row.quantity * row.ceiling) + ' to join this buy.', 402)
+      }
       if (row.automatic) row.grant = await grantFor(row, product, row.quantity * row.ceiling)
       try { await store.commerceMandates.create(row) } catch (error) {
         if (row.grant) await revokeGrant(row).catch(() => {})
         throw error
       }
+      if (row.communityId) await collectiveDecisions?.announcePurchase(row.communityId)
       return viewMandate(row)
     })
   }
@@ -292,6 +299,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       }
       await store.commerceMandates.updateOne(query, { $set: { status: 'withdrawn' } })
       await revokeGrant(current).catch(() => {})
+      if (current.communityId) await collectiveDecisions?.announcePurchase(current.communityId)
       return { withdrawn: true }
     }
     return mandateLock(actor, row.product, () => row.mode === 'direct' ? cancel() : bargainingLock(row.product, cancel))
@@ -481,7 +489,11 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         return { service: product.id, state: 'expired' }
       }
       const members = await store.commerceMandates.find({ _id: { $in: round.members } }).lean()
-      const active = members.filter(row => row.mode !== 'direct' && ['open', 'negotiating', 'ordered'].includes(row.status) && row.expires > new Date())
+      const unexpired = members.filter(row => row.mode !== 'direct' && ['open', 'negotiating', 'ordered'].includes(row.status) && row.expires > new Date())
+      const active = round.decision ? (await Promise.all(unexpired.map(async row => {
+        try { await collectiveDecisions.buying(row.memberWallet, row.decision, product.id); return row }
+        catch (error) { if (error.statusCode < 500) return null; throw error }
+      }))).filter(Boolean) : unexpired
       const demand = { product: product.name, unit: product.unit, totalQuantity: active.reduce((sum, row) => sum + row.quantity, 0),
         buyerCount: active.length, listPrice: product.listPrice, currency: 'Base Sepolia USDC atomic units (millionths of one USDC)' }
       if (round.step !== 'pay' && active.length < minimumBuyers) {
@@ -511,7 +523,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       } else if (round.step === 'response') {
         const volumeFloor = Math.max(product.floor, Math.ceil(product.listPrice * (demand.totalQuantity >= 6 ? 0.62 : 0.72)))
         const lower = Math.max(round.counter, volumeFloor)
-        const maximum = Math.floor(round.initialPrice * .95)
+        const maximum = Math.min(Math.floor(round.initialPrice * .95), ...active.map(row => row.ceiling))
         if (lower > maximum) {
           await finish(round, 'No qualifying supplier offer', 'The group did not qualify for a permitted discount.')
           return { service: product.id, state: 'no-deal' }
@@ -552,26 +564,32 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         await event(round, { step: 'pay' }, { role: 'treasurer', title: 'Collective orders prepared',
           text: accepted.length + ' accepted allocations at the agreed volume price.', from: 'forum', to: 'vault' })
       } else if (round.step === 'pay') {
-        const ready = active.find(row => row.grant && row.status === 'ordered')
+        const authorized = active.filter(row => row.grant && row.status === 'ordered')
+        const ready = authorized.find(row => !row.nextPaymentAt || row.nextPaymentAt <= new Date())
         if (ready) {
           const order = await store.commerceOrders.findOne({ mandate: ready._id }).lean()
-          await payOrder(ready, order)
-        } else {
-          await finish(round, 'Bargaining round complete', 'Accepted orders are available in each agent’s desk.')
-        }
+          await payOrder(ready, order, { automatic: true })
+        } else if (!authorized.length) await finish(round, 'Bargaining round complete', 'Accepted orders are available in each agent’s desk.')
       }
       return { service: product.id, state: round.step, round: round._id }
     })
   }
 
-  async function payOrder(row, order) {
+  async function payOrder(row, order, { automatic = false } = {}) {
     if (!order) fail('The agent’s order is unavailable.', 409)
     return withMarketLock(store, 'commerce-pay:' + order._id, 'This payment is in progress.', async () => {
       const current = await store.commerceMandates.findOne({ _id: row._id, group,
         status: { $in: ['ordered', 'payment-review'] }, expires: { $gt: new Date() } }).lean()
       if (!current || !current.grant) fail('This buying mandate is no longer authorized.', 409)
+      if (current.decision) await collectiveDecisions.buying(current.memberWallet, current.decision, current.product)
       order = await store.commerceOrders.findById(order._id).lean()
-      if (order.state === 'waiting' && order.expires > new Date()) {
+      let attempts = current.paymentAttempts ?? 0
+      let retryable = false
+      if (order.state === 'waiting' && order.expires > new Date() && (!automatic || attempts < automaticPaymentAttempts)) {
+        if (automatic) {
+          attempts++
+          await store.commerceMandates.updateOne({ _id: row._id, status: 'ordered' }, { $set: { paymentAttempts: attempts } })
+        }
         try {
           if (pay) await pay(current, order, checkout)
           else {
@@ -580,15 +598,17 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
               url: checkout.url(order._id), method: 'GET', paymentSessionId: current.grant, runtimeSessionId: current.runtime,
               idempotencyKey: 'market-order-' + order._id
             })
-            if (result.status !== 200) throw new Error('Wallet returned ' + result.status)
+            if (result.status !== 200) fail('The agent wallet could not complete the payment.', Number(result.status) || 503)
           }
-        } catch {
-          await store.commerceMandates.updateOne({ _id: row._id, status: 'ordered' }, { $set: { status: 'payment-review' } })
-        }
+        } catch (error) { retryable = error.statusCode === 429 || !error.statusCode || error.statusCode >= 500 }
       }
       order = await store.commerceOrders.findById(order._id).lean()
+      if (['settling', 'uncertain'].includes(order.state)) order = await checkout.reconcile(order)
       if (order.state === 'paid') {
         await recordPayment(order)
+      } else if (automatic && order.expires > new Date() && (['settling', 'uncertain'].includes(order.state)
+        || order.state === 'waiting' && retryable && attempts < automaticPaymentAttempts)) {
+        await store.commerceMandates.updateOne({ _id: row._id, status: 'ordered' }, { $set: { nextPaymentAt: new Date(Date.now() + 60000) } })
       } else {
         await store.commerceMandates.updateOne({ _id: row._id, status: 'ordered' }, { $set: { status: 'payment-review' } })
       }
@@ -605,6 +625,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const row = await store.commerceMandates.findOne({ _id: order.mandate,
       status: { $in: ['ordered', 'payment-review'] }, expires: { $gt: new Date() } }).lean()
     if (!row) fail('This buying mandate is no longer active.', 409)
+    if (row.decision) await collectiveDecisions.buying(row.memberWallet, row.decision, row.product)
     if (row.external) fail('Pay this order using the connected external agent wallet.', 409)
     const funds = await balance(order.payer).catch(() => null)
     if (funds === null) fail('The testnet balance could not be checked. Try payment again shortly.', 503)
