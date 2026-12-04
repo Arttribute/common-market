@@ -629,14 +629,16 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
 /* ---------- World ---------- */
 .stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; background: #8cc65a; }
 :root[data-theme=dark] .stage { background: #1d3626; }
-.stage.dragging { cursor: grabbing; }
 .stage.pointing { cursor: pointer; }
+.stage.dragging { cursor: grabbing; }
+.world-ground { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
 #terrain, .landmarks { position: absolute; inset: 0; width: 100%; height: 100%; }
 .landmarks { pointer-events: none; }
+.landmark, .world-agent, .world-bubble { left: 0; top: 0; }
 .landmark {
   position: absolute; z-index: 1; translate: -50% -100%; max-width: 168px; padding: 4px 10px 5px; pointer-events: auto;
   border: 2px solid var(--sign-wood-edge); border-radius: 6px; background: var(--sign-wood); color: var(--sign-ink); text-align: center; line-height: 1.15;
-  box-shadow: inset 0 0 0 1px rgb(255 245 214 / .6), 0 2px 0 rgb(52 38 31 / .45); transition: transform .15s ease, box-shadow .15s ease;
+  box-shadow: inset 0 0 0 1px rgb(255 245 214 / .6), 0 2px 0 rgb(52 38 31 / .45); transition: border-color .15s ease, box-shadow .15s ease;
 }
 .landmark strong, .landmark small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .landmark strong { font-family: var(--font-pixel); font-size: 13px; font-weight: 600; letter-spacing: .01em; }
@@ -647,7 +649,7 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
 }
 .landmark[data-sign=glass]::before { content: ''; position: absolute; left: 4px; top: 6px; bottom: 6px; width: 3px; border-radius: 3px; background: var(--sign-accent, #a5b4fc); }
 .landmark[data-sign=glass] small { color: #cbd5e1; opacity: 1; }
-.landmark:hover, .landmark.hovered { transform: translateY(-2px); }
+.landmark:hover, .landmark.hovered { border-color: var(--primary); }
 .landmark.selected { z-index: 3; box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--primary), 0 6px 16px -4px rgb(0 0 0 / .35); }
 .landmark.inviter { z-index: 2; outline: 2px dashed var(--sign-ink); outline-offset: 2px; }
 .landmark[data-key=home] { z-index: 2; }

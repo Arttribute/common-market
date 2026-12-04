@@ -113,30 +113,51 @@ function sceneGeometry(ctx) {
     shape('M' + (x - 3) + ' ' + (y - 14) + ' l2 2 l4 -5', null, '#704924', 1.6)
   }
 
-  return { terrain, box, actionMarker }
+  return { terrain, actionMarker }
 }
 
 const easeOut = t => 1 - (1 - t) ** 3
+const canvasPixelLimit = 8_000_000
+const spritePixelLimit = 6_000_000
+const avatarSize = .77
+const avatarBounds = { left: -29, top: -53, width: 58, height: 60 }
+const overlaps = (left, top, width, height, view) => left + width >= view.left && left <= view.right
+  && top + height >= view.top && top <= view.bottom
 
 export function createWorld({ stage, canvas, layer, speechLayer, select, describe, openAgent, openNeighbor, onArrival }) {
   const ctx = canvas.getContext('2d')
-  const drawing = sceneGeometry(ctx)
+  const { actionMarker } = sceneGeometry(ctx)
   const ground = Object.assign(document.createElement('canvas'), { width: WIDTH, height: HEIGHT })
+  ground.className = 'world-ground'
+  ground.setAttribute('aria-hidden', 'true')
+  stage.prepend(ground)
   const groundCtx = ground.getContext('2d')
   const groundDrawing = sceneGeometry(groundCtx)
+  const sprites = new Map()
+  let spritePixels = 0
+  let groundDirty = true
   let night = false
   let motion = true
   let homeDesign
   let avatarDesigns = {}
+  const defaultAvatars = new Map()
   let scene = []
+  let sites = new Map()
+  let hitSites = []
   let visibleSites = []
   let suppliers = []
   const revealedSites = new Set()
   let view = { zoom: 1, x: 0, y: 0 }
   let size = { width: 1, height: 1 }
+  let pixelRatio = 1
+  let spriteDensity = 1.5
   let viewport = { left: 0, right: 1, top: 0, bottom: 1 }
+  let projection
+  let layoutDirty = true
+  let paintPending = true
   let context
   let pointer
+  let hoverTarget
   let journey
   let frame = 0
   let delegated = false
@@ -153,6 +174,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   let following = false
   let steps = []
   const marketJourneys = new Map()
+  let marketTimer
   const neighbors = new Map()
   let neighborScope
   const prefersReduced = matchMedia('(prefers-reduced-motion: reduce)')
@@ -168,55 +190,92 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   card.addEventListener('pointerdown', event => event.stopPropagation())
   card.addEventListener('wheel', event => event.stopPropagation())
   layer.append(card)
+  let cardSize = { width: 288, height: 160, pinHeight: 30 }
+  const cardObserver = new ResizeObserver(measureCard)
 
   function paintGround() {
     groundDrawing.terrain(night)
     if (night) for (const [x, y] of lampSites) glow(groundCtx, x, y - 23, 54, '#ffd16c', .59)
   }
 
-  function structureOptions(place) {
-    return { night, size: place.size, maxWidth: place.width, maxHeight: place.height }
+  function clearSprites() {
+    sprites.clear()
+    spritePixels = 0
   }
 
-  function drawStructure(target, place) {
-    const architecture = place.kind === 'forum' ? 'amphitheater' : place.kind
-    drawBuilding(target, { architecture }, place.x, place.y, {
-      ...structureOptions(place), roof: place.roof ?? (place.kind === 'kiosk' ? place.color : undefined),
-      awning: place.awning, accent: place.color
-    })
+  function sprite(key, { width, height }, paint) {
+    const cached = sprites.get(key)
+    if (cached) {
+      sprites.delete(key)
+      sprites.set(key, cached)
+      return cached
+    }
+    const bitmap = document.createElement('canvas')
+    bitmap.width = Math.ceil(width * spriteDensity)
+    bitmap.height = Math.ceil(height * spriteDensity)
+    const pixels = bitmap.width * bitmap.height
+    const target = bitmap.getContext('2d')
+    target.scale(bitmap.width / width, bitmap.height / height)
+    paint(target)
+    while (sprites.size && spritePixels + pixels > spritePixelLimit) {
+      const [oldKey, old] = sprites.entries().next().value
+      spritePixels -= old.width * old.height
+      sprites.delete(oldKey)
+    }
+    if (pixels <= spritePixelLimit) {
+      sprites.set(key, bitmap)
+      spritePixels += pixels
+    }
+    return bitmap
   }
 
-  function architectureOf(place) {
+  function structureOptions({ size, width, height }) {
+    return { size, maxWidth: width, maxHeight: height }
+  }
+
+  function structure(place) {
     const custom = place.preview ? homeDesign ?? place.design : place.design
-    return custom?.architecture ?? (place.kind === 'forum' ? 'amphitheater' : place.kind)
+    const asset = custom ?? { architecture: place.kind === 'forum' ? 'amphitheater' : place.kind }
+    const options = { ...structureOptions(place), ...(custom ? { awning: true } : {
+      roof: place.roof ?? (place.kind === 'kiosk' ? place.color : undefined), awning: place.awning, accent: place.color
+    }) }
+    return { asset, options }
   }
 
-  function bounds(place) {
-    let width = place.width ?? 100
-    let height = place.height ?? 100
-    try { ({ width, height } = buildingSize(architectureOf(place), structureOptions(place))) } catch { /* Use the plot's own size. */ }
-    return { left: place.x - width / 2 - 6, right: place.x + width / 2 + 6, top: place.y - height - 6, bottom: place.y + 14, width, height }
+  function buildingDimensions(place, { asset, options } = structure(place)) {
+    try { return buildingSize(asset.architecture, options) }
+    catch { return { width: place.width ?? 100, height: place.height ?? 100, scale: 1 } }
   }
 
-  function toWorld(clientX, clientY) {
-    const rect = stage.getBoundingClientRect()
-    const [left, top] = origin()
-    const factor = scale()
-    return [(clientX - rect.left - left) / factor, (clientY - rect.top - top) / factor]
+  function indexSites() {
+    sites = new Map(scene.map(place => {
+      const { x, y, color } = place
+      const blueprint = structure(place)
+      const { width, height, scale } = buildingDimensions(place, blueprint)
+      const flag = color && place.kind !== 'kiosk' ? { x: -place.width * .36, height: place.key === 'home' ? 92 : 70, color } : null
+      // Shadows, roof trim, and light spill can extend beyond the clickable building.
+      const padding = Math.ceil(30 * scale + 4)
+      const left = Math.floor(Math.min(-width / 2 - padding, (flag?.x ?? 0) - 3))
+      const top = -Math.ceil(Math.max(height + padding, (flag?.height ?? 0) + 3))
+      const image = { left, top, width: Math.ceil(width / 2 + padding) - left, height: padding - top }
+      const hit = { left: x - width / 2 - 6, right: x + width / 2 + 6, top: y - height - 6, bottom: y + 14, width }
+      const { asset: { architecture, palette, ornament, accent, lighting }, options } = blueprint
+      const art = JSON.stringify([architecture, palette, ornament, accent, lighting, scale, options.roof, options.awning, options.accent, flag])
+      return [place.key, { ...blueprint, y, place, hit, image, flag, art,
+        labelY: pinY(place, false, height), compactLabelY: pinY(place, true, height) }]
+    }))
+    hitSites = [...sites.values()].sort((a, b) => b.y - a.y)
+    layoutDirty = true
   }
 
-  function placeAt(clientX, clientY) {
-    const [x, y] = toWorld(clientX, clientY)
-    return [...scene].sort((a, b) => b.y - a.y).find(place => {
-      const box = bounds(place)
-      return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
-    }) ?? null
+  function placeAt(x, y, left, top, factor) {
+    const worldX = (x - left) / factor
+    const worldY = (y - top) / factor
+    return hitSites.find(({ hit }) => worldX >= hit.left && worldX <= hit.right && worldY >= hit.top && worldY <= hit.bottom)?.place ?? null
   }
 
-  // A soft ground ring under the hovered place and a marching ring under the inspected one.
-  function drawHighlight(place, time, selected) {
-    const { width } = bounds(place)
-    const rx = Math.max(38, width / 2 + 16)
+  function drawHighlight({ place, hit }, selected) {
+    const rx = Math.max(38, hit.width / 2 + 16)
     const ry = Math.max(13, rx * .3)
     ctx.save()
     ctx.beginPath()
@@ -226,35 +285,31 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     if (selected) {
       ctx.lineWidth = 3
       ctx.setLineDash([11, 8])
-      ctx.lineDashOffset = motion && !prefersReduced.matches ? -time / 45 : 0
       ctx.strokeStyle = ringColor
       ctx.stroke()
     }
     ctx.restore()
   }
 
-  function drawLandmark(place) {
-    const { x, y, width } = place
-    const custom = place.preview ? homeDesign ?? place.design : place.design
+  function drawLandmark({ place, asset, options, flag, art, image }) {
+    const base = sprite('building:' + art, image, target => {
+      target.translate(-image.left, -image.top)
+      drawBuilding(target, asset, 0, 0, { ...options, night })
+      if (!flag) return
+      const { box } = illustration(target)
+      box(flag.x, -flag.height, 2, flag.height, 1, '#5a4634')
+      box(flag.x - 1, 2 - flag.height, 17, 15, [2, 4, 4, 2], flag.color, '#544139')
+      box(flag.x + 1, 5 - flag.height, 13, 2, 1, '#fff0c492')
+    })
     const lifted = hovered === place.key || inspected === place.key
-    if (lifted) {
-      ctx.save()
-      ctx.filter = night ? 'brightness(1.18)' : 'brightness(1.07) saturate(1.08)'
-    }
-    if (custom) drawBuilding(ctx, custom, x, y, { ...structureOptions(place), awning: true })
-    else drawStructure(ctx, place)
-    if (lifted) ctx.restore()
-    if (place.color && place.kind !== 'kiosk') {
-      const mast = x - width * .36
-      const top = y - (place.key === 'home' ? 92 : 70)
-      drawing.box(mast, top, 2, y - top, 1, '#5a4634')
-      drawing.box(mast - 1, top + 2, 17, 15, [2, 4, 4, 2], place.color, '#544139')
-      drawing.box(mast + 1, top + 5, 13, 2, 1, '#fff0c492')
-    }
+    const bitmap = lifted ? sprite('highlight:' + art, image, target => {
+      target.filter = night ? 'brightness(1.18)' : 'brightness(1.07) saturate(1.08)'
+      target.drawImage(base, 0, 0, image.width, image.height)
+    }) : base
+    ctx.drawImage(bitmap, place.x + image.left, place.y + image.top, image.width, image.height)
   }
 
-  function insets(previousScale = scale()) {
-    const bounds = stage.getBoundingClientRect()
+  function insets(previousScale = scale(), bounds = stage.getBoundingClientRect()) {
     viewport = { left: 0, right: size.width, top: 0, bottom: size.height }
     for (const card of [document.querySelector('.panel'), document.querySelector('#agent-desk-panel')]) {
       const rect = card?.getBoundingClientRect()
@@ -266,6 +321,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     const ratio = scale() / previousScale
     view.x *= ratio
     view.y *= ratio
+    layoutDirty = true
     repaint()
   }
 
@@ -276,32 +332,83 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     return Math.max(.22, factor) * view.zoom
   }
 
-  function origin() {
+  function origin(factor = scale()) {
     const x = (viewport.left + viewport.right) / 2
     const y = (viewport.top + viewport.bottom) / 2
-    return [x - scale() * neighborhoodFocus.x + view.x, y - scale() * neighborhoodFocus.y + view.y]
+    return [x - factor * neighborhoodFocus.x + view.x, y - factor * neighborhoodFocus.y + view.y]
   }
 
-  function character({ x, y, role, step, facing, avatar }) {
-    if (role === 'event') drawing.actionMarker(x, y)
-    else drawAvatar(ctx, avatar || avatarDesigns[role] || newAsset('avatar', role), x, y, { size: .77, step, facing, shade: night })
+  function character({ x, y, role, step = 0, facing = 1, avatar }, view) {
+    if (!overlaps(x + avatarBounds.left, y + avatarBounds.top, avatarBounds.width, avatarBounds.height, view)) return
+    if (role === 'event') { actionMarker(x, y); return }
+    let design = avatar || avatarDesigns[role] || defaultAvatars.get(role)
+    if (!design) {
+      design = newAsset('avatar', role)
+      defaultAvatars.set(role, design)
+    }
+    // The pose changes by a few pixels. Cache those poses while the route stays continuous.
+    const pose = Math.round(step * 6)
+    const { body, accent, face, accessory } = design
+    const image = sprite(['avatar', body, accent, face, accessory, pose, facing].join('/'), avatarBounds,
+      target => drawAvatar(target, design, -avatarBounds.left, -avatarBounds.top, { size: avatarSize, step: pose / 6, facing, shade: night }))
+    ctx.drawImage(image, x + avatarBounds.left, y + avatarBounds.top, avatarBounds.width, avatarBounds.height)
   }
 
-  function pinY(place, compact) {
+  function pinY(place, compact, height) {
     if (place.kind === 'kiosk') return place.y + (compact ? 94 : 32)
-    if (compact) return place.y + 16
+    const residence = place.key === 'home' || place.resident
+    if (compact) return residence ? place.y - height - 8 : place.y + 16
     if (place.kind === 'tower') return place.y - 67
     if (place.standing && place.road === 640) return place.y - 78
-    if (place.key === 'home' || place.resident) {
-      const { height } = buildingSize((place.preview ? homeDesign?.architecture : null) ?? place.design?.architecture ?? place.kind, structureOptions(place))
-      return place.y - height - 19
-    }
+    if (residence) return place.y - height - 19
     return place.y - ({ vault: 135, forum: 109, market: 158 }[place.key] ?? 109)
   }
 
-  function render(time = performance.now()) {
+  function moveOverlay(element, x, y, hidden) {
+    if (element.hidden !== hidden) element.hidden = hidden
+    if (hidden) return
+    const transform = 'translate(' + Math.round(x * 4) / 4 + 'px, ' + Math.round(y * 4) / 4 + 'px)'
+    if (element.style.transform !== transform) element.style.transform = transform
+  }
+
+  function layoutSites(left, top, factor) {
+    const compact = size.width <= 760
+    const homeSite = sites.get('home')
+    const homeY = compact ? homeSite?.compactLabelY : homeSite?.labelY
+    const homeLabelY = top + (homeY ?? pinY(home, compact, buildingDimensions(home).height)) * factor
+    const labelGap = compact ? 42 : 53
+    for (const [key, { place, labelY, compactLabelY }] of sites) {
+      const pin = pins.get(key)
+      const x = left + place.x * factor
+      let y = top + (compact ? compactLabelY : labelY) * factor
+      if (place.inviter && Math.abs(place.x - home.x) * factor < (compact ? 116 : 183) && Math.abs(y - homeLabelY) < labelGap) {
+        y = homeLabelY - labelGap >= 28 ? homeLabelY - labelGap : homeLabelY + labelGap
+      }
+      moveOverlay(pin, x, y, x < viewport.left + 29 || x > viewport.right - 26 || y < 28 || y > viewport.bottom - 11)
+      pin.classList.toggle('selected', inspected ? key === inspected : Boolean(place.selected))
+      if (key === inspected) placeCard(pin, x, y)
+    }
+    layoutDirty = false
+  }
+
+  function applyHover(left, top, factor) {
+    const candidate = typeof hoverTarget === 'string' ? hoverTarget
+      : hoverTarget && placeAt(hoverTarget.x, hoverTarget.y, left, top, factor)?.key
+    const key = candidate && sites.has(candidate) ? candidate : null
+    if (key === hovered) return false
+    if (hovered) pins.get(hovered)?.classList.remove('hovered')
+    hovered = key
+    if (key) pins.get(key)?.classList.add('hovered')
+    stage.classList.toggle('pointing', Boolean(key))
+    return true
+  }
+
+  function render(time) {
+    frame = 0
+    const shouldPaint = paintPending
+    paintPending = false
     if (camera) {
-      const progress = Math.min(1, (time - camera.start) / camera.duration)
+      const progress = Math.max(0, Math.min(1, (time - camera.start) / camera.duration))
       const eased = easeOut(progress)
       view = { zoom: camera.from.zoom + (camera.to.zoom - camera.from.zoom) * eased,
         x: camera.from.x + (camera.to.x - camera.from.x) * eased, y: camera.from.y + (camera.to.y - camera.from.y) * eased }
@@ -314,25 +421,38 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
       view.x += ((neighborhoodFocus.x - avatar.x) * factor - view.x) * .13
       view.y += ((neighborhoodFocus.y - avatar.y) * factor - view.y) * .13
     }
-    const dpr = Math.min(devicePixelRatio || 1, 2)
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    ctx.fillStyle = night ? landscapes.night.grass : landscapes.day.grass
-    ctx.fillRect(0, 0, size.width, size.height)
-    const [left, top] = origin()
     const factor = scale()
-    ctx.translate(left, top)
-    ctx.scale(factor, factor)
-    ctx.imageSmoothingEnabled = true
-    ctx.drawImage(ground, 0, 0)
-    const hoveredPlace = hovered && hovered !== inspected && scene.find(place => place.key === hovered)
-    const inspectedPlace = inspected && scene.find(place => place.key === inspected)
-    if (hoveredPlace) drawHighlight(hoveredPlace, time, false)
-    if (inspectedPlace) drawHighlight(inspectedPlace, time, true)
+    const [left, top] = origin(factor)
+    const hoverChanged = applyHover(left, top, factor)
+    if (!shouldPaint && !hoverChanged) return
+    if (groundDirty) {
+      paintGround()
+      groundDirty = false
+    }
+    const viewChanged = !projection || projection.left !== left || projection.top !== top || projection.factor !== factor
+    if (viewChanged) {
+      ground.style.transform = 'translate3d(' + left + 'px, ' + top + 'px, 0) scale(' + factor + ')'
+      projection = { left, top, factor }
+    }
+    if (inspected && !sites.has(inspected)) clearInspection()
+    if (viewChanged || layoutDirty) layoutSites(left, top, factor)
+    ctx.resetTransform()
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.setTransform(factor * pixelRatio, 0, 0, factor * pixelRatio, left * pixelRatio, top * pixelRatio)
+    const hoveredPlace = hovered !== inspected && sites.get(hovered)
+    const inspectedPlace = sites.get(inspected)
+    if (hoveredPlace) drawHighlight(hoveredPlace, false)
+    if (inspectedPlace) drawHighlight(inspectedPlace, true)
 
     const moving = Boolean(journey && time < journey.until)
-    const drawingOrder = [...scene]
+    const worldView = { left: -left / factor, right: (size.width - left) / factor, top: -top / factor, bottom: (size.height - top) / factor }
+    const drawingOrder = []
+    for (const site of sites.values()) {
+      const { place, image } = site
+      if (overlaps(place.x + image.left, place.y + image.top, image.width, image.height, worldView)) drawingOrder.push(site)
+    }
     if (avatar) drawingOrder.push(avatar)
-    else if (delegated && scene.some(place => place.key === 'home') && activity?.role !== 'personal') {
+    else if (delegated && sites.has('home') && activity?.role !== 'personal') {
       const [x, y] = gatePoint(home.gate)
       drawingOrder.push({ x: x + 25, y: y + 12, role: 'personal' })
     }
@@ -352,84 +472,66 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
       else neighborMotion = true
       const x = left + spot.x * factor
       const y = top + spot.y * factor
-      neighbor.pin.hidden = x < viewport.left + 15 || x > viewport.right - 15 || y < 30 || y > viewport.bottom
-      neighbor.pin.style.left = x + 'px'
-      neighbor.pin.style.top = y + 'px'
+      moveOverlay(neighbor.pin, x, y, x < viewport.left + 15 || x > viewport.right - 15 || y < 30 || y > viewport.bottom)
       drawingOrder.push({ ...spot, role: 'personal', avatar: neighbor.agent.avatar, step: progress < 1 ? Math.sin(progress * 30) : 0 })
       if (neighbor.bubble) bubbles.push([neighbor.bubble, spot])
     }
+    let marketMotion = false
+    let nextMarketEvent = Infinity
     for (const [id, trip] of marketJourneys) {
-      if (time < trip.start) continue
+      if (time < trip.start) { nextMarketEvent = Math.min(nextMarketEvent, trip.start); continue }
       if (time >= trip.depart) { trip.bubble.remove(); marketJourneys.delete(id); continue }
       const progress = trip.path ? Math.max(0, Math.min(1, (time - trip.start) / 2100)) : 1
       const position = trip.path ? positionAlong(trip.path, progress) : trip.end
+      if (progress < 1) marketMotion = true
+      nextMarketEvent = Math.min(nextMarketEvent, trip.depart)
       drawingOrder.push({ ...position, role: trip.role,
         step: progress < 1 ? Math.sin(progress * trip.path.length * Math.PI / 15) : 0 })
       bubbles.push([trip.bubble, position])
     }
 
     for (const item of drawingOrder.sort((a, b) => a.y - b.y)) {
-      if (item.role) character(item)
+      if (item.role) character(item, worldView)
       else drawLandmark(item)
     }
-    const compact = size.width <= 760
     if (avatarPin && avatar) {
       const x = left + avatar.x * factor
       const y = top + avatar.y * factor
-      avatarPin.hidden = x < viewport.left + 18 || x > viewport.right - 18 || y < 35 || y > viewport.bottom
-      avatarPin.style.left = x + 'px'
-      avatarPin.style.top = y + 'px'
-      avatarPin.dataset.location = personal.location
-      avatarPin.dataset.walking = String(Boolean(personalTrip))
-    }
-    const homeLabelY = top + pinY(scene.find(place => place.key === 'home') ?? home, compact) * factor
-    const labelGap = compact ? 42 : 53
-    for (const place of scene) {
-      const element = pins.get(place.key)
-      if (!element) continue
-      const x = left + place.x * factor
-      let y = top + pinY(place, compact) * factor
-      if (place.inviter && Math.abs(place.x - home.x) * factor < (compact ? 116 : 183) && Math.abs(y - homeLabelY) < labelGap) {
-        y = homeLabelY - labelGap >= 28 ? homeLabelY - labelGap : homeLabelY + labelGap
-      }
-      element.style.left = x + 'px'
-      element.style.top = y + 'px'
-      element.hidden = x < viewport.left + 29 || x > viewport.right - 26 || y < 28 || y > viewport.bottom - 11
-      element.classList.toggle('selected', inspected ? place.key === inspected : Boolean(place.selected))
-      element.classList.toggle('hovered', place.key === hovered)
-      if (place.key === inspected) placeCard(element, x, y)
-    }
-    if (inspected && !inspectedPlace) {
-      inspected = null
-      card.hidden = true
+      moveOverlay(avatarPin, x, y, x < viewport.left + 18 || x > viewport.right - 18 || y < 35 || y > viewport.bottom)
+      if (avatarPin.dataset.location !== personal.location) avatarPin.dataset.location = personal.location
+      const walking = String(Boolean(personalTrip))
+      if (avatarPin.dataset.walking !== walking) avatarPin.dataset.walking = walking
     }
     const placed = []
+    const width = Math.min(196, Math.max(90, (viewport.right - viewport.left) * .53))
     for (const [bubble, point] of bubbles) {
       const x = left + point.x * factor
       const y = top + point.y * factor
-      bubble.hidden = x < viewport.left + 12 || x > viewport.right - 12 || y < 25 || y > viewport.bottom - 4
-      if (bubble.hidden) continue
-      const width = Math.min(196, Math.max(90, (viewport.right - viewport.left) * .53))
+      if (x < viewport.left + 12 || x > viewport.right - 12 || y < 25 || y > viewport.bottom - 4) {
+        if (!bubble.hidden) bubble.hidden = true
+        continue
+      }
       const cx = Math.max(viewport.left + width / 2 + 6, Math.min(x, viewport.right - width / 2 - 6))
       let cy = y - 29
       while (cy > 96 && placed.some(item => Math.abs(item.x - cx) < width && Math.abs(item.y - cy) < 60)) cy -= 65
       placed.push({ x: cx, y: cy })
-      bubble.style.width = width + 'px'
-      bubble.style.left = cx + 'px'
-      bubble.style.top = Math.max(76, cy) + 'px'
-      bubble.style.setProperty('--pointer', 50 + (x - cx) * 100 / width + '%')
+      const bubbleWidth = width + 'px'
+      if (bubble.style.width !== bubbleWidth) bubble.style.width = bubbleWidth
+      moveOverlay(bubble, cx, Math.max(76, cy), false)
+      const arrow = Math.round(500 + (x - cx) * 1000 / width) / 10 + '%'
+      if (bubble.style.getPropertyValue('--pointer') !== arrow) bubble.style.setProperty('--pointer', arrow)
     }
-    const ringing = inspectedPlace && motion && !prefersReduced.matches
-    frame = moving || neighborMotion || marketJourneys.size || personalTrip || steps.length || camera || ringing ? requestAnimationFrame(render) : 0
+    clearTimeout(marketTimer)
+    if (moving || neighborMotion || marketMotion || personalTrip || steps.length || camera) repaint()
+    else if (Number.isFinite(nextMarketEvent)) marketTimer = setTimeout(repaint, Math.max(0, nextMarketEvent - performance.now()))
   }
 
   function placeCard(pin, x, y) {
     if (card.hidden) return
     if (pin.hidden) { card.style.visibility = 'hidden'; return }
     card.style.visibility = ''
-    const width = card.offsetWidth || 288
-    const height = card.offsetHeight || 160
-    const pinTop = y - (pin.offsetHeight || 30)
+    const { width, height, pinHeight } = cardSize
+    const pinTop = y - pinHeight
     // Flip below the building only when the card does not fit above it and does fit below.
     const below = pinTop - height - 16 < viewport.top + 8 && y + height + 30 <= viewport.bottom
     const cx = Math.max(viewport.left + width / 2 + 10, Math.min(x, viewport.right - width / 2 - 10))
@@ -439,16 +541,33 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     card.style.setProperty('--arrow', Math.max(18, Math.min(width - 18, width / 2 + x - cx)) + 'px')
   }
 
+  function measureCard() {
+    if (card.hidden) return
+    const width = card.offsetWidth || 288
+    const height = card.offsetHeight || 160
+    const pinHeight = pins.get(inspected)?.offsetHeight || 30
+    if (width === cardSize.width && height === cardSize.height && pinHeight === cardSize.pinHeight) return
+    cardSize = { width, height, pinHeight }
+    layoutDirty = true
+    repaint()
+  }
+
   function showCard(place) {
+    cardObserver.disconnect()
     const content = describe?.(place, clearInspection)
     if (!content) { card.hidden = true; return }
     card.replaceChildren(content)
     card.setAttribute('aria-label', place.label)
     card.hidden = false
+    cardObserver.observe(card)
+    const pin = pins.get(place.key)
+    if (pin) cardObserver.observe(pin)
+    measureCard()
   }
 
   function inspect(place, { move = true } = {}) {
     inspected = place.key
+    layoutDirty = true
     showCard(place)
     if (move) glide(place, Math.max(view.zoom, size.width <= 760 ? 1.05 : 1.2))
     repaint()
@@ -458,7 +577,9 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     if (!inspected && card.hidden) return
     inspected = null
     card.hidden = true
+    cardObserver.disconnect()
     card.replaceChildren()
+    layoutDirty = true
     repaint()
   }
 
@@ -468,8 +589,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     const baseScale = scale() / view.zoom
     const target = { zoom, x: 0, y: 0 }
     const factor = baseScale * zoom
-    const { height } = bounds(place)
-    const room = inspected === place.key ? Math.min((card.offsetHeight || 160) / 2 + 12, (viewport.bottom - viewport.top) * .3) : 0
+    const { height } = buildingDimensions(place)
+    const room = inspected === place.key ? Math.min(cardSize.height / 2 + 12, (viewport.bottom - viewport.top) * .3) : 0
     target.x = (neighborhoodFocus.x - place.x) * factor
     target.y = (neighborhoodFocus.y - (place.y - height / 2)) * factor + room
     if (!motion || prefersReduced.matches) { view = target; camera = null; repaint(); return }
@@ -477,8 +598,13 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     repaint()
   }
 
+  function scheduleFrame() {
+    if (!frame && !document.hidden) frame = requestAnimationFrame(render)
+  }
+
   function repaint() {
-    if (!frame) render()
+    paintPending = true
+    scheduleFrame()
   }
 
   function center(animate = true) {
@@ -497,12 +623,19 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   }
 
   function resize() {
-    const previousScale = scale()
     const bounds = stage.getBoundingClientRect()
+    const area = Math.max(1, bounds.width * bounds.height)
+    const ratio = Math.min(devicePixelRatio || 1, 2, Math.sqrt(canvasPixelLimit / area))
+    if (ratio === pixelRatio && bounds.width === size.width && bounds.height === size.height) return
+    const previousScale = scale()
+    const density = ratio > 1.5 ? 2 : 1.5
+    if (density !== spriteDensity) clearSprites()
+    spriteDensity = density
+    pixelRatio = ratio
     size = { width: bounds.width, height: bounds.height }
-    canvas.width = Math.floor(bounds.width * Math.min(devicePixelRatio || 1, 2))
-    canvas.height = Math.floor(bounds.height * Math.min(devicePixelRatio || 1, 2))
-    insets(previousScale)
+    canvas.width = Math.max(1, Math.floor(bounds.width * pixelRatio))
+    canvas.height = Math.max(1, Math.floor(bounds.height * pixelRatio))
+    insets(previousScale, bounds)
   }
 
   function stopJourney() {
@@ -532,7 +665,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     if (relocated) { clearInspection(); center(false) }
     syncSites()
     if (inspected && !card.contains(document.activeElement)) {
-      const latest = scene.find(place => place.key === inspected)
+      const latest = sites.get(inspected)?.place
       if (latest) showCard(latest)
     }
     repaint()
@@ -543,6 +676,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     for (const site of suppliers) {
       if (revealedSites.has(site.key) && !scene.some(place => place.gate === site.gate)) scene.push(site)
     }
+    indexSites()
     for (const place of scene) {
       let pin = pins.get(place.key)
       if (!pin) {
@@ -550,33 +684,30 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
         pin.className = 'landmark'
         pin.type = 'button'
         pin.append(document.createElement('strong'), document.createElement('small'))
+        pin.dataset.key = place.key
         pin.addEventListener('click', () => {
-          const latest = scene.find(item => item.key === place.key)
+          const latest = sites.get(place.key)?.place
           if (!latest) return
           if (!describe || inspected === latest.key) select(latest)
           else inspect(latest)
         })
-        pin.addEventListener('pointerenter', () => { hovered = place.key; repaint() })
-        pin.addEventListener('pointerleave', () => { if (hovered === place.key) { hovered = null; repaint() } })
         pins.set(place.key, pin)
         layer.append(pin)
       }
-      pin.firstChild.textContent = place.label
-      pin.lastChild.hidden = !place.status
-      pin.lastChild.textContent = place.status ?? ''
-      pin.title = place.status ? place.label + ' · ' + place.status : place.label
-      pin.dataset.sign = place.sign ?? 'wood'
-      pin.dataset.standing = place.standing ?? ''
-      pin.dataset.key = place.key
-      pin.dataset.plot = place.plotId ?? ''
+      const status = place.status ?? ''
+      if (pin.firstChild.textContent !== place.label) pin.firstChild.textContent = place.label
+      if (pin.lastChild.hidden !== !status) pin.lastChild.hidden = !status
+      if (pin.lastChild.textContent !== status) pin.lastChild.textContent = status
+      const label = status ? place.label + ' · ' + status : place.label
+      if (pin.getAttribute('aria-label') !== label) pin.setAttribute('aria-label', label)
+      if (pin.dataset.sign !== (place.sign ?? 'wood')) pin.dataset.sign = place.sign ?? 'wood'
+      if (pin.dataset.standing !== (place.standing ?? '')) pin.dataset.standing = place.standing ?? ''
+      if (pin.dataset.plot !== (place.plotId ?? '')) pin.dataset.plot = place.plotId ?? ''
       pin.classList.toggle('inviter', Boolean(place.inviter))
-      if (place.color) pin.style.setProperty('--sign-accent', place.color)
-      else pin.style.removeProperty('--sign-accent')
-      pin.setAttribute('aria-label', pin.title)
-      pin.removeAttribute('title')
+      if (pin.style.getPropertyValue('--sign-accent') !== (place.color ?? '')) pin.style.setProperty('--sign-accent', place.color ?? '')
     }
     for (const [key, pin] of pins) {
-      if (scene.some(place => place.key === key)) continue
+      if (sites.has(key)) continue
       pin.remove()
       pins.delete(key)
     }
@@ -584,7 +715,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
 
   function placeFor(key) {
     if (key === 'home') return agentHome
-    return scene.find(place => place.key === key || place.marketAddress === key)
+    return sites.get(key)?.place || scene.find(place => place.marketAddress === key)
       || suppliers.find(place => place.key === key)
       || (key === 'collectives' && scene.find(place => place.selected || place.tab === 'community'))
       || (Object.hasOwn(buildings, key) ? buildings[key] : null)
@@ -817,24 +948,32 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     repaint()
   }
 
+  function trackHover(event) {
+    if (pointer || event.pointerType === 'touch') return
+    const target = event.target === canvas ? { x: event.offsetX, y: event.offsetY }
+      : event.target.closest?.('.landmark')?.dataset.key
+    if (target === hoverTarget) return
+    hoverTarget = target
+    scheduleFrame()
+  }
+
   stage.addEventListener('pointerdown', event => {
-    if (event.target !== canvas || event.button !== 0) return
+    if (pointer || event.target !== canvas || event.button !== 0) return
     following = false
     camera = null
     pointer = { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, pointerId: event.pointerId, moved: false }
     stage.setPointerCapture(event.pointerId)
   })
+  stage.addEventListener('pointerover', trackHover)
   stage.addEventListener('pointermove', event => {
-    if (!pointer) {
-      if (event.target !== canvas || event.pointerType === 'touch') return
-      const key = placeAt(event.clientX, event.clientY)?.key ?? null
-      stage.classList.toggle('pointing', Boolean(key))
-      if (key !== hovered) { hovered = key; repaint() }
-      return
-    }
+    if (!pointer) { trackHover(event); return }
     if (event.pointerId !== pointer.pointerId) return
     if (!pointer.moved && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) < 5) return
-    if (!pointer.moved) { pointer.moved = true; stage.classList.add('dragging') }
+    if (!pointer.moved) {
+      pointer.moved = true
+      hoverTarget = undefined
+      stage.classList.add('dragging')
+    }
     view.x += event.clientX - pointer.x
     view.y += event.clientY - pointer.y
     pointer.x = event.clientX
@@ -843,23 +982,26 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   })
   stage.addEventListener('pointerup', event => {
     if (!pointer || event.pointerId !== pointer.pointerId || pointer.moved) return
-    const place = placeAt(event.clientX, event.clientY)
+    const rect = stage.getBoundingClientRect()
+    const factor = scale()
+    const [left, top] = origin(factor)
+    const place = placeAt(event.clientX - rect.left, event.clientY - rect.top, left, top, factor)
     if (place && describe) inspect(place)
     else if (place) select(place)
     else clearInspection()
   })
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
-    stage.addEventListener(type, () => {
+    stage.addEventListener(type, event => {
+      if (!pointer || event.pointerId !== pointer.pointerId) return
       pointer = null
       stage.classList.remove('dragging')
     })
   }
   stage.addEventListener('pointerleave', () => {
-    if (!hovered) return
-    hovered = null
-    stage.classList.remove('pointing')
-    repaint()
+    hoverTarget = undefined
+    if (hovered) scheduleFrame()
   })
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) repaint() })
   addEventListener('keydown', event => {
     if (event.key !== 'Escape' || !inspected || document.querySelector('dialog[open]')) return
     clearInspection()
@@ -872,24 +1014,26 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   document.querySelector('#map-plus').addEventListener('click', () => zoom(1))
   document.querySelector('#map-minus').addEventListener('click', () => zoom(-1))
   document.querySelector('#map-home').addEventListener('click', center)
-  paintGround()
   resize()
   function appearance({ dark, animate, building, avatars }) {
+    const designChanged = homeDesign !== building
     homeDesign = building
-    avatarDesigns = avatars
+    avatarDesigns = avatars ?? {}
     motion = animate
     const accent = getComputedStyle(document.documentElement).getPropertyValue('--primary').trim()
     if (/^#[0-9a-f]{6}$/i.test(accent)) ringColor = accent
     if (!motion) journey = null
     if (night !== dark) {
       night = dark
-      paintGround()
+      groundDirty = true
+      clearSprites()
     }
+    if (designChanged) indexSites()
     repaint()
   }
 
   function inspectKey(key) {
-    const place = placeFor(key)
+    const place = sites.get(key)?.place ?? placeFor(key)
     if (!place || !scene.includes(place)) return false
     inspect(place)
     return true
