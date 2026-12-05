@@ -11,7 +11,7 @@ import official from '@bloxchain/contracts/official-deployed-addresses.json' wit
 import { BasicFactory, GuardController, basicFactorySendGasLimit, getOfficialBasicMint, resolveOfficialNetwork } from '@bloxchain/sdk'
 import { formatEther, isAddress, parseAbi, parseEther, zeroAddress } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { ERC20_TRANSFER, agentCanSign, bloxClients, configBatch, confirmInner, governedTransfer, handlerGrant, readiness, rules } from '../src/treasury.mjs'
+import { ERC20_TRANSFER, agentCanSign, bloxClients, configBatch, confirmInner, governedTransfer, handlerGrant, readiness, rules } from '../apps/common-market-api/src/treasury.mjs'
 
 const file = '.env.market-chain'
 const saved = existsSync(file) ? parseEnv(readFileSync(file, 'utf8')) : {}

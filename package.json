@@ -9,35 +9,33 @@
   },
   "packageManager": "pnpm@9.15.3",
   "scripts": {
-    "build": "forge build",
-    "build:ui": "node scripts/build-ui.mjs",
-    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets src/server.mjs",
+    "build": "pnpm build:web && pnpm package:aws",
+    "build:contracts": "pnpm --filter @common-market/contracts build",
+    "build:web": "pnpm --filter common-market-app build",
+    "build:ui": "pnpm --filter common-market-app build:assets",
+    "dev": "pnpm local",
+    "dev:app": "pnpm --filter common-market-app dev",
+    "dev:api": "pnpm build:contracts && node --env-file-if-exists=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets apps/common-market-api/src/server.mjs",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets scripts/local.mjs --configured",
     "local": "node --env-file-if-exists=.env --env-file-if-exists=.env.market-runtime scripts/local.mjs",
-    "test": "node --test test/*.test.mjs && forge test",
+    "test": "pnpm -r --if-present test",
     "smoke": "node --env-file-if-exists=.env.market-runtime scripts/smoke.mjs",
     "package:aws": "node scripts/package-aws.mjs",
     "deploy:events": "node scripts/deploy-live.mjs",
-    "deploy:ens": "forge build && node --env-file-if-exists=.env.market-chain scripts/deploy-ens.mjs",
+    "deploy:ens": "pnpm build:contracts && node --env-file-if-exists=.env.market-chain scripts/deploy-ens.mjs",
     "deploy:bloxchain": "node --env-file-if-exists=.env.market-wallets --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-bloxchain.mjs",
     "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-aws.mjs",
-    "deploy:web": "node scripts/build-ui.mjs && node scripts/deploy-web.mjs"
-  },
-  "dependencies": {
-    "@bloxchain/contracts": "2.0.0",
-    "@bloxchain/sdk": "2.0.2",
-    "@hiero-ledger/sdk": "2.91.0",
-    "aws4fetch": "1.0.20",
-    "fastify": "^5.12.8",
-    "mongoose": "^9.13.2",
-    "viem": "^2.58.8"
+    "deploy:web": "pnpm build:web && node scripts/deploy-web.mjs"
   },
   "devDependencies": {
-    "@tailwindcss/cli": "4.3.5",
+    "@bloxchain/contracts": "2.0.0",
+    "@bloxchain/sdk": "2.0.2",
+    "@common-market/contracts": "workspace:*",
     "@x402/core": "2.25.0",
     "@x402/evm": "2.25.0",
     "esbuild": "^0.27.0",
-    "lucide": "1.87.0",
+    "fastify": "^5.12.8",
     "mongodb-memory-server-core": "^11.4.0",
-    "tailwindcss": "4.3.5"
+    "viem": "^2.58.8"
   }
 }

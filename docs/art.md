@@ -1,6 +1,6 @@
 # Market District art
 
-The town draws rounded streets, a river crossing, a village square and an amphitheater on the canvas. The same curves guide agent journeys between landmark entrances. Collective and supplier landmarks come from live records. The [sprite atlas](../public/market-atlas.webp), generated with the built-in image-generation tool, supplies the building designs in the workshop.
+The town draws rounded streets, a river crossing, a village square and an amphitheater on the canvas. The same curves guide agent journeys between landmark entrances. Collective and supplier landmarks come from live records. The workshop uses the building designs in the [sprite atlas](../apps/common-market-app/public/market-atlas.webp), generated with the built-in image-generation tool.
 
 ## Atlas prompt
 

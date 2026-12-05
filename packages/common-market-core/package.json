@@ -1,0 +1,11 @@
+{
+  "name": "@common-market/core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./*.js": "./src/*.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

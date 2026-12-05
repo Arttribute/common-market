@@ -1,0 +1,25 @@
+{
+  "name": "common-market-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@bloxchain/contracts": "2.0.0",
+    "@bloxchain/sdk": "2.0.2",
+    "@common-market/contracts": "workspace:*",
+    "@common-market/core": "workspace:*",
+    "@hiero-ledger/sdk": "2.91.0",
+    "aws4fetch": "1.0.20",
+    "fastify": "^5.12.8",
+    "mongoose": "^9.13.2",
+    "viem": "^2.58.8"
+  },
+  "devDependencies": {
+    "@x402/core": "2.25.0",
+    "@x402/evm": "2.25.0",
+    "mongodb-memory-server-core": "^11.4.0"
+  }
+}

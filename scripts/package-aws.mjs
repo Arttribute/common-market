@@ -5,10 +5,10 @@ import { mkdirSync, rmSync, utimesSync } from 'node:fs'
 
 const output = resolve('.market-build/aws')
 mkdirSync(output, { recursive: true })
-execFileSync('forge', ['build', '--quiet'], { stdio: 'inherit' })
+execFileSync('pnpm', ['build:contracts'], { stdio: 'inherit' })
 const binary = output + '/lambda.cjs'
 await build({
-  entryPoints: ['infra/lambda.mjs'],
+  entryPoints: ['infra/aws/lambda.mjs'],
   platform: 'node',
   target: 'node22',
   format: 'cjs',

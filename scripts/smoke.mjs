@@ -3,11 +3,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import { toHex } from 'viem'
-import { createApp } from '../src/api.mjs'
-import { claimMessage } from '../src/fulfillment.mjs'
+import { createApp } from '../apps/common-market-api/src/api.mjs'
+import { claimMessage } from '../apps/common-market-api/src/fulfillment.mjs'
 import { startLocalChain } from './local-chain.mjs'
 
-execFileSync('forge', ['build', '--quiet'], { stdio: 'inherit' })
+execFileSync('pnpm', ['build:contracts'], { stdio: 'inherit' })
 const mongo = process.env.LOCAL_MONGODB_URI ? null : await MongoMemoryServer.create({
   binary: { version: '8.0.14' }, instance: { ip: '127.0.0.1' }
 })
@@ -29,7 +29,7 @@ try {
     MARKET_OPERATOR_TOKEN: token, MARKET_MEMBERSHIP_SECRET: token,
     MARKET_TREASURER_KEY: privateKey(1), MARKET_DELEGATE_KEY: privateKey(7),
     MARKET_SUPPLIER_KEY: privateKey(5), SUPPLIER_ENS_NAMES: '{}'
-  }, { serveUI: false })
+  })
   const root = '/api/markets/' + address
   async function http(method, url, data, status = 200) {
     const response = await app.inject({

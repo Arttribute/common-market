@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -15,12 +14,13 @@ import { x402Facilitator } from '@x402/core/facilitator'
 import { toFacilitatorEvmSigner } from '@x402/evm'
 import { ExactEvmScheme as ClientScheme } from '@x402/evm/exact/client'
 import { ExactEvmScheme as FacilitatorScheme } from '@x402/evm/exact/facilitator'
-import { createDelivery } from '../src/service-delivery.mjs'
-import { createPersonalAgents } from '../src/personal-agents.mjs'
-import { createCommerce } from '../src/commerce.mjs'
-import { baseSepoliaUSDC } from '../src/checkout.mjs'
-import { connectStore } from '../src/store.mjs'
+import { createDelivery } from '../apps/common-market-api/src/service-delivery.mjs'
+import { createPersonalAgents } from '../apps/common-market-api/src/personal-agents.mjs'
+import { createCommerce } from '../apps/common-market-api/src/commerce.mjs'
+import { baseSepoliaUSDC } from '../apps/common-market-api/src/checkout.mjs'
+import { connectStore } from '../apps/common-market-api/src/store.mjs'
 import { createRouter } from '../../common-router/src/app.mjs'
+import { artifactOf } from './contracts.mjs'
 
 const live = process.argv.includes('--base-sepolia')
 const solo = process.argv.includes('--solo')
@@ -56,7 +56,7 @@ async function freePort() {
 
 async function chain() {
   if (live) return createWalletClient({ account: signer, chain: baseSepolia, transport: http() }).extend(publicActions)
-  execFileSync('forge', ['build', '--quiet'], { stdio: 'inherit' })
+  execFileSync('pnpm', ['build:contracts'], { stdio: 'inherit' })
   const port = await freePort()
   const anvil = spawn('anvil', ['--silent', '--host', '127.0.0.1', '--port', String(port), '--chain-id', '84532', '--mnemonic', mnemonic],
     { stdio: 'ignore' })
@@ -67,7 +67,7 @@ async function chain() {
     if (await client.getChainId().catch(() => null) === 84532) break
     await wait(100)
   }
-  const artifact = JSON.parse(await readFile('out/LocalPaymentToken.sol/LocalPaymentToken.json', 'utf8'))
+  const artifact = artifactOf('LocalPaymentToken')
   await client.request({ method: 'anvil_setCode', params: [baseSepoliaUSDC.asset, artifact.deployedBytecode.object] })
   for (const account of payerAccounts) {
     const hash = await client.writeContract({ address: baseSepoliaUSDC.asset, abi: artifact.abi, functionName: 'mint', args: [account.address, 5_000_000n] })

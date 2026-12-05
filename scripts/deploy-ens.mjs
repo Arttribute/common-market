@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parseEnv } from 'node:util'
 import { formatEther, keccak256, parseAbi, toHex, zeroAddress, zeroHash } from 'viem'
 import { sepolia } from 'viem/chains'
-import { createEns } from '../src/ens.mjs'
+import { createEns } from '../apps/common-market-api/src/ens.mjs'
 import { connect, deploy } from './contracts.mjs'
 
 const file = '.env.market-chain'
