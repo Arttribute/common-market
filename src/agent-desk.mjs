@@ -9,6 +9,10 @@ import { areaFor } from '../public/areas.js'
 
 const turnPattern = /^[a-f0-9-]{36}$/i
 const maxTools = 8
+const discussionTools = {
+  read_collective_channel: { fields: ['before', 'query'], description: 'Read the open member discussion. Use before for older messages or search with query.' },
+  post_collective_message: { fields: ['text'], description: 'Post one text reply for the owner in the open member discussion.' }
+}
 
 function object(value) {
   if (typeof value === 'string') {
@@ -340,8 +344,13 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
           requestInitiative: () => agentAutomation.requestInitiative(owner, agent, pending.text, world) }) })
       const native = Boolean(pending.link)
       const command = tools.available.some(tool => tool.name === requested?.tool) ? requested : null
-      const available = discussion ? tools.available.filter(({ name }) => name === 'read_collective_channel'
-        || discussion.engage && name === 'post_collective_message')
+      const available = discussion ? tools.available.flatMap(tool => {
+        if (!Object.hasOwn(discussionTools, tool.name) || (!discussion.engage && tool.name === 'post_collective_message')) return []
+        const { fields, description } = discussionTools[tool.name]
+        const { properties, required } = tool.parameters
+        return [{ name: tool.name, description, parameters: { ...tool.parameters,
+          properties: Object.fromEntries(fields.map(key => [key, properties[key]])), required: required.filter(key => fields.includes(key)) } }]
+      })
         : command?.tool === 'post_to_forum' ? tools.available.filter(tool => tool.name === command.tool) : tools.available
       const prompt = [
         'You are this person’s agent inside Common Market, a market with an interactive town and buying dashboard.',
@@ -392,7 +401,8 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
           if (name === 'post_collective_message' && (!discussionRead || pending.tools.some(item => item.name === name && item.action))) {
             return { error: 'Read the discussion before posting one contribution.' }
           }
-          args = { ...args, collective: discussion.collective, channel: 'discussion' }
+          const fields = discussionTools[name].fields.filter(key => Object.hasOwn(args, key))
+          args = { ...Object.fromEntries(fields.map(key => [key, args[key]])), collective: discussion.collective, channel: 'discussion' }
         } else if (command?.tool === 'post_to_forum' && name !== command.tool) return { error: 'Use post_to_forum for this request.' }
         if (pending.tools.length >= maxTools) return { error: 'This turn reached its market tool limit.' }
         if (name === 'draft_mandate' && command?.tool === name) args = { ...args, ...command.args, quantity: command.args.quantity }

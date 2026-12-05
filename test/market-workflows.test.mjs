@@ -599,6 +599,7 @@ test('a signed chat reads the open member discussion before replying under the c
       assert.equal(context.discussion.posts[0].text, topic)
       if (options.tools.length === 2) {
         assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel', 'post_collective_message'])
+        assert.deepEqual(Object.keys(options.tools[1].parameters.properties), ['text'])
         async function post(args) {
           let result
           await onEvent({ type: 'cli_tool_request', requestId: randomUUID(), tool: 'post_collective_message',
@@ -608,7 +609,7 @@ test('a signed chat reads the open member discussion before replying under the c
         }
         assert.match((await post({ collective: paused.id })).error, /open member discussion/)
         assert.match((await post({ channel: 'partners' })).error, /open member discussion/)
-        assert.ok((await post({})).action)
+        assert.ok((await post({ offerTopic: 'compute' })).action)
         assert.match((await post({})).error, /one contribution/)
       } else assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel'])
       return { text: 'The group is discussing a Tuesday 10:00 purchase.' }
@@ -623,6 +624,7 @@ test('a signed chat reads the open member discussion before replying under the c
   const reply = await send(engagement)
   assert.deepEqual(reply.tools.map(tool => [tool.name, tool.status]), [['read_collective_channel', 'done'], ['post_collective_message', 'done']])
   assert.equal(reply.tools[1].action.state, 'applied')
+  assert.equal(reply.tools[1].action.input.offerTopic, undefined)
   assert.equal(reply.privateContext, true)
   assert.equal((await communities.conversation(room.id, buyerWallet, 'discussion')).posts.at(-1).agentName, 'Scout')
 
