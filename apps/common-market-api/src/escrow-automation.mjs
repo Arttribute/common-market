@@ -3,7 +3,7 @@ import { withSigner } from './automation.mjs'
 import { delegatedBids } from './agent-protocol.mjs'
 import { jsonSafe } from './chain.mjs'
 
-export function createEscrowAutomation({ markets, readRound, signer, store, unit, shareTransaction, communities }) {
+export function createEscrowAutomation({ markets, readRound, signer, store, unit, shareTransaction, communities, auditEscrow }) {
   if (!signer) return null
 
   async function opportunity(event, owner) {
@@ -35,6 +35,8 @@ export function createEscrowAutomation({ markets, readRound, signer, store, unit
         if (!result) return null
         const receipt = await signer.send(result.entry.address, 'acceptQuote', [result.round.id, result.quote.id, owner])
         await shareTransaction(result.entry, receipt)
+        await auditEscrow?.(result.entry, { round: result.round.id, role: 'personal', action: 'acceptQuote', transaction: receipt,
+          quote: result.quote.id, approved: true, agent: { source: 'Agent Commons' } })
         return receipt
       })
     }

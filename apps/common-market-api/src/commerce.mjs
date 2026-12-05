@@ -3,6 +3,7 @@ import { createPublicClient, encodeFunctionData, erc20Abi, http, isAddress, maxU
 import { baseSepolia } from 'viem/chains'
 import { withMarketLock } from './automation.mjs'
 import { baseSepoliaUSDC, createCheckout } from './checkout.mjs'
+import { quoteUniswapFunding, readUniswapFundingReceipt } from './uniswap-funding.mjs'
 
 const key = () => randomBytes(16).toString('hex')
 const limit = 6
@@ -113,16 +114,21 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       wallets: await Promise.all(available.map(async wallet => ({ ...wallet, balance: await balance(wallet.address).then(String).catch(() => null) }))) }
   }
 
+  async function fundingRecipient(actor, input) {
+    if (typeof input.from !== 'string' || !isAddress(input.from) || same(input.from, zeroAddress)) fail('Connect the wallet sending funds.', 400)
+    if (typeof input.address !== 'string' || !isAddress(input.address)) fail('Choose an agent payment wallet.', 400)
+    const wallet = (await fundingWallets(actor)).find(item => item.id === input.wallet && same(item.address, input.address))
+    if (!wallet) fail('That payment wallet is no longer connected. Reopen funding to choose a wallet.', 409)
+    return wallet
+  }
+
   async function fundingTerms(actor, input) {
     if (typeof input.amount !== 'string' || input.amount.length > 79 || !/^(?:\d+(?:\.\d{1,6})?|\.\d{1,6})$/.test(input.amount)) {
       fail('Enter a test USDC amount with up to six decimal places.', 400)
     }
     const amount = parseUnits(input.amount, 6)
     if (amount <= 0n || amount > maxUint256) fail('Enter a positive test USDC amount.', 400)
-    if (typeof input.from !== 'string' || !isAddress(input.from) || same(input.from, zeroAddress)) fail('Connect the wallet sending your test USDC.', 400)
-    if (typeof input.address !== 'string' || !isAddress(input.address)) fail('Choose an agent payment wallet.', 400)
-    const wallet = (await fundingWallets(actor)).find(item => item.id === input.wallet && same(item.address, input.address))
-    if (!wallet) fail('That payment wallet is no longer connected. Reopen funding to choose a wallet.', 409)
+    const wallet = await fundingRecipient(actor, input)
     if (same(wallet.address, input.from)) fail('Choose a different wallet to send funds to this agent.', 400)
     return { wallet, amount }
   }
@@ -137,18 +143,25 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
 
   async function checkFunding(actor, input) {
     if (typeof input.hash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(input.hash)) fail('Choose a valid transfer receipt.', 400)
-    const { wallet, amount } = await fundingTerms(actor, input)
+    const swap = input.kind === 'uniswap'
+    const { wallet, amount } = swap ? { wallet: await fundingRecipient(actor, input) } : await fundingTerms(actor, input)
     let receipt
     try { receipt = await fundsClient.getTransactionReceipt({ hash: input.hash }) }
     catch (error) {
       if (error.name === 'TransactionReceiptNotFoundError') return { state: 'pending' }
       fail('Base Sepolia receipts are temporarily unavailable. Try checking the transfer again.', 503)
     }
+    if (swap) return readUniswapFundingReceipt(receipt, { from: input.from, recipient: wallet.address })
     if (receipt.status !== 'success') return { state: 'reverted' }
     const transfers = parseEventLogs({ abi: erc20Abi, eventName: 'Transfer', logs: receipt.logs })
     const matches = transfers.some(log => same(log.address, baseSepoliaUSDC.asset) && same(log.args.from, input.from)
       && same(log.args.to, wallet.address) && log.args.value === amount)
     return { state: matches ? 'confirmed' : 'mismatch' }
+  }
+
+  async function prepareFundingSwap(actor, input) {
+    const wallet = await fundingRecipient(actor, input)
+    return quoteUniswapFunding(fundsClient, { eth: input.eth, from: input.from, recipient: wallet.address }, fail)
   }
 
   const mandateLock = (actor, product, task) => withMarketLock(store, 'mandate:' + group + ':' + actor.id + ':' + product,
@@ -710,7 +723,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   return { catalog, purchaseFloor: id => productFor(id).floor, context, state, mandate, directOrder, withdraw, createWallet, approve, use, wallets, checkout, checkPayment, publicActivity,
-    funding, prepareFunding, checkFunding,
+    funding, prepareFunding, prepareFundingSwap, checkFunding,
     externalKey, externalActor, externalState, respondExternal, disableExternal, queueWork,
     async tick({ scheduled = false } = {}) {
       const work = await runQueuedWork()

@@ -3170,7 +3170,9 @@ function roundPane(market) {
       button('Release escrow', () => transact('expire', {}, { from: 'vault', to: 'home' }), { variant: 'primary', size: 'sm' }), { icon: 'clock-alert' }))
   }
   if (round.phase === 1 && !closed(round)) {
-    if (account?.admitted && !positive(mandate?.deposit)) {
+    if (market.supportsFunding === false) {
+      items.push(callout('Original escrow contract', 'Choose a current Hedera escrow to fund a mandate.', null, { icon: 'shield' }))
+    } else if (account?.admitted && !positive(mandate?.deposit)) {
       items.push(card('Join this round', 'Fund a commitment within the price and quantity limits you choose.',
         button('Review charter and join', join, { variant: 'primary', block: true })))
     } else if (!state.wallet) {
@@ -3553,16 +3555,19 @@ function viewProduct(product) {
 function showMarketEvidence() {
   const { auditTopic, ens, treasury, chain, collectiveApi } = state.config
   const link = (label, href) => node('a', { class: 'btn btn-link btn-sm', href, target: '_blank', rel: 'noopener noreferrer' }, label)
-  const sepolia = 'https://sepolia.etherscan.io/'
+  const treasuryExplorer = (treasury?.explorer || 'https://sepolia.etherscan.io').replace(/\/$/, '')
   modal('Market evidence', node('div', { class: 'stack' },
     ...collectiveApi.filter(item => chain.id === 296 && chain.explorer).map(item =>
       link('Hedera escrow · ' + item.title, chain.explorer.replace(/\/$/, '') + '/contract/' + item.address)),
     auditTopic && link('Hedera Consensus Service · ' + auditTopic, 'https://hashscan.io/testnet/topic/' + auditTopic),
     ens?.live && link('ENS supplier namespace · ' + ens.parent, 'https://sepolia.app.ens.domains/' + ens.parent),
     treasury && node('div', { class: 'card stack-sm' }, node('strong', {}, 'Bloxchain governed treasury'),
-      link('Governed account', sepolia + 'address/' + treasury.account), link('Allowed test payment', sepolia + 'tx/' + treasury.allowed),
-      link('Rejected token', sepolia + 'tx/' + treasury.refusedToken),
-      treasury.refusedSigner && link('Rejected signer', sepolia + 'tx/' + treasury.refusedSigner))))
+      treasury.chain && node('small', { class: 'note' }, treasury.chain),
+      link('Governed account', treasuryExplorer + '/address/' + treasury.account),
+      treasury.funding && link('Treasury funding', treasuryExplorer + '/tx/' + treasury.funding),
+      link('Allowed test payment', treasuryExplorer + '/tx/' + treasury.allowed),
+      link('Rejected token', treasuryExplorer + '/tx/' + treasury.refusedToken),
+      treasury.refusedSigner && link('Rejected signer', treasuryExplorer + '/tx/' + treasury.refusedSigner))))
 }
 
 function serviceCard(product) {

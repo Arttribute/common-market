@@ -8,6 +8,10 @@ export const PRICE_TICK = 10n ** 16n
 export const phase = { Joining: 1, Bidding: 2, Settled: 3, Expired: 4 }
 export const review = { Pending: 0, Approved: 1, Rejected: 2 }
 
+export function rpcAmount(amount, chainId) {
+  return chainId === hederaTestnet.id ? amount * 10n ** 10n : amount
+}
+
 export function jsonSafe(value) {
   return JSON.parse(JSON.stringify(value, (_, entry) => typeof entry === 'bigint' ? entry.toString() : entry))
 }
@@ -36,17 +40,21 @@ export async function connectChain({ rpcUrl, chainId, artifact }) {
 }
 
 export function useMarket(connection, address) {
-  const { client, artifact } = connection
+  const { client, artifact, chain } = connection
   const target = getAddress(address)
   const contract = { address: target, abi: artifact.abi }
   const read = (name, args = [], blockNumber) =>
     client.readContract({ ...contract, functionName: name, args, blockNumber })
+  const amount = value => rpcAmount(value, chain.id)
+  const roundAmounts = round => ({ ...round, escrowed: amount(round.escrowed), gross: amount(round.gross), fee: amount(round.fee) })
+  const supportsFunding = async () => chain.id !== hederaTestnet.id || amount(await read('PRICE_TICK')) === PRICE_TICK
 
   async function membersAt(roundId, blockNumber) {
     const owners = await read('roundOwners', [roundId], blockNumber)
-    const members = await Promise.all(owners.map(async owner => ({
-      owner, ...await read('getMandate', [roundId, owner], blockNumber)
-    })))
+    const members = await Promise.all(owners.map(async owner => {
+      const mandate = await read('getMandate', [roundId, owner], blockNumber)
+      return { owner, ...mandate, deposit: amount(mandate.deposit) }
+    }))
     return members.filter(member => member.packs > 0)
   }
 
@@ -55,7 +63,7 @@ export function useMarket(connection, address) {
     const id = await read('latestRound', [], block.number)
     if (!id) return null
     const [round, members] = await Promise.all([read('getRound', [id], block.number), membersAt(id, block.number)])
-    return { ...round, id, block: block.number, timestamp: block.timestamp, members }
+    return { ...roundAmounts(round), id, block: block.number, timestamp: block.timestamp, members }
   }
 
   async function snapshot(roundId) {
@@ -73,16 +81,16 @@ export function useMarket(connection, address) {
       at('withdrawable', [bargainingAccount])
     ])
     return {
-      ...round,
+      ...roundAmounts(round),
       id: roundId,
       block: block.number,
       timestamp: block.timestamp,
       feeBps,
-      brokerageBalance,
+      brokerageBalance: amount(brokerageBalance),
       members,
       offers: offers.filter(offer => offer.supplier !== zeroAddress)
     }
   }
 
-  return { address: target, read, snapshot, currentMembership }
+  return { address: target, read, snapshot, currentMembership, supportsFunding }
 }

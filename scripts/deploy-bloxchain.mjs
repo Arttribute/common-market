@@ -1,62 +1,65 @@
-// Gives the bargaining agent a Bloxchain governed treasury on Sepolia:
+// Gives the bargaining agent a Bloxchain governed treasury on an official testnet:
 //   1. mints a BasicAccount from the official BasicFactory (owner: the market operator, broadcaster: a relayer)
 //   2. allows one token (the test stablecoin) for transfers, creates the BARGAINER role for the agent's key
 //   3. proves the rules on-chain: one allowed payment, and two refused ones (another token, another signer)
 //   pnpm deploy:bloxchain
-// Uses .env.market-chain (MARKET_OPERATOR_KEY as owner, MARKET_BARGAINER_KEY as agent) and writes the BLOX_* values back.
+// Loads owner and agent keys from .env.market-chain. Stores deployment receipts in .env.market-treasury.
 // Prints addresses and transaction links only, never keys.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { parseEnv } from 'node:util'
-import official from '@bloxchain/contracts/official-deployed-addresses.json' with { type: 'json' }
-import { BasicFactory, GuardController, basicFactorySendGasLimit, getOfficialBasicMint, resolveOfficialNetwork } from '@bloxchain/sdk'
+import { BasicFactory, GuardController, basicFactorySendGasLimit, getOfficialBasicMint } from '@bloxchain/sdk'
 import { formatEther, isAddress, parseAbi, parseEther, zeroAddress } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ERC20_TRANSFER, agentCanSign, bloxClients, configBatch, confirmInner, governedTransfer, handlerGrant, readiness, rules } from '../apps/common-market-api/src/treasury.mjs'
+import { quoteUniswapFunding, readUniswapFundingReceipt, uniswapFunding } from '../apps/common-market-api/src/uniswap-funding.mjs'
 
-const file = '.env.market-chain'
+const file = '.env.market-treasury'
 const saved = existsSync(file) ? parseEnv(readFileSync(file, 'utf8')) : {}
 const env = { ...saved, ...process.env }
 const write = () => writeFileSync(file, Object.entries(saved).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n') + '\n', { mode: 0o600 })
-const ownerKey = env.BLOX_OWNER_KEY || saved.MARKET_OPERATOR_KEY
+const ownerKey = env.BLOX_OWNER_KEY || env.MARKET_OPERATOR_KEY
 const bargainerKey = env.MARKET_BARGAINER_KEY || env.MARKET_TREASURER_KEY
 if (!ownerKey || !bargainerKey) throw new Error('Set the testnet operator and bargaining wallet keys.')
 saved.BLOX_RELAYER_KEY ||= env.BLOX_RELAYER_KEY || generatePrivateKey()
 saved.BLOX_RECOVERY_KEY ||= env.BLOX_RECOVERY_KEY || generatePrivateKey()
 
-const token = env.BLOX_TOKEN || '0x240b0316df57887dbbe58b586508b19e633a14aa' // MockUSDC on Sepolia (ENSv2 deployment), open mint
-const otherToken = env.BLOX_OTHER_TOKEN || '0xf6fac8a58a0be13b9197f27c41b73162fe32572b' // MockDAI: never allowed
+const clients = bloxClients(env)
+const { client, wallet, chain, network } = clients
+const onBase = chain.id === uniswapFunding.chainId
+if (saved.BLOX_ACCOUNT_ADDRESS && Number(saved.BLOX_CHAIN_ID) !== chain.id) throw new Error('The saved treasury belongs to a different network.')
+if (await client.getChainId() !== chain.id) throw new Error('Use the configured testnet RPC for the governed treasury.')
+saved.BLOX_CHAIN_ID = String(chain.id)
+const token = onBase ? uniswapFunding.usdc : env.BLOX_TOKEN || '0x240b0316df57887dbbe58b586508b19e633a14aa'
+const otherToken = onBase ? uniswapFunding.weth : env.BLOX_OTHER_TOKEN || '0xf6fac8a58a0be13b9197f27c41b73162fe32572b'
 const payee = env.AGENT_COMMONS_PAYEE || env.ROUTER_PAY_TO || env.BLOX_PAYEE
 if (!isAddress(payee ?? '') || payee === zeroAddress) throw new Error('Set AGENT_COMMONS_PAYEE to the inference supplier’s test payment address.')
 saved.BLOX_PAYEE = payee
 
-const clients = bloxClients(env)
-const { client, wallet, chain } = clients
-if (await client.getChainId() !== chain.id) throw new Error('Use a Sepolia RPC for the governed treasury.')
 const owner = privateKeyToAccount(ownerKey).address
 const relayer = privateKeyToAccount(saved.BLOX_RELAYER_KEY).address
 const recovery = privateKeyToAccount(saved.BLOX_RECOVERY_KEY).address
 const bargainer = privateKeyToAccount(bargainerKey).address
 if (new Set([owner, relayer, recovery, bargainer]).size < 4) throw new Error('Use separate owner, relayer, recovery and bargaining wallets.')
-const fork = env.SEPOLIA_RPC_URL && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(env.SEPOLIA_RPC_URL).hostname)
-const explorer = fork ? 'local fork transaction ' : 'https://sepolia.etherscan.io/tx/'
+const rpc = env.BLOX_RPC_URL || env.SEPOLIA_RPC_URL
+const fork = rpc && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(rpc).hostname)
+const explorer = fork ? 'local fork transaction ' : chain.blockExplorers.default.url + '/tx/'
 const tokenAbi = parseAbi(['function mint(address to, uint256 amount)', 'function balanceOf(address) view returns (uint256)'])
 
 const balance = await client.getBalance({ address: owner })
-console.log(`Owner ${owner} holds ${formatEther(balance)} Sepolia ETH`)
+console.log(`Owner ${owner} holds ${formatEther(balance)} ${chain.name} test ETH`)
 if (balance === 0n) {
-  throw new Error(`Send Sepolia test ETH to ${owner} and run this again.`)
+  throw new Error(`Send ${chain.name} test ETH to ${owner} and run this again.`)
 }
 write()
 // The relayer pays gas for everything it submits. Gas on Sepolia is cheap, so a small top-up lasts.
-if (await client.getBalance({ address: relayer }) < parseEther('0.0005')) {
-  const hash = await wallet(ownerKey).sendTransaction({ to: relayer, value: parseEther('0.002') })
+if (await client.getBalance({ address: relayer }) < parseEther(onBase ? '0.00002' : '0.0005')) {
+  const hash = await wallet(ownerKey).sendTransaction({ to: relayer, value: parseEther(onBase ? '0.0002' : '0.002') })
   await client.waitForTransactionReceipt({ hash })
   console.log(`Relayer ${relayer} funded`)
 }
 
 let account = saved.BLOX_ACCOUNT_ADDRESS
 if (!account) {
-  const network = resolveOfficialNetwork(official, chain.id)
   const { factory: factoryAddress } = getOfficialBasicMint(network)
   const gas = env.BLOX_MINT_GAS ? BigInt(env.BLOX_MINT_GAS) : basicFactorySendGasLimit(network)
   const factory = new BasicFactory(client, wallet(ownerKey), factoryAddress, chain, gas)
@@ -86,17 +89,29 @@ if (!ready.open) {
 }
 if (!ready.open) throw new Error(ready.report)
 if (!await agentCanSign(clients, { account, readerKey: saved.BLOX_RELAYER_KEY })) {
-  const grant = await configBatch(clients, keys, 'roles', [handlerGrant(client)])
+  const grant = await configBatch(clients, keys, 'roles', [handlerGrant(clients)])
   if (!grant.completed) throw new Error('Handler grant did not complete: ' + explorer + grant.hash)
   console.log('Let the agent sign through the execution handler  ' + explorer + grant.hash)
 }
 console.log('Rules hold: ' + ready.report.split('\n')[0])
 
-// Seed the test treasury with five MockUSDC units.
-if (await client.readContract({ address: token, abi: tokenAbi, functionName: 'balanceOf', args: [account] }) < 1_000_000n) {
-  const hash = await wallet(saved.BLOX_RELAYER_KEY).writeContract({ address: token, abi: tokenAbi, functionName: 'mint', args: [account, 5_000_000n] })
-  await client.waitForTransactionReceipt({ hash })
-  console.log('Treasury float 5 MockUSDC units  ' + explorer + hash)
+// Base Sepolia uses the same Circle USDC as the market. Obtain it through the app's Uniswap funding route.
+if (!saved.BLOX_PROOF_ALLOWED && await client.readContract({ address: token, abi: tokenAbi, functionName: 'balanceOf', args: [account] }) < 10_000n) {
+  const eth = env.BLOX_SEED_ETH || '0.0001'
+  let hash
+  if (onBase) {
+    const { transaction } = await quoteUniswapFunding(client, { from: owner, recipient: account, eth }, message => { throw new Error(message) })
+    hash = await wallet(ownerKey).sendTransaction({ to: transaction.to, data: transaction.data, value: BigInt(transaction.value) })
+    const funding = readUniswapFundingReceipt(await client.waitForTransactionReceipt({ hash }), { from: owner, recipient: account })
+    if (funding.state !== 'confirmed' || Number(funding.amount) < 0.01) throw new Error('Treasury funding did not deliver enough test USDC: ' + explorer + hash)
+    console.log('Uniswap funded the treasury with ' + funding.amount + ' test USDC  ' + explorer + hash)
+  } else {
+    hash = await wallet(saved.BLOX_RELAYER_KEY).writeContract({ address: token, abi: tokenAbi, functionName: 'mint', args: [account, 5_000_000n] })
+    if ((await client.waitForTransactionReceipt({ hash })).status !== 'success') throw new Error('Treasury funding failed: ' + explorer + hash)
+    console.log('Funded the treasury with 5 MockUSDC  ' + explorer + hash)
+  }
+  saved.BLOX_PROOF_FUNDING = hash
+  write()
 }
 
 // Allowed: the bargaining agent signs a 0.01 MockUSDC transfer to the inference payee. It signs, the relayer submits.
@@ -107,7 +122,7 @@ if (!saved.BLOX_PROOF_ALLOWED) {
   saved.BLOX_PROOF_ALLOWED = sent.hash
   write()
 }
-console.log('Allowed: 0.01 MockUSDC test transfer to the inference payee  ' + explorer + saved.BLOX_PROOF_ALLOWED)
+console.log('Allowed: 0.01 test USDC transfer to the inference payee  ' + explorer + saved.BLOX_PROOF_ALLOWED)
 
 // Refused: the same agent tries to move a token the rules do not allow.
 if (!saved.BLOX_PROOF_REFUSED_TOKEN) {
@@ -130,4 +145,4 @@ if (!saved.BLOX_PROOF_REFUSED_SIGNER) {
 }
 console.log('Refused: a supplier agent tried to pay itself  ' + explorer + saved.BLOX_PROOF_REFUSED_SIGNER)
 console.log(fork ? `The governed payment and both refusals ran on the local fork at ${account}.`
-  : `Treasury https://sepolia.etherscan.io/address/${account}. Run pnpm deploy:aws to show its verified setup and test receipts in the market.`)
+  : `Treasury ${chain.blockExplorers.default.url}/address/${account}. Run pnpm deploy:aws to show its verified setup and test receipts in the market.`)

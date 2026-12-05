@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import Fastify from 'fastify'
 import { getAddress, isAddress, isAddressEqual, keccak256, toHex } from 'viem'
+import { baseSepolia, sepolia } from 'viem/chains'
 import { createMarketSigner, withSigner } from './automation.mjs'
 import { acceptanceMessage, agentProtocol, delegatedBids } from './agent-protocol.mjs'
 import { createAgents, describeDecision } from './agents.mjs'
@@ -128,6 +129,8 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
   const delivery = createDelivery({ env, store, personal: personalAgents, fail })
   const audit = createMarketAudit({ env, store, group })
+  const auditEscrow = (entry, decision) => chainId === 296 && audit.recordEscrow(entry, decision)
+    .catch(error => console.warn('Escrow audit delayed', safeError(error)))
   const ens = createEns({ env, catalog: () => commerce.catalog(), lookupBargainer: () => isAddress(env.MARKET_ADDRESS ?? '')
     ? markets.binding({ address: env.MARKET_ADDRESS }).read('bargainingAccount') : null })
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
@@ -135,16 +138,18 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
     learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
   const bargainSessions = createBargainSessions({ store, group, catalog: commerce.catalog })
   const proof = hash => /^0x[0-9a-f]{64}$/i.test(hash ?? '') ? hash : null
+  const treasuryChain = Number(env.BLOX_CHAIN_ID) === baseSepolia.id ? baseSepolia : sepolia
   const treasury = isAddress(env.BLOX_ACCOUNT_ADDRESS ?? '') && proof(env.BLOX_PROOF_ALLOWED) && proof(env.BLOX_PROOF_REFUSED_TOKEN)
     ? { account: env.BLOX_ACCOUNT_ADDRESS, allowed: proof(env.BLOX_PROOF_ALLOWED), refusedToken: proof(env.BLOX_PROOF_REFUSED_TOKEN),
-      refusedSigner: proof(env.BLOX_PROOF_REFUSED_SIGNER) } : null
+      refusedSigner: proof(env.BLOX_PROOF_REFUSED_SIGNER), funding: proof(env.BLOX_PROOF_FUNDING),
+      chain: treasuryChain.name, explorer: treasuryChain.blockExplorers.default.url } : null
   const bargaining = createCollectiveBargaining({ group, store, decisions, communities, commerce, neighborhood, fail })
   const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, bargaining, sharedWorld, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
   const platformActions = createPlatformActions({ group, store, organizations, communities, neighborhood, decisions, sharedWorld,
     walletProof: sessions.walletProof, catalog: commerce.catalog, fail })
   const escrowAutomation = createEscrowAutomation({ markets, readRound: delegateRound, signer: managedDelegate, store,
-    unit: connection.chain.nativeCurrency.symbol, shareTransaction, communities })
+    unit: connection.chain.nativeCurrency.symbol, shareTransaction, communities, auditEscrow })
   const agentAutomation = createAgentAutomation({ store, group, personal: personalAgents, authorize: commonsAccount.authorizationFor,
     walletProof: sessions.walletProof, communities, organizations, commerce, decisions, bargaining, neighborhood, onWalk: sharedWorld.walk,
     escrow: escrowAutomation, fail, origin: env.COMMON_MARKET_ORIGIN })
@@ -412,6 +417,7 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
   app.get('/api/commerce/desk', async request => commerce.state(await commonsAccount.delegate(request)))
   app.get('/api/commerce/funding', async request => commerce.funding(await commonsAccount.delegate(request)))
   app.post('/api/commerce/funding/prepare', async request => commerce.prepareFunding(await commonsAccount.delegate(request), request.body ?? {}))
+  app.post('/api/commerce/funding/swap', async request => commerce.prepareFundingSwap(await commonsAccount.delegate(request), request.body ?? {}))
   app.post('/api/commerce/funding/receipt', async request => commerce.checkFunding(await commonsAccount.delegate(request), request.body ?? {}))
   app.post('/api/commerce/wallet', async request => commerce.createWallet(await commonsAccount.delegate(request)))
   app.post('/api/commerce/external', async request =>
@@ -707,6 +713,9 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
     const entry = await entryFor(request)
     const { action, input, wallet, round } = request.body || {}
     if (typeof action !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) fail('An action and its inputs are required.', 400)
+    if (action === 'commit' && !await markets.binding(entry).supportsFunding()) {
+      fail('Choose a current Hedera escrow to fund this mandate.', 409)
+    }
     const prepared = await prepareAction({
       client: connection.client, abi: connection.artifact.abi, market: entry.address,
       wallet: address(wallet), action, input, round: round ? roundId(round) : 0n
@@ -780,13 +789,18 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
         if (!managedTreasurer || !isAddressEqual(managedTreasurer.address, await market.read('treasurer'))) {
           fail('The managed agent does not hold this collective’s treasurer role.', 409)
         }
+        report.transactions = []
         await withSigner(store, managedTreasurer, async () => {
           for (const result of reviewed) {
             const quote = await market.read('getQuote', [id, result.id])
             if (quote.review === (result.approved ? 1 : 2)) continue
-            const receipt = await managedTreasurer.send(entry.address, 'reviewQuote', [id, result.id, result.approved])
+            const receipt = { ...await managedTreasurer.send(entry.address, 'reviewQuote', [id, result.id, result.approved]),
+              quote: result.id, approved: result.approved }
             await store.reports.updateOne({ _id: stored.id }, { $push: { 'report.transactions': receipt } })
+            report.transactions.push(receipt)
             await shareTransaction(entry, receipt)
+            await auditEscrow(entry, { round: id, role: 'treasurer', action: 'reviewQuote', transaction: receipt,
+              quote: result.id, approved: result.approved, agent: result.agent })
           }
         })
       }
@@ -820,6 +834,8 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
         report.transaction = await withSigner(store, managedDelegate, () =>
           managedDelegate.send(entry.address, 'acceptQuote', [id, offer.id, owner]))
         await shareTransaction(entry, report.transaction)
+        await auditEscrow(entry, { round: id, role: 'personal', action: 'acceptQuote', transaction: report.transaction,
+          quote: offer.id, approved: true, agent: report.agent })
       }
     }
     await store.reports.create({ marketId: entry._id, round: id.toString(), report, kind: 'mandate' })
@@ -864,6 +880,8 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
         entry.address, 'submitQuote', [id, revision, terms.price, minPacks, maxPacks, latency, retention]))
       await store.reports.updateOne({ _id: stored.id }, { $set: { 'report.transaction': report.transaction } })
       await shareTransaction(entry, report.transaction)
+      await auditEscrow(entry, { round: id, role: 'supplier', action: 'submitQuote', transaction: report.transaction,
+        agent: report.agent })
     }
     return reply.code(201).send(report)
   })

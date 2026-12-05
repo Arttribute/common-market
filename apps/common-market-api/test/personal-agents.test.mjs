@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createPersonalAgents, marketSchedule } from '../src/personal-agents.mjs'
 
-const authorization = 'Bearer csk_test_project_key_valid_only_in_tests'
+const authorization = 'Bearer csk_' + 'A'.repeat(36)
 const market = { address: '0x0000000000000000000000000000000000000123', title: 'AI inference collective',
   pack: 'Inference pack', account: { wallet: 'PRIVATE_ACCOUNT' }, round: { phase: 1,
     deadline: 1000n, fundedMembers: 0, minimumMembers: 2, totalPacks: 0n, offers: [] } }

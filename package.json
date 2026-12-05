@@ -24,7 +24,8 @@
     "deploy:events": "node scripts/deploy-live.mjs",
     "deploy:ens": "pnpm build:contracts && node --env-file-if-exists=.env.market-chain scripts/deploy-ens.mjs",
     "deploy:bloxchain": "node --env-file-if-exists=.env.market-wallets --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-bloxchain.mjs",
-    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-aws.mjs",
+    "proof:hedera": "pnpm build:contracts && node --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.env.market-chain scripts/prove-hedera.mjs",
+    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain --env-file-if-exists=.env.market-treasury scripts/deploy-aws.mjs",
     "deploy:web": "pnpm build:web && node scripts/deploy-web.mjs"
   },
   "devDependencies": {

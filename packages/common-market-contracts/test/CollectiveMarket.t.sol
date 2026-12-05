@@ -7,6 +7,7 @@ interface Vm {
     function deal(address, uint256) external;
     function prank(address) external;
     function warp(uint256) external;
+    function chainId(uint256) external;
     function expectRevert(bytes4) external;
 }
 
@@ -52,6 +53,18 @@ contract CollectiveMarketTest {
         market.commit{value: 2 ether}(1, address(0), 2, 100, 200, false);
         require(market.getRound(1).fundedMembers == 1);
         require(market.getRound(1).escrowed == 2 ether);
+    }
+
+    function testHederaMandatesUseTinybarsForEscrow() public {
+        VM.chainId(296);
+        market = new CollectiveMarket(REGISTRAR, COORDINATOR, TREASURER, BARGAINER, 200);
+        require(market.PRICE_TICK() == 1_000_000);
+        admit(AMARA, bytes32("one"));
+        open();
+        VM.prank(AMARA);
+        market.commit{value: 12_000_000}(1, DELEGATE, 2, 6, 250, true);
+        require(market.getRound(1).escrowed == 12_000_000);
+        require(market.getMandate(1, AMARA).deposit == 12_000_000);
     }
 
     function testTreasurerAndOwnerMandateBothConstrainSettlement() public {
