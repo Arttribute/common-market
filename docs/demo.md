@@ -6,7 +6,7 @@ Common Market gives people a way to pool buying power. Each person sets a mandat
 
 ## Partner demo
 
-[Download the 3:02 narrated testnet demo](https://github.com/Arttribute/common-market-hackathon/releases/tag/agentic-markets-demo)
+[Download the 3:02 narrated testnet demo](https://github.com/Arttribute/common-market/releases/tag/agentic-markets-demo)
 
 1. Open the Hedera escrow. Two buyers funded two inference packs each with a 0.06 HBAR price cap per pack.
 2. Follow the supplier, treasurer and buyer agents from live funded demand through a confirmed vote and two delegated acceptances. Verify their transaction hashes on HashScan and HCS.
