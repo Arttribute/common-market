@@ -573,6 +573,90 @@ test('signed discussion requests can post without member reading and district fo
   assert.equal((await communities.detail(room.id, supplierWallet)).viewer.status, 'removed')
 })
 
+test('a signed chat reads the open member discussion before replying under the collective charter', async () => {
+  const group = 'member-discussion'
+  const proof = { id: 'member-sign-in', wallet: buyerWallet }
+  const stranger = { id: 'stranger-sign-in', wallet: strangerWallet }
+  const walletProof = async id => [proof, stranger].find(item => item.id === id) ?? null
+  const actor = { id: 'member', agent: 'discussion-agent', link: 'linked', walletProof: proof }
+  const communities = createCommunities({ group, store, fail, publish })
+  const sharedWorld = createSharedWorld({ group, store, communities, fail, publish })
+  const charter = { area: 'east', visibility: 'private', joinPolicy: 'invite', rules: 'Members discuss buying terms and set their own spending limits.' }
+  const room = await communities.create(supplierWallet, { ...charter, title: 'Buying discussion' })
+  const paused = await communities.create(buyerWallet, { ...charter, title: 'Paused agent discussion', agentReads: false })
+  const topic = 'Could we plan the group buy for Tuesday at 10:00?'
+  const invitation = await communities.issue(room.id, supplierWallet, { audience: 'person', wallet: buyerWallet, days: 1 })
+  await communities.join(room.id, buyerWallet, { name: 'Buyer', invite: invitation.token, rulesVersion: 1 }, 'person')
+  await communities.post(room.id, supplierWallet, 'discussion', topic)
+  const marketReader = createMarketReader({ communities, sharedWorld, walletProof })
+  const platformActions = createPlatformActions({ group, store, communities, sharedWorld, walletProof, fail })
+  let reads = 0
+  const personal = { client: () => ({}), selectAgent: async () => ({ id: actor.agent, name: 'Scout' }),
+    async stream(_auth, _agent, _messages, options, onEvent) {
+      reads++
+      const context = JSON.parse(options.context)
+      assert.equal(context.discussion.title, room.title)
+      assert.equal(context.discussion.posts[0].text, topic)
+      if (options.tools.length === 2) {
+        assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel', 'post_collective_message'])
+        async function post(args) {
+          let result
+          await onEvent({ type: 'cli_tool_request', requestId: randomUUID(), tool: 'post_collective_message',
+            args: { text: 'Tuesday at 10:00 works. What minimum quantity should we propose?', ...args } },
+          (_id, value) => { result = value })
+          return result
+        }
+        assert.match((await post({ collective: paused.id })).error, /open member discussion/)
+        assert.match((await post({ channel: 'partners' })).error, /open member discussion/)
+        assert.ok((await post({})).action)
+        assert.match((await post({})).error, /one contribution/)
+      } else assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel'])
+      return { text: 'The group is discussing a Tuesday 10:00 purchase.' }
+    } }
+  const desk = createAgentDesk({ group, store, fail, personal, marketReader, platformActions, walletProof,
+    commerce: { context: async () => ({ products: [], mandates: [], orders: [] }), publicActivity: async () => [] } })
+  const send = async (text, input = {}, credentials = actor) => (await desk.chat(actor.id, actor.agent, 'auth', {
+    text, world: { area: 'east', collective: room.id, channel: 'discussion' }, ...input
+  }, credentials)).messages.at(-1)
+  const settings = input => desk.settings(actor.id, actor.agent, 'auth', input, proof)
+  const engagement = 'Let us engage in the collecitve in the duscussion'
+  const reply = await send(engagement)
+  assert.deepEqual(reply.tools.map(tool => [tool.name, tool.status]), [['read_collective_channel', 'done'], ['post_collective_message', 'done']])
+  assert.equal(reply.tools[1].action.state, 'applied')
+  assert.equal(reply.privateContext, true)
+  assert.equal((await communities.conversation(room.id, buyerWallet, 'discussion')).posts.at(-1).agentName, 'Scout')
+
+  const draft = 'Read this discussion and draft a reply without posting.'
+  assert.match((await send(draft, { world: {} })).text, /Tuesday 10:00/)
+  await settings({ reading: 'public' })
+  const blocked = await send(draft)
+  assert.equal(blocked.tools[0].refs[0].kind, 'discussion-access')
+  assert.equal(blocked.tools[0].refs[0].label, 'Read this discussion once')
+  assert.equal(reads, 2)
+  assert.match((await send(draft, { readDiscussionOnce: true })).text, /Tuesday 10:00/)
+  assert.equal((await desk.open(actor.id, actor.agent, 'auth')).reading.scope, 'public')
+  assert.equal((await communities.conversation(room.id, buyerWallet, 'discussion')).posts.length, 2)
+
+  await settings({ reading: 'direct', actionModes: { discussion: 'review' } })
+  assert.equal((await send(engagement)).tools[1].action.state, 'review')
+  assert.equal((await communities.conversation(room.id, buyerWallet, 'discussion')).posts.length, 2)
+  assert.match((await send(draft, {}, { ...actor, walletProof: stranger })).text, /eligible members/)
+  assert.equal((await send(engagement, {}, { ...actor, walletProof: null })).tools[0].refs[0].label, 'Sign in and read discussion')
+  assert.match((await send(engagement, { world: { area: 'east', collective: paused.id } })).text, /paused agent access/)
+  assert.equal(reads, 4)
+
+  await settings({ reading: 'wallet' })
+  assert.match((await send(draft, {}, { ...actor, walletProof: null })).text, /Tuesday 10:00/)
+  const publicNote = 'The district forum is open for public questions.'
+  await sharedWorld.announce(actor.id, actor.agent, buyerWallet, 'east', publicNote, randomUUID(), 'Scout')
+  const publicRead = await send('Read this discussion.', { world: { area: 'east', channel: 'district' } })
+  assert.doesNotMatch(publicRead.text, /member reading|reading permission/)
+  assert.ok(publicRead.tools[0].updates.some(item => item.text === publicNote))
+  await settings({ reading: 'off' })
+  assert.match((await send(draft, { readDiscussionOnce: true })).text, /Market reading is paused/)
+  assert.equal(reads, 5)
+})
+
 test('a collective vote opens a separate funded purchasing round for its members', async () => {
   const group = 'decision-pool'
   const communities = createCommunities({ group, store, fail, publish })

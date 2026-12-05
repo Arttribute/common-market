@@ -356,9 +356,10 @@ export function createPlatformActions({ group, store, organizations, communities
       }
       const modes = permissions(settings, name, normalized)
       if (modes.includes('off')) return { detail: 'This action is disabled in Agent Access.', result: { error: 'Action disabled.' }, refs: [access] }
-      const discussion = isDiscussionPost(name, normalized) && discussionPostRequest(pending.text)
+      const scopedReply = pending.discussion?.engage && pending.discussion.collective === normalized.collective
+      const discussion = isDiscussionPost(name, normalized) && (scopedReply || discussionPostRequest(pending.text))
       const targeted = discussion && forumAudience(pending.text) === 'collective'
-      const addressed = discussion && (pending.text.toLowerCase().includes(normalized.roomTitle.toLowerCase())
+      const addressed = discussion && (scopedReply || pending.text.toLowerCase().includes(normalized.roomTitle.toLowerCase())
         || normalized.collective === pending.world?.collective && (!targeted || /\b(?:this|our|the (?:current|open)) collective\b/i.test(pending.text)))
       const direct = addressed && Boolean(actor.walletProof)
       const actionArguments = name === 'post_to_forum' ? null : normalized

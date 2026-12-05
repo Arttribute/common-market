@@ -254,6 +254,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
     let ended = false
     let sending = null
     let retryDraft = null
+    let authorizingDiscussion = false
     let attachments = pending?.state === 'review' ? pending.attachments ?? [] : []
     let uploading = false
     let recorder
@@ -293,21 +294,43 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
     const archived = node('p', { class: 'note chat-archived' }, icon('archive', { size: 14 }), 'This chat is archived. Restore it from chat history to keep going.')
     const elements = new Map()
 
-    function references(refs) {
-      return refs?.length > 0 && node('div', { class: 'refs' }, refs.map(ref => button(ref.label, () => follow(ref), 'link')))
+    async function retryDiscussion(ref, turn) {
+      const original = messages.find(item => item.role === 'user' && item.turn === turn)
+      if (!original || ended || session.archived || authorizingDiscussion) return
+      if (sending || pending || input.value.trim() || attachments.length || uploading || recorder) {
+        notify('Finish your current message before retrying the discussion.')
+        return
+      }
+      authorizingDiscussion = true
+      try {
+        if (!await signWallet() || ended || session.archived || pending || input.value.trim() || attachments.length || uploading || recorder) return
+        input.value = original.text
+        attachments = original.attachments ?? []
+        authorization.checked = false
+        refreshComposer()
+        await submitMessage(ref.id)
+      } catch (error) { status.textContent = error.message }
+      finally { authorizingDiscussion = false }
     }
 
-    function activity(tool) {
+    function references(refs, turn) {
+      return refs?.length > 0 && node('div', { class: 'refs' }, refs.map(ref => ref.kind === 'discussion-access'
+        ? button(ref.label, () => retryDiscussion(ref, turn), { variant: 'outline', size: 'sm' })
+        : button(ref.label, () => follow(ref), 'link')))
+    }
+
+    function activity(tool, turn) {
       const glyph = tool.status === 'done' ? icon('check', { size: 14 })
         : tool.status === 'failed' ? icon('circle-alert', { size: 14 })
           : icon('loader-circle', { size: 14, class: 'animate-spin' })
       return node('div', { class: 'step', 'data-tool': tool.name, 'data-status': tool.status }, glyph,
         node('div', {}, node('span', { class: 'step-label' }, tool.label), tool.detail && !tool.action && node('small', {}, tool.detail),
-          references(tool.refs?.filter(ref => ref.kind !== 'proposal' || !tool.proposal))))
+          references(tool.refs?.filter(ref => ref.kind !== 'proposal' || !tool.proposal), turn)))
     }
 
     function replyText(item) {
       const steps = item.tools?.filter(tool => tool.status === 'done' && tool.detail) ?? []
+      if (item.tools?.some(tool => tool.name === 'read_collective_channel' && tool.status === 'failed' && tool.detail === item.text)) return ''
       return steps.some(step => step.action) && item.text === steps.map(step => step.detail).join('\n\n') ? '' : item.text
     }
 
@@ -321,7 +344,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
       const tools = item.tools ?? []
       return node('article', { class: 'msg ' + item.role, 'data-turn': item.turn, 'aria-busy': item.live ? 'true' : undefined,
         'aria-label': user ? 'You' : name },
-        tools.length > 0 && node('div', { class: 'steps' }, tools.map(activity)),
+        tools.length > 0 && node('div', { class: 'steps' }, tools.map(tool => activity(tool, item.turn))),
         tools.flatMap(tool => [
           ...(tool.updates ?? []).map(update => node('div', { class: 'update-note' }, node('strong', {}, update.title), node('p', {}, update.text),
             update.ref && button(update.ref.label, () => follow(update.ref), 'link'))),
@@ -606,15 +629,22 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         if (!send.disabled) form.requestSubmit()
       }
     })
-    form.addEventListener('submit', async event => {
+    form.addEventListener('submit', event => {
       event.preventDefault()
+      void submitMessage()
+    })
+
+    async function submitMessage(discussion) {
       if (send.disabled || session.archived || !input.value.trim()) return
       const text = input.value.trim()
       const usePaid = authorization.checked
       const draftFiles = attachments
       const fileIds = draftFiles.map(file => file.fileId)
       const sameDraft = retryDraft?.text === text && retryDraft?.usePaid === usePaid && retryDraft?.attachments.join() === fileIds.join()
-      const body = sameDraft ? retryDraft : { turnId: crypto.randomUUID(), text, usePaid, attachments: fileIds, conversation: session.id, world: worldContext?.() }
+        && (!discussion || (retryDraft.readDiscussionOnce && retryDraft.world?.collective === discussion))
+      const world = worldContext?.()
+      const body = sameDraft ? retryDraft : { turnId: crypto.randomUUID(), text, usePaid, attachments: fileIds, conversation: session.id,
+        world: discussion ? { ...world, collective: discussion, channel: 'discussion' } : world, ...(discussion && { readDiscussionOnce: true }) }
       retryDraft = body
       sending = body.turnId
       pending = { id: sending, text, attachments: draftFiles, state: 'sending' }
@@ -658,7 +688,7 @@ export function createDeskUI({ api, node, button, iconButton, menu, field, notif
         pollSoon()
         if (!ended && document.activeElement === document.body && host.contains(input)) input.focus({ preventScroll: true })
       }
-    })
+    }
 
     present({ messages: [], pending, location: thread.location })
     if (pending?.state === 'review') merge({ messages: [], pending })

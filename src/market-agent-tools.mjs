@@ -25,6 +25,25 @@ export const asksForInitiative = text => /\b(?:start|create|open|kick off|initia
 
 const postInstruction = (text = '') => text.replace(/["“][^"”]*["”]/g, '').split(/[:\n]/, 1)[0]
 
+export function discussionIntent(text) {
+  const request = postInstruction(text).toLowerCase().replace(/\b(?:collecitve|collecitve|collectve)\b/g, 'collective')
+    .replace(/\b(?:duscussion|disucssion|discusion)\b/g, 'discussion')
+  if (!/\b(?:discussion|forum|thread|channel|messages|posts)\b/.test(request)
+    || /\bpartner desk\b|\b(?:do not|don['’]t|never|without)\s+(?:read|check|browse|look at|engage|participate)\b/.test(request)
+    || /^(?:who can|how (?:do|can|should) (?:i|we))\b/.test(request)) return null
+  const engage = /(?:^|\b(?:and|then|please|let us|let['’]s|i want you to|(?:can|could|would) you)\s+)(?:engage|participate|reply|respond|contribute|join (?:in|the discussion))\b/.test(request)
+    && !/^(?:did|have|has|what|when|who|where|why|how|should)\b/.test(request)
+    && !/\b(?:draft|suggest|propose a reply|privately|keep (?:it|this) private|(?:do not|don['’]t|never|without)\s+(?:post|send|reply|respond|publish)\w*)\b/.test(request)
+  const read = /\b(?:read|browse|check|summari[sz]e|recap|catch .*? up|draft|what (?:has|are|is|did)|what['’]s)\b/.test(request)
+  if (!engage && !read) return null
+  const audience = forumAudience(request)
+  const other = /\b(?:another|different|other|their)\s+(?:collective|group|discussion)\b/.test(request)
+    || /\b(?:discussion|forum|thread|channel|posts|messages)\s+(?:of|in|for)\s+(?!(?:(?:this|our|my|the)\s+(?:(?:current|open)\s+)?(?:collective|group)|here)\b)\w/.test(request)
+    || /\b(?:in|from|of|for|to)\s+["“][^"”]+["”]/i.test(text.split(/[:\n]/, 1)[0])
+  return { engage, other, audience, forum: /\bforum\b/.test(request),
+    memberThread: /\b(?:(?:this|our|my|the)\s+(?:(?:current|open)\s+)?collective|(?:this|open)\s+(?:discussion|thread))\b/.test(request) }
+}
+
 export function discussionPostRequest(text) {
   const instruction = postInstruction(text)
   return /\b(?:say|post|send|write|publish|share|reply|ask|put)\b/i.test(instruction)
@@ -129,6 +148,11 @@ export function marketCommand(text, drafts, snapshot, world) {
   const ballot = purchaseVoteRequest(text, world)
   if (ballot) return ballot
   const value = text.toLowerCase()
+  const discussion = discussionIntent(text)
+  if (discussion && !discussion.engage && (discussion.audience === 'district'
+    || (discussion.audience === 'forum' && !discussion.other && (world?.channel === 'district' || (discussion.forum && !world?.collective))))) {
+    return { tool: 'catch_up', args: { scope: 'town' } }
+  }
   if (asksForInitiative(text) && /\b(?:next|scheduled)\s+check[- ]?in\b/i.test(text)) return { tool: 'queue_quiet_check_in', args: {} }
   if (/\b(?:act on (?:it|(?:the|this|that) (?:fresh )?activity)|keep (?:it|things|the bargain) (?:rolling|moving)|move (?:it|the bargain|the buy) forward|(?:do|take) (?:whatever|something|the next step)\b.{0,85}\b(?:collective|bargain|activity|permissions?))\b/i.test(text)
     && !/\b(?:never|do not|don['’]t)\s+(?:act|move|do|take)\b/i.test(text)) return { tool: 'coordinate_collective_buy', args: {} }
@@ -197,6 +221,8 @@ export function marketToolLabel(name, args = {}) {
     case 'visit_place': return 'Walk to ' + (Object.hasOwn(places, args.place) ? places[args.place] : 'a market location')
     case 'open_market_view': return 'Open ' + (Object.hasOwn(views, args.view) ? views[args.view] : 'market view')
     case 'catch_up': return 'Read recent Common Market updates'
+    case 'read_collective_channel': return args.channel === 'partners' ? 'Read partner desk' : 'Read collective discussion'
+    case 'post_collective_message': return args.channel === 'partners' ? 'Post to partner desk' : 'Reply in collective discussion'
     case 'draft_mandate': return 'Prepare buying proposal'
     case 'review_purchase': return 'Look up purchase'
     case 'prepare_service_checkout': return 'Prepare checkout'
@@ -262,7 +288,7 @@ export function createMarketTools({ commerce, snapshot, proposals, pending, acto
     }
     if (name === 'queue_quiet_check_in') return requestInitiative()
     if (name === 'explain_member_access') {
-      const detail = 'You grant your agent member access in Agent settings under Market reading. Your signed-in wallet must belong to the collective, and its charter must allow agent reading. The public district forum is open to everyone.'
+      const detail = 'Sign in with your member wallet and ask your agent to read the open discussion. The collective’s charter controls agent reading. To delegate wider access, use Market reading in Agent settings.'
       return done(detail, { reading: 'wallet owner', policy: 'collective charter' }, [reference('desk', 'access', 'Agent settings')])
     }
     if (platform?.includes(name)) return platform.execute(name, args)

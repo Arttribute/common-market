@@ -13,11 +13,12 @@ const tool = (name, description, properties, required = []) => ({
 const ref = (kind, id, label) => ({ kind, id, label })
 const reply = (detail, result, refs = [], privateContext = false) => ({ detail, result, refs, privateContext })
 const collectiveTools = new Set(['read_collective', 'read_collective_channel', 'read_collective_decisions'])
+export const marketReadingMode = profile => profile?.readScope ?? 'direct'
 
 export function createMarketReader({ neighborhood, communities, markets, organizations, decisions, bargaining, sharedWorld, walletProof, unit }) {
-  return function reader(profile, currentProof, latestProfile, world = {}) {
-    const mode = profile?.readScope ?? 'public'
-    if (mode === 'off') return null
+  return function reader(profile, currentProof, latestProfile, world = {}, discussion = null) {
+    const mode = marketReadingMode(profile)
+    if (mode === 'off' && !discussion) return null
     const tools = [
       tool('read_world_map', 'List open districts and their IDs. Omit region to see all districts. Home and Forum are landmarks. District IDs such as east, west, and region-2 are used for collective halls.', { region: string }),
       ...(sharedWorld ? [tool('read_district_forum', 'Read the public discussion in the current district, or use an open district ID. Everyone can read it without member permissions.', { area: string })] : []),
@@ -48,7 +49,9 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
 
     async function execute(name, input) {
       const settings = latestProfile ? await latestProfile() : profile
-      if (settings?.readScope === 'off') return reply('Market browsing is paused in Agent Access.', { error: 'Reading is disabled.' })
+      const reading = marketReadingMode(settings)
+      if (reading === 'off') return reply('Market reading is paused for your agent.', { error: 'Reading is disabled.' },
+        [ref('desk', 'access', 'Agent settings')])
       if (collectiveTools.has(name) && !input.collective && world.collective) input = { ...input, collective: world.collective }
       if (collectiveTools.has(name) && !isCollectiveId(input.collective)) {
         return reply(name === 'read_collective' ? 'Open a collective to see its charter and leadership. The public district forum has no collective owner.'
@@ -56,10 +59,12 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
           [ref('dashboard', 'collectives', 'Browse collectives'), ref('district-forum', areaFor(world.area)?.id ?? 'east', 'Open public forum')])
       }
       const wallet = await accessWallet(settings)
-      const memberAccess = () => reply(settings?.readScope === 'wallet' ? 'Renew your wallet delegation in Market reading to read member discussions.'
-        : 'You can grant your agent member reading in Agent settings under Market reading. Your wallet must already belong to the collective.',
+      const memberAccess = () => reply(name === 'read_collective_channel' && input.channel === 'discussion'
+        ? 'Open the discussion and ask your agent to read it while signed in with your member wallet. Market reading in Agent settings also lets you delegate wider access.'
+        : 'Delegate member reading in Agent settings under Market reading. Use the wallet that belongs to the collective.',
       { error: 'The wallet owner controls this agent’s member reading.', required: 'wallet owner', permission: 'Market reading' },
-      [ref('desk', 'access', 'Agent settings')])
+      [...(name === 'read_collective_channel' && input.channel === 'discussion' ? [ref('discussion', input.collective, 'Open discussion')] : []),
+        ref('desk', 'access', 'Agent settings')])
       if (name === 'read_district_forum') {
         const result = await sharedWorld.forum(input.area ?? world.area ?? 'east')
         return reply(result.posts.length ? 'Read public posts in ' + areaFor(result.area).label + '.' : 'There are no public posts in this district yet.',
@@ -129,8 +134,15 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
           list.slice(0, 4).map(org => ref('organization', org.id, org.name)), true)
       }
       if (name === 'read_collective_channel') {
-        if (!wallet) return memberAccess()
-        const result = await communities.agentMessages(input.collective, wallet, input.channel, input)
+        const scoped = discussion?.collective === input.collective && input.channel === 'discussion' && !input.organization
+        const signIn = detail => reply(detail, { error: detail }, [ref('discussion-access', input.collective, 'Sign in and read discussion')])
+        if (scoped && reading === 'public' && !discussion.once) {
+          const detail = 'Market reading is set to public. You can allow this agent to read this discussion for this request.'
+          return reply(detail, { error: detail }, [ref('discussion-access', input.collective, 'Read this discussion once')])
+        }
+        const member = scoped && discussion.proof ? (await walletProof(currentProof?.id))?.wallet : wallet
+        if (!member) return scoped ? signIn('Sign in with your member wallet to read this discussion.') : memberAccess()
+        const result = await communities.agentMessages(input.collective, member, input.channel, input)
         return reply('Read ' + result.posts.length + ' messages from ' + result.title + '.', result,
           [{ ...ref(input.channel, input.collective, 'Open ' + (input.channel === 'discussion' ? 'discussion' : 'partner desk')),
             organization: input.organization }], true)

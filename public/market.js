@@ -110,7 +110,12 @@ const agentDesk = createDeskUI({ api, node, button, iconButton, menu, field, act
   onBuyingDraft(agent) {
     if (guide.buyingAgent !== agent) { saveGuide({ buyingAgent: agent }); render() }
   },
-  worldContext: () => ({ area: currentView?.area.id, collective: activeWorldCollective()?.id }),
+  worldContext() {
+    const collective = activeWorldCollective()?.id
+    const channel = collective && communityWorkspace.state.pane === 'conversation' ? communityWorkspace.state.channel
+      : state.tab === 'forum' && state.forumPane === 'discussion' ? 'district' : undefined
+    return { area: currentView?.area.id, collective, channel }
+  },
   closeDialog: () => dialog.close() })
 const directory = { mode: 'suggested', query: '', draft: '', key: null, people: [], loading: false, error: null }
 let community = { key: null, items: [], loading: false }
@@ -1324,14 +1329,16 @@ function personalAgentAccess(id, options) {
   }
   async function readingAccess() {
     const { reading } = await api('/agents/' + id + '/desk', options)
+    const signedAgent = Boolean(linkedAccount?.verified)
     formDialog('Market reading', [
-      choice('Market browsing', 'reading', [['off', 'Paused'], ['public', 'Public market information'],
-        ...(linkedAccount?.verified ? [['wallet', 'Public information and my collective access']] : [])], reading?.scope ?? 'public'),
-      linkedAccount?.verified && field('Offer alert topics', 'topics', { maxlength: 396,
+      choice('Market browsing', 'reading', [['off', 'Paused'], ['public', 'Public information only'],
+        ...(signedAgent ? [['direct', 'Public information and discussions I ask about'], ['wallet', 'All my accessible collective discussions']] : [])],
+      signedAgent ? reading?.scope ?? 'direct' : reading?.scope === 'off' ? 'off' : 'public'),
+      signedAgent && field('Offer alert topics', 'topics', { maxlength: 396,
         placeholder: 'AI, compute', value: reading?.topics?.join(', ') }),
       field('Recall past Common Market chats', 'chatMemory', { type: 'checkbox', checked: reading?.chatMemory !== false }),
       reading?.wallet && node('small', {}, 'Membership wallet ' + short(reading.wallet)),
-      node('small', {}, 'Collectives can disable agent reading. Access to member discussions expires with your wallet sign-in. Set background permissions under Tasks.')
+      signedAgent && node('small', {}, 'Discussion access follows your wallet sign-in and the collective’s charter. Set background access under Tasks.')
     ], 'Save access', async data => {
       if (data.get('reading') === 'wallet' && !await signInToMarket()) return { keepOpen: true }
       const topics = data.get('reading') === 'wallet' ? data.get('topics')?.split(',').map(topic => topic.trim()).filter(Boolean) ?? [] : []

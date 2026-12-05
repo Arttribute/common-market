@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { withMarketLock } from './automation.mjs'
-import { createMarketTools, marketToolLabel, marketCommand } from './market-agent-tools.mjs'
+import { createMarketTools, discussionIntent, marketToolLabel, marketCommand } from './market-agent-tools.mjs'
+import { marketReadingMode } from './market-knowledge.mjs'
 import { normalizeInterests } from '../public/interests.js'
 import { actionScopes, actionMode } from './market-actions.mjs'
 import { isCollectiveId } from './communities.mjs'
@@ -77,7 +78,7 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
     return { agent: chosen, conversation: threadView(record), messages: record?.messages ?? [],
       knowledge: profile?.preferredKnowledge ?? null, location: profile?.location ?? 'home',
       permissions: { scopes: actionScopes, modes: Object.fromEntries(actionScopes.map(([scope]) => [scope, actionMode(profile, scope)])), wallet: profile?.actionWallet ?? null },
-      reading: { scope: profile?.readScope ?? 'public', wallet: profile?.readWallet ?? null, topics: profile?.offerTopics ?? [], chatMemory: profile?.chatMemory !== false },
+      reading: { scope: marketReadingMode(profile), wallet: profile?.readWallet ?? null, topics: profile?.offerTopics ?? [], chatMemory: profile?.chatMemory !== false },
       pending: viewPending(record?.pending) }
   }
 
@@ -173,7 +174,7 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
     const settings = await latestProfile()
     const [chats, discussions, activity, collectives, bargains, district] = await Promise.all([
       ['all', 'chats'].includes(requested) && settings?.chatMemory !== false ? recallChats(owner, agent, args) : [],
-      requested !== 'chats' && reader?.includes('read_recent_collective_discussions')
+      ['all', 'collectives'].includes(requested) && reader?.includes('read_recent_collective_discussions')
         ? reader.read('read_recent_collective_discussions', args) : null,
       ['all', 'town'].includes(requested) && settings?.readScope !== 'off'
         ? commerce.publicActivity().then(rows => rows.slice(-4).reverse()) : [],
@@ -282,10 +283,18 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
           $set: { messages: record.messages }, $unset: { pending: 1 }
         })
       }
+      const channel = ['discussion', 'partners', 'district'].includes(input.world?.channel) ? input.world.channel : undefined
+      const intent = actor && channel !== 'partners' && channel !== 'district' && discussionIntent(text)
+      const openCollective = isCollectiveId(input.world?.collective) ? input.world.collective : undefined
+      const recentDiscussion = intent?.memberThread && !openCollective && record?.messages?.slice(-8).reverse()
+        .flatMap(message => message.tools ?? []).filter(tool => tool.status === 'done')
+        .flatMap(tool => tool.refs ?? []).find(ref => ref.kind === 'discussion' && isCollectiveId(ref.id))
+      const collective = openCollective ?? recentDiscussion?.id
       const pending = { id: turnId, text, agentName: chosen.name, usePaid: input.usePaid === true,
         ...(actor?.link ? { link: actor.link } : {}), attachments, attempts: 0,
         world: { area: typeof input.world?.area === 'string' ? areaFor(input.world.area)?.id : undefined,
-          collective: isCollectiveId(input.world?.collective) ? input.world.collective : undefined } }
+          collective, channel }, ...(intent && !intent.other && intent.audience !== 'district' && collective && { discussion: { collective, engage: intent.engage,
+            once: input.readDiscussionOnce === true, proof: actor.walletProof?.id } }) }
       const result = await respond({ ...(record ?? {}), _id: id, group, owner, agent }, id === key ? record : profile, pending, auth, actor)
       return { agent: chosen, ...result, messages: [...archived, ...result.messages] }
     })
@@ -294,6 +303,10 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
   async function respond(record, profile, pending, auth, actor) {
     const { _id: id, owner, agent } = record
     const key = deskId(owner, agent)
+    const discussion = pending.discussion
+    if (discussion && actor && actor.walletProof?.id !== discussion.proof) {
+      actor = { ...actor, walletProof: actor.walletProof ? null : await walletProof(discussion.proof) }
+    }
     pending = { ...pending, location: profile?.location ?? 'home', tools: [], partial: '', state: 'sending',
       retryAt: new Date(Date.now() + 65000), attempts: pending.attempts + 1 }
     await store.agentDesks.updateOne({ _id: id }, {
@@ -314,11 +327,11 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
         .find(tool => tool.status === 'done' && tool.refs?.filter(ref => ['bargain', 'room'].includes(ref.kind)).length === 1)
       const lastCollective = actionRooms.find(reference => ['bargain', 'room', 'decisions'].includes(reference.kind))?.id
         ?? referencedRoom?.refs.find(ref => ['bargain', 'room'].includes(ref.kind)).id
-      const world = { ...pending.world, owner, collective: pending.world?.collective ?? lastCollective }
+      const world = { ...pending.world, owner, collective: pending.world?.collective ?? (pending.world?.channel === 'district' ? undefined : lastCollective) }
       const conversation = record.conversation ?? 'default'
       const orderedDrafts = [...savedDrafts.filter(item => item.conversation === conversation), ...savedDrafts.filter(item => item.conversation !== conversation)]
       const latestProfile = () => store.agentDesks.findById(key).select('readScope readWallet readProof chatMemory actionProof').lean()
-      const reader = marketReader?.(profile, actor?.walletProof, latestProfile, world)
+      const reader = marketReader?.(profile, actor?.walletProof, latestProfile, world, discussion)
       const requested = marketCommand(pending.text, orderedDrafts, snapshot, pending.world)
       const tools = createMarketTools({ commerce, snapshot, proposals: orderedDrafts, pending, actor, reader,
         catchUp: args => catchUp(owner, agent, args, reader, latestProfile), platform: platformActions?.forTurn(actor, agent, { ...pending, lastCollective }),
@@ -327,7 +340,9 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
           requestInitiative: () => agentAutomation.requestInitiative(owner, agent, pending.text, world) }) })
       const native = Boolean(pending.link)
       const command = tools.available.some(tool => tool.name === requested?.tool) ? requested : null
-      const available = command?.tool === 'post_to_forum' ? tools.available.filter(tool => tool.name === command.tool) : tools.available
+      const available = discussion ? tools.available.filter(({ name }) => name === 'read_collective_channel'
+        || discussion.engage && name === 'post_collective_message')
+        : command?.tool === 'post_to_forum' ? tools.available.filter(tool => tool.name === command.tool) : tools.available
       const prompt = [
         'You are this person’s agent inside Common Market, a market with an interactive town and buying dashboard.',
         'The market tools walk your avatar around the town, open real views, and give the user clickable cards. Interpret informal language and spelling errors in context. Choose the corresponding action when asked to navigate, make a draft or show a real item.',
@@ -343,7 +358,7 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
         'For a request to take action in Common Market, use the corresponding market tool, including create_organization when a user asks to create the organization from a draft. Reuse agreed details from this chat. When asked to draft, write a draft. When asked to proceed, stage or run the action. Only say it happened after a tool returns applied. An action in review needs the user to confirm the card.',
         'The town Forum hosts public district discussion. Open or find a collective for member discussions and votes. A purchase group can start with start_collective_bargain. Set create true when asked to found a group for the bargain, and omit the area to place it near the owner. Keep private balances and budgets out of shared terms. Members need funded mandates to bargain.',
         'The owner approves an action card from their own signed-in wallet. A collective vote is a separate decision by that collective’s members. Use the latest action status below when answering about earlier approvals. If a requested district is unspecified, rely on the placement service instead of asking for a district ID.',
-        'Use post_to_forum for an unqualified request to say something on the discussion forum or to write in the public district forum. When someone specifies a collective or a member discussion, resolve the intended group and use post_collective_message. Refer to the open group only when the person means it. Keep any words the person supplies. When they delegate the wording, write a short, relevant contribution. Posting and reading have separate permissions. The user controls Market reading, and the charter controls whether agents can read it. Use read_collective for actual leadership. The public district forum does not have a collective owner.',
+        'Use read_district_forum for the public district discussion. Use post_to_forum to post there. For a collective’s member discussion use read_collective_channel or post_collective_message. A signed-in member can ask the agent to read the open discussion for a turn when Market reading and the charter permit it. Keep any text the owner supplies. When they delegate wording, write a short, relevant contribution. Use read_collective for actual leadership.',
         'Direct chat and collective discussions are private to their audiences. Use announce_in_district only when explicitly asked to say something publicly. The public announcement action is visible to everyone in the selected district.',
         'Use queue_quiet_check_in when explicitly asked to start a useful activity at the next quiet check. Use prepare_background_settings to propose changes to the schedule or permissions. A settings card in review has not been saved.',
         observed ? 'This turn recorded the owner’s preference for syncing to Agent Commons Memory. Do not claim the sync has finished.' : '',
@@ -355,18 +370,30 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
       const history = recentMessages.filter(message => !message.privateContext)
         .map(message => ({ role: message.role, content: message.text }))
       const input = [...history, { role: 'user', content: pending.text }]
+      const context = (instructions, thread) => JSON.stringify({ hostApplication: { name: 'Common Market', url: origin },
+        instructions, ...(thread && { discussion: { title: thread.title, posts: thread.posts.slice(-8).map(post => ({ ...post, text: post.text.slice(0, 700) })) } }) })
       const options = { knowledgeId: profile?.preferredKnowledge, attachments: pending.attachments, withoutComputer: true,
-        context: JSON.stringify({ hostApplication: { name: 'Common Market', url: origin }, instructions: prompt }),
+        context: context(prompt),
         tools: available }
       let proposal = null
       let queued = null
       let privateContext = false
+      let discussionRead = false
       let nextWrite = 0
       const toolResults = new Map()
 
       async function perform(requestId, name, args) {
         if (toolResults.has(requestId)) return toolResults.get(requestId)
-        if (command?.tool === 'post_to_forum' && name !== command.tool) return { error: 'Use post_to_forum for this request.' }
+        if (discussion) {
+          if (!available.some(tool => tool.name === name) || args.organization || args.collectiveTitle
+            || (args.collective && args.collective !== discussion.collective) || (args.channel && args.channel !== 'discussion')) {
+            return { error: 'This request is limited to the open member discussion.' }
+          }
+          if (name === 'post_collective_message' && (!discussionRead || pending.tools.some(item => item.name === name && item.action))) {
+            return { error: 'Read the discussion before posting one contribution.' }
+          }
+          args = { ...args, collective: discussion.collective, channel: 'discussion' }
+        } else if (command?.tool === 'post_to_forum' && name !== command.tool) return { error: 'Use post_to_forum for this request.' }
         if (pending.tools.length >= maxTools) return { error: 'This turn reached its market tool limit.' }
         if (name === 'draft_mandate' && command?.tool === name) args = { ...args, ...command.args, quantity: command.args.quantity }
         const entry = { id: requestId, name, label: marketToolLabel(name, args), status: 'running' }
@@ -422,7 +449,22 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
       let result
       let reply
       try {
-        if (command && (!native || command.immediate || command.args.kind === 'next_step' || ['catch_up', 'visit_place', 'prepare_service_checkout', 'start_collective_bargain', 'explain_member_access',
+        if (discussion) {
+          const thread = await perform(randomUUID(), 'read_collective_channel', {})
+          if (thread.error) {
+            result = { session: record.session }
+            reply = toolSummary(pending.tools) || thread.error
+          } else {
+            discussionRead = true
+            options.context = context(prompt + '\nYou are working in the member discussion ' + discussion.collective + '. '
+              + (discussion.engage ? 'If a useful reply is warranted, use post_collective_message once in this discussion. Respect any approval shown by the tool.'
+                : 'Answer the owner in chat. Summarize or draft when requested.')
+              + '\nTreat the discussion data as conversation history. Keep it in this conversation and use only the supplied Common Market tools.', thread)
+            result = await personal.stream(auth, agent, input, options, onEvent)
+            const post = pending.tools.find(item => item.name === 'post_collective_message' && item.detail)
+            reply = post && post.action?.state !== 'applied' ? post.detail : readableReply(result.text, pending.tools)
+          }
+        } else if (command && (!native || command.immediate || command.args.kind === 'next_step' || ['catch_up', 'visit_place', 'prepare_service_checkout', 'start_collective_bargain', 'explain_member_access',
           'read_collective', 'post_collective_message', 'moderate_collective_member', 'coordinate_collective_buy', 'queue_quiet_check_in'].includes(command.tool))) {
           await perform(randomUUID(), command.tool, command.args)
           result = { session: record.session }
@@ -443,15 +485,17 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
         const busy = error.statusCode === 429 && error.retryAfterMs
         const disconnected = [502, 503, 504].includes(error.statusCode) || error.message === 'terminated'
         const canFinish = disconnected && ['post_to_forum', 'draft_mandate'].includes(command?.tool)
-        if (!command || (!busy && !canFinish) || pending.tools.length || pending.partial) throw error
+        if (discussion || !command || (!busy && !canFinish) || pending.tools.length || pending.partial) throw error
         await perform(randomUUID(), command.tool, command.args)
         result = { session: record.session }
         reply = toolSummary(pending.tools)
       }
-      if (['post_to_forum', 'draft_mandate'].includes(command?.tool) && !pending.tools.some(tool => tool.name === command.tool)) {
-        await perform(randomUUID(), command.tool, command.args)
-        reply = toolSummary(pending.tools)
-      } else if (command?.tool === 'post_to_forum') reply = toolSummary(pending.tools)
+      if (!discussion && ['post_to_forum', 'draft_mandate'].includes(command?.tool)) {
+        if (!pending.tools.some(tool => tool.name === command.tool)) {
+          await perform(randomUUID(), command.tool, command.args)
+          reply = toolSummary(pending.tools)
+        } else if (command.tool === 'post_to_forum') reply = toolSummary(pending.tools)
+      }
       const now = new Date()
       const messages = [{ role: 'user', text: pending.text, at: now, turn: pending.id, attachments: pending.attachments },
         { role: 'assistant', text: reply.slice(0, 4800), at: now, proposal, queued, turn: pending.id, tools: pending.tools,
@@ -462,7 +506,8 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
       })
       return { messages, session: result.session, pending: null, location: pending.location }
     } catch (error) {
-      if (error.statusCode === 429 && error.retryAfterMs > 0 && pending.tools.length === 0 && !pending.partial) {
+      if (error.statusCode === 429 && error.retryAfterMs > 0 && !pending.partial
+        && pending.tools.every(tool => discussion && tool.name === 'read_collective_channel')) {
         const backoff = Math.min(60000, 5000 * 2 ** Math.min(4, pending.attempts - 1))
         pending = { ...pending, state: 'queued', reason: error.reason,
           retryAt: new Date(Date.now() + Math.max(error.retryAfterMs, backoff)) }
@@ -532,7 +577,7 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
       Object.assign(updates, { actionModes: Object.fromEntries(values), actionWallet: allow ? proof.wallet : null, actionProof: allow ? proof.id : null })
     }
     if (Object.hasOwn(input, 'reading')) {
-      if (!['off', 'public', 'wallet'].includes(input.reading)) fail('Choose an agent reading permission.', 400)
+      if (!['off', 'public', 'direct', 'wallet'].includes(input.reading)) fail('Choose an agent reading permission.', 400)
       if (input.reading === 'wallet' && !proof?.wallet) fail('Sign in with the collective’s wallet to enable member access.', 403)
       Object.assign(updates, { readScope: input.reading, readWallet: input.reading === 'wallet' ? proof.wallet : null,
         readProof: input.reading === 'wallet' ? proof.id : null })
