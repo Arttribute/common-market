@@ -713,6 +713,9 @@ export async function createApp(env, { artifact, commerceOptions = {} } = {}) {
     const entry = await entryFor(request)
     const { action, input, wallet, round } = request.body || {}
     if (typeof action !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) fail('An action and its inputs are required.', 400)
+    if (action === 'commit' && !await markets.binding(entry).supportsFunding()) {
+      fail('Choose a current Hedera escrow to fund this mandate.', 409)
+    }
     const prepared = await prepareAction({
       client: connection.client, abi: connection.artifact.abi, market: entry.address,
       wallet: address(wallet), action, input, round: round ? roundId(round) : 0n

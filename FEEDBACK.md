@@ -14,6 +14,7 @@ Notes from building Common Market with Hedera, Uniswap, Bloxchain and ENS. Publi
 
 - An EVM address only becomes a Hedera account once it receives HBAR. Our scripts first had to check the mirror node and explain this to whoever runs them. A short note in the EVM quick-starts would help.
 - Funding a new test account took longer than wiring the existing escrow. A worked example showing how much test HBAR a full deployment and its first few HCS writes usually need would make the faucet step easier to plan.
+- The Solidity payable value is in tinybars while wallet RPCs use 18 decimals. An end-to-end payable contract example that asserts the amount received would make it easier to catch this before moving from a local EVM to Hedera.
 
 ## ENS
 
@@ -43,7 +44,7 @@ Notes from building Common Market with Hedera, Uniswap, Bloxchain and ENS. Publi
 - The v3 addresses and function references are clear. Getting from a QuoterV2 return value to a user-controlled native ETH funding transaction involved assembling the expiry wrapper, minimum output, recipient and ETH refund from several references. A Base Sepolia example that covers that entire path would save time.
 - A funding example could show how to check the recipient’s ERC-20 receipt on Base Sepolia and handle an empty fee tier without hiding good quotes from other pools.
 
-[Funding source](apps/common-market-api/src/uniswap-funding.mjs) · [Funding UI](apps/common-market-app/public/funding.js)
+[Funding source](apps/common-market-api/src/uniswap-funding.mjs#L25-L63) · [Funding UI](apps/common-market-app/public/funding.js#L124) · [Confirmed testnet swap](https://sepolia.basescan.org/tx/0xe9db83e194b6ba04cc4b00e40360966082dd39146d5b8405317aa015f8ea651e)
 
 ## Bloxchain
 

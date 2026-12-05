@@ -3170,7 +3170,9 @@ function roundPane(market) {
       button('Release escrow', () => transact('expire', {}, { from: 'vault', to: 'home' }), { variant: 'primary', size: 'sm' }), { icon: 'clock-alert' }))
   }
   if (round.phase === 1 && !closed(round)) {
-    if (account?.admitted && !positive(mandate?.deposit)) {
+    if (market.supportsFunding === false) {
+      items.push(callout('Original escrow contract', 'Choose a current Hedera escrow to fund a mandate.', null, { icon: 'shield' }))
+    } else if (account?.admitted && !positive(mandate?.deposit)) {
       items.push(card('Join this round', 'Fund a commitment within the price and quantity limits you choose.',
         button('Review charter and join', join, { variant: 'primary', block: true })))
     } else if (!state.wallet) {

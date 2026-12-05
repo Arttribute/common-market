@@ -1,5 +1,7 @@
 import { decodeEventLog, getAddress, isAddress, isAddressEqual, zeroAddress } from 'viem'
-import { useMarket } from './chain.mjs'
+import { rpcAmount, useMarket } from './chain.mjs'
+
+const eventAmounts = new Set(['deposit', 'refund', 'gross', 'fee', 'paid', 'amount'])
 
 export function validAddress(value) {
   return typeof value === 'string' && isAddress(value)
@@ -12,7 +14,9 @@ export function createMarkets({ store, connection, group }) {
 
   function eventFromLog(log, timestamp) {
     const decoded = log.eventName ? log : decodeEventLog({ abi: events, data: log.data, topics: log.topics, strict: true })
-    return { name: decoded.eventName, data: decoded.args, index: log.logIndex,
+    const data = Object.fromEntries(Object.entries(decoded.args).map(([name, value]) =>
+      [name, eventAmounts.has(name) ? rpcAmount(value, connection.chain.id) : value]))
+    return { name: decoded.eventName, data, index: log.logIndex,
       block: log.blockNumber, hash: log.transactionHash, timestamp }
   }
 
@@ -35,9 +39,9 @@ export function createMarkets({ store, connection, group }) {
 
   async function describe(entry, wallet) {
     const market = binding(entry)
-    const [roundId, registrar, coordinator, treasurer, bargainingAccount] = await Promise.all([
+    const [roundId, registrar, coordinator, treasurer, bargainingAccount, supportsFunding] = await Promise.all([
       market.read('latestRound'), market.read('registrar'), market.read('coordinator'),
-      market.read('treasurer'), market.read('bargainingAccount')
+      market.read('treasurer'), market.read('bargainingAccount'), market.supportsFunding()
     ])
     const round = roundId ? await market.snapshot(roundId) : null
     let account = null
@@ -49,7 +53,7 @@ export function createMarkets({ store, connection, group }) {
         round?.previousSettlement ? market.read('getMandate', [round.previousSettlement, wallet]) : null
       ])
       account = {
-        wallet, admitted: credential[1], supplier, withdrawable,
+        wallet, admitted: credential[1], supplier, withdrawable: rpcAmount(withdrawable, connection.chain.id),
         mandate: round?.members.find(member => isAddressEqual(member.owner, wallet)) ?? null,
         canVote: Boolean(previous?.allocatedPacks),
         lastAllocation: round?.phase === 3
@@ -59,7 +63,7 @@ export function createMarkets({ store, connection, group }) {
     }
     return {
       address: entry.address, title: entry.title, pack: entry.pack,
-      registrar, coordinator, treasurer, bargainingAccount,
+      registrar, coordinator, treasurer, bargainingAccount, supportsFunding,
       feeBps: round?.feeBps ?? await market.read('feeBps'),
       brokerageBalance: round?.brokerageBalance ?? 0n,
       round,

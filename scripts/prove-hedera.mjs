@@ -17,6 +17,7 @@ const delegate = privateKeyToAccount(required('MARKET_DELEGATE_KEY'))
 const feeWallet = privateKeyToAccount(required('MARKET_BARGAINER_KEY')).address
 const operator = required('MARKET_OPERATOR_TOKEN')
 const site = new URL(env.MARKET_PROOF_API || 'https://common-market.vercel.app')
+if (site.protocol !== 'https:' || site.username || site.password) throw new Error('Use an HTTPS market API origin.')
 const chainId = 296
 const connection = await connectChain({ rpcUrl: env.MARKET_RPC_URL || 'https://testnet.hashio.io/api', chainId })
 const { client, chain, artifact, transport } = connection
@@ -60,19 +61,25 @@ assert.ok(isAddressEqual(world.agentsCanSign.treasurer, treasurer.address))
 assert.ok(isAddressEqual(world.agentsCanSign.personal, delegate.address))
 assert.ok(isAddressEqual(world.agentsCanSign.supplier, supplier.address))
 
+const roles = ['PROOF_BUYER_A_KEY', 'PROOF_BUYER_B_KEY', 'PROOF_ALTERNATIVE_KEY']
+if (!existsSync(keysPath)) writeFileSync(keysPath, roles.map(role => role + '=' + generatePrivateKey()).join('\n') + '\n', { mode: 0o600, flag: 'wx' })
+const proofKeys = parseEnv(readFileSync(keysPath, 'utf8'))
+const [first, second, alternative] = roles.map(role => privateKeyToAccount(proofKeys[role]))
+
 if (!trace.transactions.deploy) {
-  const gas = await client.estimateGas({ account: owner.address, data: encodeDeployData(deployment) })
-  const requiredBalance = gas * await client.getGasPrice() + parseEther('3')
+  const [gas, ...balances] = await Promise.all([
+    client.estimateGas({ account: owner.address, data: encodeDeployData(deployment) }),
+    ...[first, second, alternative].map(account => client.getBalance({ address: account.address }))
+  ])
+  // A new Hedera alias incurs an account-creation fee on its first transfer.
+  const newAccounts = balances.filter(balance => balance === 0n).length
+  const requiredBalance = gas * await client.getGasPrice() + parseEther('3') + BigInt(newAccounts) * parseEther('1.2')
   const balance = await client.getBalance({ address: owner.address })
   if (balance < requiredBalance) {
     throw new Error('Fund ' + owner.address + ' with Hedera test HBAR. This run needs about ' + formatEther(requiredBalance) + ' HBAR in that wallet.')
   }
 }
 
-const roles = ['PROOF_BUYER_A_KEY', 'PROOF_BUYER_B_KEY', 'PROOF_ALTERNATIVE_KEY']
-if (!existsSync(keysPath)) writeFileSync(keysPath, roles.map(role => role + '=' + generatePrivateKey()).join('\n') + '\n', { mode: 0o600, flag: 'wx' })
-const proofKeys = parseEnv(readFileSync(keysPath, 'utf8'))
-const [first, second, alternative] = roles.map(role => privateKeyToAccount(proofKeys[role]))
 const deployed = await transaction('deploy', () => wallet(owner).deployContract(deployment))
 const contract = deployed.contractAddress
 assert.ok(contract)
@@ -82,20 +89,21 @@ trace.topic = world.auditTopic
 save()
 const base = 'markets/' + contract
 const escrow = useMarket(connection, contract)
+assert.equal(await escrow.read('PRICE_TICK'), 1_000_000n, 'Use the escrow version with Hedera tinybar settlement.')
 await api('markets', { address: contract, deployedBlock: deployed.blockNumber.toString(), title: 'Hedera agent escrow demo', pack: 'Inference request' })
 const write = (label, account, functionName, args, value) => transaction(label,
   () => wallet(account).writeContract({ abi, address: contract, functionName, args, value }))
 const fund = async (label, account, minimum) => {
   const missing = parseEther(minimum) - await client.getBalance({ address: account.address })
-  if (missing > 0n) await transaction(label, () => wallet(owner).sendTransaction({ to: account.address, value: missing }))
+  if (missing > 0n) await transaction('fund ' + label + ' to ' + minimum, () => wallet(owner).sendTransaction({ to: account.address, value: missing }))
 }
 
-await fund('fund buyer A', first, '0.48')
-await fund('fund buyer B', second, '0.48')
-await fund('fund alternative supplier', alternative, '0.25')
-await fund('fund treasurer', treasurer, '0.50')
-await fund('fund delegate', delegate, '0.55')
-await fund('fund supplier', supplier, '0.26')
+await fund('buyer A', first, '1')
+await fund('buyer B', second, '1')
+await fund('alternative supplier', alternative, '0.55')
+await fund('treasurer', treasurer, '0.65')
+await fund('delegate', delegate, '0.8')
+await fund('supplier', supplier, '0.6')
 await write('open round', owner, 'openRound', [(await client.getBlock()).timestamp + 7200n, 2])
 for (const [index, buyer] of [first, second].entries()) {
   const label = index === 0 ? 'A' : 'B'
@@ -105,7 +113,7 @@ for (const [index, buyer] of [first, second].entries()) {
 await write('enable managed supplier', owner, 'setSupplier', [supplier.address, true])
 await write('enable alternative supplier', owner, 'setSupplier', [alternative.address, true])
 await write('start bidding', owner, 'beginBidding', [1n])
-await write('alternative quote', alternative, 'submitQuote', [1n, keccak256(toHex('hed-era-comparison-price')), 9, 4, 4, 110, true])
+await write('alternative quote', alternative, 'submitQuote', [1n, keccak256(toHex('hedera-comparison-price')), 9, 4, 4, 110, true])
 
 async function decision(name, action, input) {
   if (!decisions[name]) {

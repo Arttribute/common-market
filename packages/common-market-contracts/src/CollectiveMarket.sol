@@ -3,7 +3,7 @@ pragma solidity 0.8.28;
 
 /// @notice One collective buying a fixed inference pack, with independently funded renewal rounds.
 contract CollectiveMarket {
-    uint256 public constant PRICE_TICK = 0.01 ether;
+    uint256 public immutable PRICE_TICK;
     uint256 public constant MAX_MEMBERS = 32;
     uint256 public constant MAX_QUOTES = 16;
 
@@ -135,6 +135,8 @@ contract CollectiveMarket {
         treasurer = treasurer_;
         bargainingAccount = bargainingAccount_;
         feeBps = feeBps_;
+        // Hedera's EVM exposes payable HBAR in tinybars, even though JSON-RPC uses 18 decimals.
+        PRICE_TICK = block.chainid >= 295 && block.chainid <= 297 ? 1_000_000 : 0.01 ether;
     }
 
     function admit(address owner, bytes32 personId) external {
@@ -393,7 +395,7 @@ contract CollectiveMarket {
         return quoteIds[roundId];
     }
 
-    function cost(uint256 packs, uint32 price) internal pure returns (uint256) {
+    function cost(uint256 packs, uint32 price) internal view returns (uint256) {
         return packs * price * PRICE_TICK;
     }
 
