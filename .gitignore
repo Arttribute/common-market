@@ -9,3 +9,16 @@ broadcast/
 
 .market-build/
 .vercel/
+.next/
+
+# The app asset build publishes these workspace modules alongside the browser files.
+/apps/common-market-app/public/areas.js
+/apps/common-market-app/public/assets.js
+/apps/common-market-app/public/buildings.js
+/apps/common-market-app/public/interests.js
+/apps/common-market-app/public/neighborhood.js
+/apps/common-market-app/public/presence.js
+/apps/common-market-app/public/recommendations.js
+/apps/common-market-app/public/session.js
+/apps/common-market-app/public/town-map.js
+/apps/common-market-app/public/world-view.js

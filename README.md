@@ -38,6 +38,14 @@ The town gives new visitors a residential preview based on their relationships, 
 - Collective owners can deploy a new escrow with their wallet and appoint a separate treasurer. Members join purchasing rounds under their existing on-chain purchasing permissions. Private charters, memberships and conversations use authenticated reads. Hedera escrow transactions are public. Previously admitted buyers can prepare withdrawal and revocation transactions after losing access to the space.
 - **Connect my agent** uses the Commons Identity authorization flow. After consent, select an existing agent from your workspace. Common Market keeps OAuth credentials in an encrypted server session. Private rounds support in-app agent briefings. Recurring check-ins use public escrow data.
 
+## Workspace
+
+- `apps/common-market-app` is the Next.js frontend and town renderer.
+- `apps/common-market-api` is the Fastify API, agent tools and background worker.
+- `packages/common-market-core` holds the town layout, placement, recommendations and wallet session helpers shared by the app and API.
+- `packages/common-market-contracts` holds the Solidity contracts and Foundry tests.
+- `infra/aws` contains the Lambda entry point. The root `scripts` directory contains deployment and development commands.
+
 ## Development
 
 Use Node 22, pnpm 9.15.3 and Foundry.
@@ -49,15 +57,17 @@ pnpm smoke
 pnpm local
 ```
 
-`pnpm local` starts an isolated Anvil chain and MongoDB instance with a fresh empty collective. It writes test wallet details to the ignored `.env.local-wallets` file. The first account is the registrar and coordinator. The second is the treasurer. Set `LOCAL_MONGODB_URI` to use a running local MongoDB instead.
+`pnpm local` starts the Next.js app at `http://127.0.0.1:4173` and forwards API requests to a local Fastify process. It starts an isolated Anvil chain and MongoDB instance with a fresh empty collective. It writes test wallet details to the ignored `.env.local-wallets` file. The first account is the registrar and coordinator. The second is the treasurer. Set `LOCAL_MONGODB_URI` to use a running local MongoDB instance.
 
-The page needs no bundler. `pnpm build:ui` compiles `styles/market.css` with Tailwind into `public/market.css` and writes the Lucide icons the page uses to `public/icons.js`. Run it after changing styles or icon names. `pnpm deploy:web` runs it first. Fonts are served from `public/fonts` because the content policy allows no outside sources.
+Run `pnpm dev:api` and `pnpm dev:app` to start the services separately. The API defaults to port `4174` and Next.js defaults to port `3000`. Set `MARKET_API_ORIGIN` for the app when using a different API origin. `pnpm build` builds the web export and packages the Lambda.
+
+`pnpm build:ui` compiles the frontend styles and icons and prepares the shared browser modules. The Next.js dev and build commands run this step automatically.
 
 `pnpm smoke` creates its own test chain and database. With an Agent Commons runtime configuration in `.env.market-runtime`, it exercises live supplier, treasurer, bargaining, personal and inference agents. It checks duplicate admission, signed escrow and bids, settlement, and inference redemption replay. The contract tests cover strike quorum, a suspended payment, delegate revocation and refunds.
 
 ### Runtime
 
-- Vercel serves the static town and forwards `/api/*` to AWS. Market changes come from the API.
+- Vercel serves the Next.js static export and forwards `/api/*` to AWS on the same origin. Market changes come from the API.
 - A 256 MB AWS Lambda in `eu-west-1` serves Fastify. It uses Mongoose with MongoDB Atlas for the collective registry, agent sessions and inference-use receipts.
 - The Agent Commons API runs the agents for chat, authorized background tasks and negotiation. Approval and quote signers have distinct wallet addresses. Owner wallets sign commitments, strike votes and redemption requests.
 - AppSync Events sends live change notifications for each collective and neighborhood. Browsers fetch the authoritative market state, receipts and agent sessions. A shared revision check picks up transactions submitted directly to Hedera after the mirror indexes them. Background tabs disconnect and refresh on return.
@@ -75,7 +85,7 @@ pnpm deploy:aws
 pnpm deploy:web
 ```
 
-The AWS script bundles locally and checks the current code digest and settings before applying changes. It targets `common-market-guided-api`. Set `AWS_MARKET_WORKER=off` when preparing a new API before moving the existing minute-by-minute EventBridge schedule. The Vercel script uploads the static files and rewrite configuration. Set `VERCEL_MARKET_PROMOTE=off` to prepare a deployment for later promotion. Lambda runs on demand and retains seven days of logs.
+The AWS script bundles locally and checks the current code digest and settings before applying changes. It targets `common-market-guided-api`. Set `AWS_MARKET_WORKER=off` when preparing a new API before moving the existing minute-by-minute EventBridge schedule. Lambda runs on demand and retains seven days of logs. `pnpm deploy:web` builds the Next.js static export and deploys it to Vercel with the API rewrite and content security policy. Set `VERCEL_MARKET_PROMOTE=off` to prepare a deployment for later promotion.
 
 Run `pnpm deploy:events` to provision the Event API or renew the subscription key when it nears expiry. It grants the existing Lambda role publish access to the town namespace and writes `.market-build/live.env` for both deploy scripts. The browser key permits subscriptions to public change notifications.
 

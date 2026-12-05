@@ -1,7 +1,7 @@
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts'
 import { createWalletClient, formatEther, isAddress, parseEther } from 'viem'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { connectChain } from '../src/chain.mjs'
+import { connectChain } from '../apps/common-market-api/src/chain.mjs'
 
 const rpcUrl = process.env.MARKET_RPC_URL || 'https://testnet.hashio.io/api'
 const chainId = Number(process.env.MARKET_CHAIN_ID || 296)

@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs'
 import { createPublicClient, createWalletClient, http } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 
-export const artifactOf = name => JSON.parse(readFileSync(new URL(`../out/${name}.sol/${name}.json`, import.meta.url), 'utf8'))
+export const artifactOf = name => JSON.parse(readFileSync(
+  new URL(import.meta.resolve(`@common-market/contracts/artifacts/${name}.sol/${name}.json`)), 'utf8'))
 
 export function connect({ chain, rpcUrl, key }) {
   const transport = http(rpcUrl, { timeout: 30000 })

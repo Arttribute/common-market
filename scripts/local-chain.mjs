@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { setTimeout as delay } from 'node:timers/promises'
 import { english, generateMnemonic, mnemonicToAccount } from 'viem/accounts'
 import { createWalletClient } from 'viem'
-import { connectChain } from '../src/chain.mjs'
+import { connectChain } from '../apps/common-market-api/src/chain.mjs'
 
 export async function startLocalChain() {
   const reservation = createServer().listen(0, '127.0.0.1')

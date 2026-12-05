@@ -1,0 +1,22 @@
+{
+  "name": "common-market-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm build:assets && next dev",
+    "build": "pnpm build:assets && next build",
+    "build:assets": "node scripts/build-assets.mjs",
+    "test": "pnpm build:assets && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@common-market/core": "workspace:*",
+    "next": "16.2.12",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "lucide": "1.87.0",
+    "tailwindcss": "4.3.5"
+  }
+}
