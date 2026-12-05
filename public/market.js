@@ -82,6 +82,10 @@ let districtForum = { area: null, posts: [] }
 let districtForumRequest
 let districtBuying = { key: null, buys: [] }
 let districtBuyingRequest
+let bargainFeed = { key: null, sessions: [] }
+let bargainFeedRequest
+let selectedBargain = /^[a-f0-9]{32}$/.test(arrival.searchParams.get('session') ?? '') ? arrival.searchParams.get('session') : null
+let replayLine
 let purchaseView = { data: null, drafts: [], loading: false, error: null }
 let purchaseFocus
 let organizationsState = { mine: [], public: [] }
@@ -138,10 +142,11 @@ try {
   if (saved && /^0x[0-9a-f]{40}$/i.test(saved.wallet)) externalAgent = saved
 } catch { /* An external agent can be configured later. */ }
 const commonsSite = 'https://www.agentcommons.io'
-const guide = { hidden: false, buyingAgent: null, backgroundAgent: null, skipped: [] }
+const guide = { hidden: false, practised: false, buyingAgent: null, backgroundAgent: null, skipped: [] }
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-guide') || '{}')
   guide.hidden = saved.hidden === true
+  guide.practised = saved.practised === true
   for (const key of ['buyingAgent', 'backgroundAgent']) if (typeof saved[key] === 'string') guide[key] = saved[key]
   if (Array.isArray(saved.skipped)) guide.skipped = saved.skipped.filter(value => typeof value === 'string')
 } catch { /* A new visitor can start without storage. */ }
@@ -250,7 +255,7 @@ function empty(message) {
 }
 
 async function api(path, { body, token, signal } = {}) {
-  const response = await fetch('/api' + path, {
+  const request = {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
       ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -258,10 +263,18 @@ async function api(path, { body, token, signal } = {}) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal
-  })
-  const result = await response.json().catch(() => ({}))
-  if (!response.ok) throw Object.assign(new Error(result.error || 'The market is temporarily unavailable.'), { status: response.status })
-  return result
+  }
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch('/api' + path, request)
+    const result = await response.json().catch(() => ({}))
+    if (response.ok) return result
+    // An edge throttle rejects the request before the market can process it.
+    if (response.status === 429 && !result?.error && attempt < 2 && !signal?.aborted) {
+      await sleep(500 * 2 ** attempt + Math.random() * 250)
+      continue
+    }
+    throw Object.assign(new Error(result?.error || 'The market is temporarily unavailable.'), { status: response.status })
+  }
 }
 
 function notify(message, error = false, { action, tone } = {}) {
@@ -293,9 +306,12 @@ function rememberView() {
   url.searchParams.set('tab', state.tab)
   if (state.selected) url.searchParams.set('collective', state.selected)
   if (state.district && areaFor(state.district)) url.searchParams.set('area', state.district)
+  else if (state.tab === 'forum' && selectedBargain && currentView?.area.id) url.searchParams.set('area', currentView.area.id)
   else url.searchParams.delete('area')
   if (state.tab === 'market' && state.marketMode !== 'suppliers') url.searchParams.set('market', state.marketMode)
   else url.searchParams.delete('market')
+  if (state.tab === 'forum' && selectedBargain) url.searchParams.set('session', selectedBargain)
+  else url.searchParams.delete('session')
   if (state.escrow) url.searchParams.set('mode', 'escrow')
   else if (state.tab === 'collectives') url.searchParams.set('mode', 'communities')
   else url.searchParams.delete('mode')
@@ -318,6 +334,8 @@ function configureLive() {
 }
 
 async function selectTab(tab) {
+  if (tab !== 'forum') stopBargainReplay()
+  setWorkspaceVisible(true)
   state.tab = tab
   rememberView()
   panel.scrollTop = 0
@@ -326,7 +344,7 @@ async function selectTab(tab) {
   if (tab === 'collectives' && !state.escrow) await communityWorkspace.load()
   if (tab === 'discover') await loadPeople(true)
   if (['home', 'forum'].includes(tab)) void loadDistrictBuying()
-  if (tab === 'forum') await Promise.all([loadDistrictForum(), state.market && loadHistory()])
+  if (tab === 'forum') await Promise.all([loadBargainSessions(), loadDistrictForum(), state.market && loadHistory()])
   if (tab === 'market' && state.marketMode === 'purchases') await loadPurchases()
   if (tab === 'market' && state.marketMode === 'organizations') await Promise.all([communityWorkspace.loadDirectory(), loadOrganizations()])
 }
@@ -345,6 +363,14 @@ async function selectMarket(address) {
 
 function deskLayout(mode) {
   $('.workspace').dataset.view = mode
+  world.insets()
+}
+
+function setWorkspaceVisible(visible) {
+  const workspace = $('.workspace')
+  if (workspace.classList.contains('map-only') === !visible) return
+  workspace.classList.toggle('map-only', !visible)
+  $('#workspace-toggle').hidden = visible
   world.insets()
 }
 
@@ -544,7 +570,6 @@ async function openPlace(place) {
   })
 }
 
-const agentStops = { home: 'home', market: 'market', forum: 'forum', vault: 'vault', inference: 'inference', compute: 'compute' }
 const joinLabels = { open: 'Open to join', approval: 'Approval required', invite: 'Invite only' }
 
 function placeInfo(place) {
@@ -559,9 +584,8 @@ function placeInfo(place) {
       facts: round ? [['Collective', state.market.title], ['In escrow', coins(round.escrowed)], ['Funded wallets', count(round.fundedMembers)]] : [] }
   }
   if (place.key === 'forum') {
-    return { icon: 'messages-square', kicker: 'Agent activity', action: 'Open forum',
-      text: 'Agent sessions and signed actions from the selected collective.',
-      facts: state.history ? [['Agent sessions', count(state.history.recordings?.length)], ['Chain events', count(state.history.logs?.length)]] : [] }
+    return { icon: 'messages-square', kicker: 'Bargaining sessions', action: 'Open sessions',
+      text: 'Watch the agents work or replay the offers, decisions and payments from an earlier buy.' }
   }
   if (place.key === 'market') {
     const lowest = round?.offers.length ? cost(Math.min(...round.offers.map(offer => Number(offer.price)))) : null
@@ -598,7 +622,6 @@ function placeInfo(place) {
 
 function describePlace(place, close) {
   const info = placeInfo(place)
-  const stop = agentStops[place.key] ?? (place.service || null)
   return node('div', {},
     node('header', {}, Tile({ icon: info.icon, label: place.label, color: place.color ?? tileColor(place.key), size: 36 }),
       node('div', {}, node('h3', {}, place.label), info.kicker && node('small', {}, info.kicker)),
@@ -606,9 +629,7 @@ function describePlace(place, close) {
     info.text && node('p', { class: 'place-text' }, info.text),
     info.facts?.length > 0 && list(info.facts),
     node('div', { class: 'btn-group' },
-      Button({ label: info.action, variant: 'primary', size: 'sm', trailing: 'arrow-right', onClick: () => void openPlace(place) }),
-      personalAgent && stop && Button({ label: 'Send my agent', icon: 'footprints', variant: 'outline', size: 'sm',
-        onClick: () => { close(); void task(() => agentDesk.ask('Walk to the ' + place.label + '.')) } })))
+      Button({ label: info.action, variant: 'primary', size: 'sm', trailing: 'arrow-right', onClick: () => void openPlace(place) })))
 }
 
 const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout,
@@ -640,6 +661,7 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
   shareInvitation: invitationDialog, invitationFields, invitationValues, notify, district: () => currentView?.area.id ?? 'east',
   homeDistrict: () => currentView?.agentHome.claimed ? areaForPlot(currentView.agentHome) : null,
   regionOptions: () => currentView?.regions ?? worldRegions([]), activate() {
+    setWorkspaceVisible(true)
     state.escrow = false
     state.tab = 'collectives'
     panel.scrollTop = 0
@@ -724,6 +746,7 @@ function plotLabel(plot) {
 function switchDistrict() {
   function visit(id) {
     if (currentView?.inviterPlot || state.invitation || state.invitePreview) leaveNeighborhoodVisit()
+    if (id !== currentView?.area.id) selectedBargain = null
     state.district = id
     dialog.close()
     rememberView()
@@ -958,9 +981,16 @@ function saveGuide(update) {
   try { localStorage.setItem('common-market-guide', JSON.stringify(guide)) } catch { /* The guide still works in this tab. */ }
 }
 
-function gettingStarted() {
+function gettingStarted(map) {
   if (guide.hidden) return null
   const agent = personalAgent?.agent.id
+  if (!agent && !guide.practised) return node('section', { class: 'card welcome-card', 'aria-label': 'Getting started' },
+    node('h2', {}, 'Start with something you need'),
+    node('p', {}, 'A collective is a group that buys together. Your agent finds people who want the same thing and bargains within the budget you set.'),
+    node('small', {}, map.inviterPlot ? 'Practise in the neighborhood you were invited to.' : 'Try it here in ' + map.area.label + ' before you connect a wallet.'),
+    actions(button('Try a group buy', openPractice, { variant: 'primary', icon: 'play' }),
+      button('Connect my agent', connectPersonalAgent, 'outline'),
+      button('Skip introduction', () => { saveGuide({ practised: true }); render() }, 'link')))
   const steps = [
     { id: 'connect', complete: Boolean(agent), title: 'Meet your buying agent', label: linkedAccount ? 'Choose my agent' : 'Connect Agent Commons',
       action: connectPersonalAgent, help: 'Your agent compares live offers and helps you buy on your own or bargain with a group.' },
@@ -989,8 +1019,45 @@ function gettingStarted() {
 }
 
 function reopenGuide() {
-  saveGuide({ hidden: false, skipped: [] })
+  saveGuide({ hidden: false, practised: false, skipped: [] })
   render()
+}
+
+async function openPractice() {
+  const products = serviceProducts.length ? serviceProducts : await purchases.products()
+  if (!products.length) throw new Error('There are no services available for practice yet.')
+  const area = currentView.area
+  const sample = products.find(item => item.id === 'compute') ?? products[0]
+  const priceHint = node('p', { class: 'note' })
+  formDialog('Practise a group buy', [
+    node('p', {}, 'Rehearse a purchase in ' + area.label + ' using a live catalog price. You can review the steps before connecting a wallet.'),
+    choice('What do you need?', 'service', products.map(item => [item.id, item.name]), sample.id),
+    field('Maximum price per unit in USDC', 'cap', { type: 'number', min: .000001, step: .000001, required: true, value: sample.listPrice / 1e6 }),
+    priceHint
+  ], 'See the group offer', data => {
+    const product = products.find(item => item.id === data.get('service'))
+    const cap = Math.round(Number(data.get('cap')) * 1e6)
+    const quote = Math.floor(product.listPrice * .85)
+    const accepted = quote <= cap
+    saveGuide({ practised: true })
+    render()
+    modal('Your practice result', node('div', { class: 'stack' },
+      node('p', {}, 'Practice · ' + area.label),
+      list([['List price', usdc(product.listPrice)], ['Example group offer', usdc(quote)], ['Your cap', usdc(cap)],
+        ['Your agent’s decision', accepted ? 'Accept within your limit' : 'Decline above your limit']]),
+      node('p', {}, 'In a real buy, the supplier quotes against the group’s funded demand. Each agent checks the final price against its own limit.'),
+      actions(button('Browse live services', () => { dialog.close(); openCatalog() }, 'primary'),
+        button('Connect my agent', connectPersonalAgent, 'outline'))))
+    return { keepOpen: true }
+  }, form => {
+    const show = () => {
+      const product = products.find(item => item.id === form.elements.service.value)
+      form.elements.cap.value = product.listPrice / 1e6
+      priceHint.textContent = 'Current list price ' + usdc(product.listPrice) + ' per ' + product.unit + '.'
+    }
+    form.elements.service.addEventListener('change', show)
+    show()
+  })
 }
 
 function commonsLink(label, path) {
@@ -1034,12 +1101,15 @@ async function usePersonalAgent(token, agents, agentId) {
   agentDesk.sync()
   render()
   if (!token) void syncSharedAgent()
+  if (!token && linkedAccount?.verified && await resumePurchaseReview()) return
   await personalAgentSetup()
 }
 
 function choosePersonalAgent(token, agents) {
+  const previous = !token && (linkedAccount?.agent ?? linkedAccount?.previous?.agent)
+  const preferred = agents.find(agent => agent.id === previous) ?? agents[0]
   formDialog('Choose your agent', [
-    choice('Agent Commons agent', 'agentId', agents.map(agent => [agent.id, agent.name]), agents[0].id)
+    choice('Agent Commons agent', 'agentId', agents.map(agent => [agent.id, agent.name]), preferred.id)
   ], 'Use this agent', async data => {
     await usePersonalAgent(token, agents, data.get('agentId'))
     return { keepOpen: true }
@@ -1867,7 +1937,8 @@ async function checkAgentOffers() {
 
 function editInterests() {
   const preferences = neighborhoodPreferences()
-  const label = field('Interests', 'interests', { value: preferences.interests.join(', '), maxlength: 396,
+  const interests = preferences.interests.length ? preferences.interests : (linkedAccount?.previous?.interests ?? [])
+  const label = field('Interests', 'interests', { value: interests.join(', '), maxlength: 396,
     placeholder: 'Add your own, separated by commas' })
   const input = label.querySelector('input')
   const topics = () => input.value.split(',').map(value => value.trim()).filter(Boolean)
@@ -2408,7 +2479,7 @@ async function loadDistrictForum() {
 
 async function loadDistrictBuying() {
   const area = currentView?.area.id
-  if (!area || !['home', 'forum'].includes(state.tab)) return
+  if (!area || !['home', 'forum', 'market'].includes(state.tab)) return
   const key = area + '/' + (state.session ?? '')
   if (districtBuyingRequest?.key === key) return districtBuyingRequest.work
   const request = { key }
@@ -2418,21 +2489,22 @@ async function loadDistrictBuying() {
     const reading = { key, buys }
     if (JSON.stringify(districtBuying) === JSON.stringify(reading)) return
     districtBuying = reading
-    if (['home', 'forum'].includes(state.tab)) render()
+    if (['home', 'forum', 'market'].includes(state.tab)) render()
   }).catch(() => {}).finally(() => {
     if (districtBuyingRequest === request) districtBuyingRequest = null
   })
   return request.work
 }
 
-function districtBargains(area) {
+function districtBargains(area, includePaid = true) {
   if (districtBuying.key !== area + '/' + (state.session ?? '') || !districtBuying.buys.length) return []
-  return [section('Collective buying'), rows(districtBuying.buys.slice(0, 5).map(buy => {
+  const buys = includePaid ? districtBuying.buys : districtBuying.buys.filter(buy => buy.phase !== 'settled')
+  return buys.length ? [section('Collective buying'), rows(buys.slice(0, 5).map(buy => {
     const stage = { voting: 'Voting', negotiating: 'Bargaining with supplier', payment: 'Orders ready', settled: 'Paid' }[buy.phase]
       ?? buy.buyers + ' of ' + buy.minimumBuyers + ' buyers committed'
     return row(buy.title, [buy.supplier, areaFor(buy.area)?.label, stage].join(' · '), undefined,
       () => openDeskReference({ kind: 'bargain', id: buy.collective, proposal: buy.id }), lead(buy.title, 'handshake', buy.id))
-  }))]
+  }))] : []
 }
 let syncTimer
 let syncing = false
@@ -2453,7 +2525,8 @@ async function applySync() {
   const reloadCommerce = reconnect || pendingSync.has('commerce')
   const reloadAgents = reconnect || reloadLand || pendingSync.has('agents')
   const reloadForum = state.tab === 'forum' && (reconnect || reloadLand || pendingSync.has('district-forum'))
-  const reloadBuyingActivity = ['home', 'forum'].includes(state.tab) && (reconnect || reloadLand || pendingSync.has('buying-activity'))
+  const reloadBuyingActivity = ['home', 'forum', 'market'].includes(state.tab) && (reconnect || reloadLand || pendingSync.has('buying-activity'))
+  const reloadSessions = state.tab === 'forum' && (reloadBuyingActivity || reloadCommerce || pendingSync.has('bargain-sessions'))
   pendingSync.clear()
   await Promise.allSettled([
     reloadLand && loadLand().then(changed => {
@@ -2465,7 +2538,8 @@ async function applySync() {
     reloadCommerce && loadCommerceActivity(true),
     reloadAgents && loadSharedAgents(),
     reloadForum && loadDistrictForum(),
-    reloadBuyingActivity && loadDistrictBuying()
+    reloadBuyingActivity && loadDistrictBuying(),
+    reloadSessions && loadBargainSessions(true)
   ])
   syncing = false
   if (pendingSync.size) syncTimer = setTimeout(applySync, 180)
@@ -2837,7 +2911,7 @@ function home(map) {
   const mandate = account?.mandate
   const localRooms = (communityWorkspace.state.directory?.public ?? []).filter(room => room.area === map.area.id)
   const hasEscrow = account && (positive(mandate?.deposit) || positive(account.lastAllocation) || positive(account.withdrawable))
-  const starter = gettingStarted()
+  const starter = gettingStarted(map)
   return [
     title(appearance.name || 'Your home', map.inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
       : 'Buy together with your neighbors. Your agent checks every offer against the limits you set.',
@@ -3388,6 +3462,98 @@ function openCatalog() {
   catalog.hidden = false
   renderCatalog()
   $('#catalog-search').focus()
+  void loadDistrictBuying()
+}
+
+function nearbyBuy(product) {
+  if (districtBuying.key !== currentView?.area.id + '/' + (state.session ?? '')) return null
+  return districtBuying.buys.find(buy => buy.service === product.id && buy.phase !== 'settled') ?? null
+}
+
+async function connectToReview(product, mode) {
+  try { sessionStorage.setItem('common-market-review', JSON.stringify({ service: product.id, mode, expires: Date.now() + 600000 })) }
+  catch { /* The visitor can reopen the offer after connecting. */ }
+  return connectPersonalAgent()
+}
+
+async function resumePurchaseReview() {
+  let pending
+  try {
+    const saved = sessionStorage.getItem('common-market-review')
+    sessionStorage.removeItem('common-market-review')
+    pending = JSON.parse(saved ?? 'null')
+  } catch { return false }
+  if (!pending || pending.expires <= Date.now()) return false
+  const product = (await purchases.products()).find(item => item.id === pending.service)
+  if (!product) return false
+  if (pending.mode === 'solo') await purchases.newPurchase(await api('/commerce/desk'), product)
+  else await configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id), { service: product.id })
+  return true
+}
+
+function viewProduct(product) {
+  const buy = nearbyBuy(product)
+  const name = state.config?.ens?.live ? state.config.ens.suppliers[product.id] : null
+  const identity = name ? node('p', { class: 'note', role: 'status' }, name) : null
+  async function verifyIdentity() {
+    identity.textContent = 'Checking ' + name + ' on Sepolia…'
+    try {
+      const result = await api('/ens/supplier/' + encodeURIComponent(product.id))
+      identity.textContent = result.verified ? name + ' resolves to the supplier’s Base Sepolia USDC settlement address.'
+        : 'The supplier’s current payment details could not be verified through ENS.'
+    } catch (error) { identity.textContent = error.message }
+  }
+  const solo = async () => {
+    if (!linkedAccount?.verified) return connectToReview(product, 'solo')
+    return purchases.newPurchase(await api('/commerce/desk'), product)
+  }
+  const group = () => {
+    if (buy) {
+      dialog.close()
+      catalog.hidden = true
+      return openDeskReference({ kind: 'bargain', id: buy.collective, proposal: buy.id })
+    }
+    if (!personalAgent || !linkedAccount?.verified) return connectToReview(product, 'group')
+    return configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id), { service: product.id })
+  }
+  modal(product.name, node('div', { class: 'stack' },
+    node('p', {}, product.id === 'compute' ? 'Run a Common OS compute job with the minutes you purchase.'
+      : 'Use CommonRouter credits to run a supported model or create an API key.'),
+    list([['Individual price', usdc(product.listPrice) + ' per ' + product.unit], ['Payment network', 'Base Sepolia test USDC'],
+      ['Group buy', buy ? buy.title : product.minimumBuyers + ' funded buyers needed to negotiate'],
+      ...(buy ? [['Funded buyers', buy.buyers + ' of ' + buy.minimumBuyers]] : [])]),
+    identity,
+    actions(button(buy ? 'Review group buy' : 'Delegate a group buy', group, 'primary'),
+      button('Review solo purchase', solo, 'outline'),
+      name && button('Verify supplier on ENS', verifyIdentity, 'outline'),
+      button('Find supplier on the map', () => { dialog.close(); catalog.hidden = true; world.reveal(product.id) }, 'link'))))
+}
+
+function showMarketEvidence() {
+  const { auditTopic, ens, treasury, chain, collectiveApi } = state.config
+  const link = (label, href) => node('a', { class: 'btn btn-link btn-sm', href, target: '_blank', rel: 'noopener noreferrer' }, label)
+  const sepolia = 'https://sepolia.etherscan.io/'
+  modal('Market evidence', node('div', { class: 'stack' },
+    ...collectiveApi.filter(item => chain.id === 296 && chain.explorer).map(item =>
+      link('Hedera escrow · ' + item.title, chain.explorer.replace(/\/$/, '') + '/contract/' + item.address)),
+    auditTopic && link('Hedera Consensus Service · ' + auditTopic, 'https://hashscan.io/testnet/topic/' + auditTopic),
+    ens?.live && link('ENS supplier namespace · ' + ens.parent, 'https://sepolia.app.ens.domains/' + ens.parent),
+    treasury && node('div', { class: 'card stack-sm' }, node('strong', {}, 'Bloxchain governed treasury'),
+      link('Governed account', sepolia + 'address/' + treasury.account), link('Allowed test payment', sepolia + 'tx/' + treasury.allowed),
+      link('Rejected token', sepolia + 'tx/' + treasury.refusedToken),
+      treasury.refusedSigner && link('Rejected signer', sepolia + 'tx/' + treasury.refusedSigner))))
+}
+
+function serviceCard(product) {
+  const buy = nearbyBuy(product)
+  const description = buy ? buy.phase === 'voting' ? 'A purchase vote is open nearby' : buy.buyers + ' of ' + buy.minimumBuyers + ' funded buyers'
+    : 'Buy on your own or ask your agent to look for a group'
+  return node('article', { class: 'offer-card', id: 'market-service-' + product.id, tabindex: '-1' },
+    node('header', {}, lead(product.name, product.id === 'compute' ? 'cpu' : 'brain', product.id),
+      node('div', {}, node('strong', {}, product.name), node('small', {}, product.unit))),
+    node('div', { class: 'offer-price' }, usdc(product.listPrice), node('small', {}, ' per ' + product.unit)),
+    node('p', { class: 'note' }, description),
+    button('Buying options', () => viewProduct(product), { variant: 'outline', size: 'sm', block: true }))
 }
 
 function marketView() {
@@ -3411,8 +3577,9 @@ function marketView() {
   if (state.marketMode === 'organizations') return [...head, ...organizationWorkspace()]
   const market = state.market
   const round = market?.round
-  const stores = purchases.marketCards(serviceProducts)
-  const services = [section('Services'), stores.length ? node('div', { class: 'product-grid' }, stores) : empty('No services are listed yet.')]
+  const stores = serviceProducts.map(serviceCard)
+  const services = [section('Services', null, button('Browse catalog', openCatalog, 'link')),
+    stores.length ? node('div', { class: 'product-grid' }, stores) : empty('No services are listed yet.')]
   if (!round) return [...head, ...services]
   const offers = [...round.offers].sort((a, b) => a.price - b.price)
   const bidding = round.phase === 2 && !closed(round)
@@ -3435,11 +3602,19 @@ function marketView() {
 function renderCatalog() {
   const items = $('#catalog-items')
   const term = $('#catalog-search').value.toLowerCase().trim()
-  const sort = { price: 'price', volume: 'minPacks', latency: 'latencyMs' }[$('#catalog-sort').value]
+  const matches = (...fields) => fields.some(value => value?.toLowerCase().includes(term))
+  const sort = $('#catalog-sort').value
+  const services = serviceProducts.filter(product => matches(product.name, product.unit))
+    .sort((a, b) => sort === 'price' ? a.listPrice - b.listPrice : (nearbyBuy(b)?.buyers ?? 0) - (nearbyBuy(a)?.buyers ?? 0))
+  const partners = (communityWorkspace.state.directory?.partners ?? []).filter(partner => partner.area === currentView?.area.id && matches(partner.name))
+  const offerSort = { volume: 'minPacks', latency: 'latencyMs' }[sort] ?? 'price'
   const offers = [...(state.market?.round?.offers ?? [])]
-    .filter(offer => [offer.supplier, supplierLabel(offer), state.market?.title].some(text => text?.toLowerCase().includes(term)))
-    .sort((a, b) => a[sort] - b[sort])
-  items.replaceChildren(offers.length ? node('div', { class: 'catalog-grid' }, offers.map(offer =>
+    .filter(offer => matches(offer.supplier, supplierLabel(offer), state.market?.title)).sort((a, b) => a[offerSort] - b[offerSort])
+  const contents = [services.length && node('div', { class: 'catalog-grid' }, services.map(serviceCard)),
+    partners.length && section('Partners nearby'), partners.length && rows(partners.map(partner => row(partner.name,
+      'Approved by its collective', undefined, () => { catalog.hidden = true; return communityWorkspace.openPartnerDesk(partner.community) },
+      lead(partner.name, 'store', partner.id)))),
+    offers.length && section('Signed escrow bids'), offers.length && node('div', { class: 'catalog-grid' }, offers.map(offer =>
     node('article', { class: 'offer-card' },
       node('header', {}, lead(supplierLabel(offer), 'store', offer.supplier.toLowerCase()),
         node('div', {}, node('strong', {}, supplierLabel(offer)), node('small', {}, state.market.pack)), badge(...offerStatus(offer))),
@@ -3447,7 +3622,8 @@ function renderCatalog() {
       node('p', { class: 'note' }, count(offer.minPacks) + '–' + count(offer.maxPacks) + ' packs · ' + offer.latencyMs + ' ms'
         + (offer.retainsData ? ' · Retains data' : '')),
       button('View terms', () => showOffer(offer), { variant: 'outline', size: 'sm', block: true })))
-  ) : empty('No signed bids match this view.'))
+  )].filter(Boolean)
+  items.replaceChildren(...(contents.length ? contents : [empty('No services or signed bids match your search.')]))
 }
 
 const events = {
@@ -3531,14 +3707,110 @@ function reviewBids() {
   })
 }
 
-async function replay(items) {
-  const active = ++playback
-  for (const item of items) {
-    if (active !== playback || state.tab !== 'forum') return
-    const duration = world.journey(item)
-    notify('Replay · ' + item.heading, false, { tone: 'info' })
-    await sleep(Math.max(1000, duration + 500))
+const bargainKey = () => currentView?.area.id + '/' + (state.session ?? '')
+
+async function loadBargainSessions(animate = false) {
+  const area = currentView?.area.id
+  if (!area || state.tab !== 'forum') return
+  const key = bargainKey()
+  if (bargainFeedRequest?.key === key) return bargainFeedRequest.work
+  const request = { key }
+  bargainFeedRequest = request
+  request.work = api('/world/sessions?area=' + encodeURIComponent(area)).then(({ sessions }) => {
+    if (bargainFeedRequest !== request || bargainKey() !== key || state.tab !== 'forum') return
+    if (bargainFeed.key === key && JSON.stringify(bargainFeed.sessions) === JSON.stringify(sessions) && !bargainFeed.error) return
+    if (animate && bargainFeed.key === key && !replayLine) {
+      const seen = new Set(bargainFeed.sessions.flatMap(item => item.lines.map(line => line.id)))
+      const updates = selectedBargain ? sessions.filter(item => item.id === selectedBargain) : sessions
+      const fresh = updates.flatMap(item => item.lines.filter(line => !seen.has(line.id) && Date.now() - Date.parse(line.at) < 120000)
+        .map(line => ({ ...line, audience: item.visibility })))
+      if (fresh.length) world.agentActivities(fresh.sort((a, b) => a.at.localeCompare(b.at)).slice(-3))
+    }
+    bargainFeed = { key, sessions }
+    render()
+  }).catch(error => {
+    if (bargainFeedRequest !== request || bargainKey() !== key || state.tab !== 'forum') return
+    bargainFeed = { key, sessions: bargainFeed.key === key ? bargainFeed.sessions : [], error: error.message }
+    render()
+  }).finally(() => { if (bargainFeedRequest === request) bargainFeedRequest = null })
+  return request.work
+}
+
+function stopBargainReplay() {
+  playback++
+  replayLine = null
+  world.clearReplay()
+}
+
+async function playBargain(session) {
+  stopBargainReplay()
+  const active = playback
+  const key = bargainKey()
+  world.reveal('forum')
+  for (const line of session.lines) {
+    if (active !== playback || state.tab !== 'forum' || bargainKey() !== key) return
+    replayLine = line.id
+    world.clearReplay()
+    world.agentActivities([{ ...line, id: 'replay/' + line.id, audience: session.visibility }], false, { replay: true })
+    render()
+    panel.querySelector('[data-replay-current]')?.scrollIntoView({ block: 'nearest', behavior: 'instant' })
+    await sleep(2600)
   }
+  if (active !== playback) return
+  stopBargainReplay()
+  render()
+}
+
+const bargainSpeakers = { personal: 'Buying agent', supplier: 'Supplier agent', bargaining: 'Bargaining agent',
+  treasurer: 'Payment agent', inference: 'Service agent' }
+
+function sessionStatus(session) {
+  if (session.receipts.length && session.receipts.length === session.orders) return badge('Paid', 'green')
+  if (session.receipts.length) return badge(session.receipts.length + ' of ' + session.orders + ' paid', 'blue')
+  return session.finished ? badge('Ended') : badge('Live', 'blue')
+}
+
+function showBargainSession(id) {
+  stopBargainReplay()
+  selectedBargain = id
+  rememberView()
+  panel.scrollTop = 0
+  render()
+}
+
+function bargainingSessions(area) {
+  const reading = bargainFeed.key === bargainKey() ? bargainFeed : null
+  const session = reading?.sessions.find(item => item.id === selectedBargain)
+  if (!session) return [
+    ...districtBargains(area.id, false),
+    reading?.error && callout('Bargaining sessions are unavailable', reading.error, button('Retry', loadBargainSessions, 'outline')),
+    section('Live and past sessions'),
+    reading?.sessions.length ? rows(reading.sessions.map(item => row(item.title, item.stage + ' · ' + item.buyers + ' buyers',
+      sessionStatus(item),
+      () => showBargainSession(item.id), lead(item.title, 'messages-square', item.id))))
+      : empty(reading ? 'A session appears here once funded buyers start bargaining.' : 'Loading bargaining sessions…')
+  ]
+  const lastPaid = session.receipts.length ? session.price : null
+  const txLink = (label, href) => node('a', { class: 'btn btn-link btn-sm', href, target: '_blank', rel: 'noopener noreferrer' }, label)
+  const proofs = session.receipts.filter(receipt => /^0x[0-9a-f]{64}$/i.test(receipt.transaction ?? ''))
+  return [
+    button('All sessions', () => showBargainSession(null), { variant: 'link', icon: 'arrow-left', size: 'sm' }),
+    node('section', { class: 'card stack-sm' }, node('strong', {}, session.title),
+      list([['Stage', session.stage], ['Demand', (session.quantity ?? 0) + ' units from ' + session.buyers + ' buyers'],
+        ...(session.listPrice ? [['List price per unit', usdc(session.listPrice)]] : []),
+        ...(session.initialPrice && session.initialPrice !== session.price ? [['Opening offer per unit', usdc(session.initialPrice)]] : []),
+        ...(session.price ? [[lastPaid ? 'Paid per unit' : 'Supplier offer per unit', usdc(session.price)]] : []),
+        ...(session.receipts.length ? [['Confirmed payments', session.receipts.length + ' of ' + session.orders]] : [])]),
+      actions(replayLine ? button('Stop replay', () => { stopBargainReplay(); render() }, 'outline')
+        : button('Replay on the map', () => playBargain(session), { variant: 'primary', icon: 'play', size: 'sm' }),
+        session.audit && txLink('Hedera audit #' + session.audit.sequence, 'https://hashscan.io/testnet/topic/' + session.audit.topic),
+        ...proofs.map(({ transaction }, index) => txLink('Payment ' + (index + 1), 'https://sepolia.basescan.org/tx/' + transaction)))),
+    section('Transcript'),
+    node('div', { class: 'stack-sm' }, session.lines.map(line => node('article', { class: cx('activity-item session-line', replayLine === line.id && 'current'),
+      'data-replay-current': replayLine === line.id ? '' : null }, node('header', {}, node('strong', {}, bargainSpeakers[line.role] ?? 'Market'),
+      node('small', {}, new Date(line.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }))),
+      node('p', {}, line.title), line.text && node('small', {}, line.text))))
+  ]
 }
 
 const feedIcons = { purchases: 'shopping-cart', sessions: 'bot', chain: 'link-2' }
@@ -3547,10 +3819,10 @@ function forum() {
   const timeline = state.history
   const tasks = (timeline?.recordings || []).map(sessionRow)
   const logs = (timeline?.logs || []).map(eventRow)
-  const replayable = [...logs].slice(0, 6).reverse()
   const area = currentView?.area ?? areaFor(state.district) ?? areaFor('east')
   const nearby = districtForum.area === area.id ? districtForum : null
   const panes = [
+    { value: 'bargaining', label: 'Bargaining', count: bargainFeed.key === bargainKey() ? bargainFeed.sessions.length || null : null },
     { value: 'discussion', label: 'Discussion', count: nearby?.posts.length || null },
     commerceActivity.length > 0 && { value: 'purchases', label: 'Purchases', count: commerceActivity.length },
     { value: 'sessions', label: 'Agent sessions', count: tasks.length || null },
@@ -3566,7 +3838,7 @@ function forum() {
     }, node('div', { class: 'card-row' }, lead(post.name, 'message-circle', post.id), node('div', {}, node('strong', {}, post.name),
       node('small', {}, new Date(post.at).toLocaleString()))), node('p', { class: 'wrap' }, post.text))))
       : empty(nearby ? 'Ask your agent to make the first public post in this district.' : 'Loading district posts…')]
-  const body = pane === 'discussion' ? discussion : pane === 'purchases'
+  const body = pane === 'bargaining' ? bargainingSessions(area) : pane === 'discussion' ? discussion : pane === 'purchases'
     ? rows(commerceActivity.slice(-12).reverse().map(item => feedRow(item, 'purchases', () => world.agentActivities([item], true))))
     : pane === 'sessions'
       ? tasks.length ? rows(tasks.map(item => feedRow(item, 'sessions', () => showActivity(item))))
@@ -3574,15 +3846,13 @@ function forum() {
       : logs.length ? rows(logs.map(item => feedRow(item, 'chain', () => showActivity(item))))
         : empty(timeline ? 'No events in the current history window.' : 'Select a collective to load its events.')
   return [
-    title('Forum', pane === 'discussion' ? 'Public discussion in ' + area.label + '.'
-      : state.market ? 'Agent decisions and signed actions in ' + state.market.title + '.' : 'Agent decisions and signed actions.',
-      replayable.length > 1 && iconButton('Replay recent actions on the map', 'play', () => replay(replayable)),
+    title('Sessions', pane === 'discussion' ? 'Public discussion in ' + area.label + '.' : 'Follow live bargaining or replay an earlier session.',
       menu([state.config?.agents === 'commons' && state.config.operatorEnabled && state.market?.round?.phase === 2
         && { label: 'Request bargaining review', icon: 'scale', onSelect: reviewBids },
       { label: 'Show the forum on the map', icon: 'map-pin', onSelect: () => world.inspect('forum') }], { label: 'Forum actions' })),
     Tabs({ variant: 'underline', label: 'Forum feeds', value: pane, class: 'mb-3', items: panes,
-      onChange: value => { state.forumPane = value; render() } }),
-    body
+      onChange: value => { if (value !== 'bargaining') stopBargainReplay(); state.forumPane = value; render() } }),
+    ...[body].flat()
   ]
 }
 
@@ -3590,7 +3860,7 @@ function syncTabs() {
   if (!workspaceTabs) {
     workspaceTabs = Tabs({ label: 'Workspace views', value: state.tab, items: [
       { value: 'home', label: 'Home' }, { value: 'discover', label: 'Discover' }, { value: 'collectives', label: 'Collectives' },
-      { value: 'market', label: 'Market' }, { value: 'forum', label: 'Forum' }
+      { value: 'market', label: 'Market' }, { value: 'forum', label: 'Sessions' }
     ], onChange: tab => void task(() => selectTab(tab)) })
     $('#tabs').append(workspaceTabs)
   }
@@ -3692,8 +3962,8 @@ function render() {
   }
   if (!catalog.hidden) renderCatalog()
   world.update(map)
-  if (districtChanged && state.tab === 'forum') void loadDistrictForum()
-  if (districtChanged && ['home', 'forum'].includes(state.tab)) void loadDistrictBuying()
+  if (districtChanged && state.tab === 'forum') { stopBargainReplay(); void loadDistrictForum(); void loadBargainSessions() }
+  if (districtChanged && ['home', 'forum', 'market'].includes(state.tab)) void loadDistrictBuying()
   const sharedKey = sharedScope()?.key
   showSharedAgents(sharedKey)
   if (shared.key !== sharedKey) void loadSharedAgents()
@@ -3710,6 +3980,8 @@ function toggleAgent() {
 }
 
 $('#map-regions').addEventListener('click', switchDistrict)
+$('#workspace-collapse').addEventListener('click', () => { setWorkspaceVisible(false); $('#workspace-toggle').focus() })
+$('#workspace-toggle').addEventListener('click', () => { setWorkspaceVisible(true); $('#workspace-collapse').focus() })
 $('#wallet').addEventListener('click', event => {
   if (!state.wallet) { void task(connectWallet); return }
   showMenu(event.currentTarget, [
@@ -3724,6 +3996,7 @@ $('#settings').addEventListener('click', event => showMenu(event.currentTarget, 
   { label: 'Appearance', icon: 'palette', onSelect: customizeAppearance },
   { label: 'Asset workshop', icon: 'paintbrush', onSelect: () => openWorkshop() },
   { label: 'World map', icon: 'map', onSelect: switchDistrict },
+  state.config && { label: 'Market evidence', icon: 'link-2', onSelect: showMarketEvidence },
   { label: document.documentElement.dataset.theme === 'dark' ? 'Day theme' : 'Night theme', icon: document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon',
     onSelect: toggleTheme },
   'separator',
@@ -3762,10 +4035,11 @@ void (async () => {
     communityWorkspace.sessionChanged(state.session)
     await refresh()
     if (state.tab === 'forum') void loadDistrictForum()
-    void Promise.all([purchases.products(), loadCommerceActivity()]).then(([products]) => {
+    void purchases.products().then(products => {
       serviceProducts = products
       render()
     }).catch(() => {})
+    void loadCommerceActivity().catch(() => {})
     void restoreCommonsAgentOnce().then(() => {
       if (state.tab === 'market' && state.marketMode === 'purchases') return loadPurchases()
       if (state.tab === 'market' && state.marketMode === 'organizations') return loadOrganizations()
@@ -3797,6 +4071,7 @@ setInterval(() => {
   if (!state.live || activeWorldCollective()?.visibility === 'private') queueSync('agents')
   if (!state.live) queueSync('land')
   if (!state.live && state.tab === 'forum') queueSync('district-forum')
+  if (state.tab === 'forum' && (!state.live || state.session)) queueSync('bargain-sessions')
   if (!state.live && ['home', 'forum'].includes(state.tab)) queueSync('buying-activity')
 }, 8000)
 document.addEventListener('visibilitychange', () => {

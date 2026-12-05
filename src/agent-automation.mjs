@@ -499,11 +499,14 @@ export function createAgentAutomation({ group, store, personal, authorize, walle
     })
   }
 
-  async function tick() {
+  async function tick(mode = 'all') {
     const now = new Date()
-    const due = await store.agentDesks.find({ group, 'automation.enabled': true, 'automation.nextAt': { $lte: now } }, { _id: 1 })
+    const filter = mode === 'buying' ? { 'automation.buying.id': { $exists: true } }
+      : mode === 'background' ? { 'automation.buying.id': { $exists: false } } : {}
+    const due = await store.agentDesks.find({ group, 'automation.enabled': true, 'automation.nextAt': { $lte: now }, ...filter }, { _id: 1 })
       .sort({ 'automation.nextAt': 1 }).limit(4).lean()
     for (const item of due) if (await run(item._id).catch(() => false)) return true
+    if (mode === 'buying') return false
     const learning = await store.agentDesks.findOne({ group, 'automation.learn': true, $and: [
       { $or: [{ 'learningQueue.0': { $exists: true } }, { 'automation.notePending': true }] },
       { $or: [{ 'automation.memoryRetryAt': { $exists: false } }, { 'automation.memoryRetryAt': { $lte: now } }] }

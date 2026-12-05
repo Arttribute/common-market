@@ -36,7 +36,7 @@ function quotedPrice(decision, minimum, maximum, tiers) {
 }
 
 export function createCommerce({ env, store, group, commons, personal, publish, fail, fetcher = fetch, pay, deliver,
-  readBalance, paymentChain, routerBalances, learnPurchase, collectiveDecisions }) {
+  readBalance, paymentChain, routerBalances, learnPurchase, collectiveDecisions, audit, ens }) {
   const origin = new URL(env.COMMON_MARKET_ORIGIN || 'https://common-market.vercel.app').origin
   const fundsClient = paymentChain ?? createPublicClient({ chain: baseSepolia, transport: http(undefined, { timeout: 6000, retryCount: 0 }) })
   const checkout = createCheckout({ origin, store, fail, fetcher, facilitator: env.MARKET_X402_FACILITATOR,
@@ -211,6 +211,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   async function prepareOrder(row, product, price, round) {
+    await verifySupplier(product)
     const now = new Date()
     return store.commerceOrders.findOneAndUpdate({ mandate: row._id }, { $setOnInsert: {
       _id: key(), group, owner: row.owner, product: product.id, round,
@@ -264,6 +265,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
   }
 
   async function grantFor(row, product, budget) {
+    await verifySupplier(product)
     const request = personal.client(await authorization(row))
     const result = await request(walletPath(row.agent) + '/payment-sessions', {
       walletId: row.walletId, runtimeSessionId: row.runtime, budgetUnits: String(budget),
@@ -274,6 +276,13 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
     const grant = result.id ?? result.data?.id
     if (!/^[a-f0-9-]{36}$/i.test(grant ?? '')) fail('The wallet could not issue a spending grant.', 502)
     return grant
+  }
+
+  async function verifySupplier(product) {
+    if (!ens?.info.live) return
+    const identity = await ens.verify(product.id).catch(() => null)
+    if (!identity) fail('The supplier identity could not be verified on Sepolia. Try again shortly.', 503)
+    if (!identity.verified || !same(identity.address, product.payTo)) fail('The supplier’s ENS identity does not match the settlement address.', 409)
   }
 
   async function revokeGrant(row) {
@@ -325,13 +334,16 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       external: external ? { wallet: external.wallet, name: external.name, expires: external.expires } : null }
   }
 
-  async function event(round, update, { role, title, text, from, to, agent }) {
+  async function event(round, update, { role, title, text, from, to, agent, receipt }) {
+    if (!round._id) return
     const now = new Date()
     const entry = { id: key(), role, title, text: text?.slice(0, 320), from, to, agent, product: round.product, createdAt: now }
-    await store.commerceRounds.updateOne({ _id: round._id }, {
+    const current = await store.commerceRounds.findOneAndUpdate({ _id: round._id, group }, {
       $set: { ...update, updatedAt: now }, $push: { events: { $each: [entry], $slice: -22 } }
-    })
-    if (round.communityId) await collectiveDecisions?.announcePurchase(round.communityId)
+    }, { projection: { communityId: 1, step: 1 } }).lean()
+    if (!current) return
+    await audit?.record({ ...round, communityId: current.communityId }, entry, update.step ?? current.step, receipt).catch(() => {})
+    if (current.communityId) await collectiveDecisions?.announcePurchase(current.communityId)
     else await publish('commerce', 'agent')
   }
 
@@ -348,8 +360,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
       }
     }
     if (!order.round) return publish('commerce', 'agent')
-    const scope = await store.commerceRounds.findById(order.round, { communityId: 1 }).lean()
-    await event({ _id: order.round, product: order.product, communityId: scope?.communityId }, {}, { role: 'treasurer',
+    await event({ _id: order.round, product: order.product }, {}, { role: 'treasurer', receipt: order.transaction,
       title: 'USDC payment confirmed', text: usd(order.amount) + ' to ' + productFor(order.product).name,
       from: 'vault', to: order.product })
   }
@@ -658,7 +669,7 @@ export function createCommerce({ env, store, group, commons, personal, publish, 
         const result = await deliver(spent, input)
         await store.commerceOrders.updateOne({ _id: id }, { $set: { delivery: 'delivered', result } })
         await event({ _id: order.round, product: order.product }, {}, { role: 'inference', title: productFor(order.product).name + ' delivered a paid service',
-          from: order.product, to: 'market' })
+          from: order.product, to: 'market' }).catch(() => {})
         return result
       } catch (error) {
         await store.commerceOrders.updateOne({ _id: id }, { $inc: { redeemed: -1 }, $set: { delivery: 'retry' } })

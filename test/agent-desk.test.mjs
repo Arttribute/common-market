@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { MongoMemoryServer } from 'mongodb-memory-server-core'
 import { createAgentDesk } from '../src/agent-desk.mjs'
-import { purchaseDraft } from '../src/market-agent-tools.mjs'
+import { marketCommand, purchaseDraft } from '../src/market-agent-tools.mjs'
 import { connectStore } from '../src/store.mjs'
 
 test('an admitted chat waits for model capacity and completes once under the linked account', async () => {
@@ -98,6 +98,17 @@ test('an admitted chat waits for model capacity and completes once under the lin
 })
 
 const router = { id: 'inference', name: 'CommonRouter', unit: 'model credit', listPrice: 40000, maxQuantity: 12 }
+
+test('an explicit purchase vote preserves the collective and leaves spending uncommitted', () => {
+  const collective = randomUUID()
+  const world = { collective }
+  const description = 'Compare the terms for six compute minutes.'
+  const command = 'Open a purchase vote titled “Compute for the group” for Common OS. Description: ' + description
+  assert.deepEqual(marketCommand(command, [], null, world), { tool: 'propose_collective_decision', immediate: true,
+    args: { collective, kind: 'purchase', title: 'Compute for the group', service: 'compute', description } })
+  assert.equal(marketCommand(command, [], null, {}), null)
+  assert.equal(marketCommand('Do not ' + command, [], null, world), null)
+})
 
 test('delegated quantity uses live limits and never exceeds a decimal USDC budget', () => {
   assert.deepEqual(purchaseDraft(router, 22000, { budget: '2' }), {

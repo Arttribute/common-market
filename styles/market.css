@@ -379,6 +379,10 @@
 }
 .agent-panel, .catalog { background: var(--card); }
 .panel { z-index: 10; top: 12px; left: 12px; bottom: 12px; width: var(--panel-width); }
+.workspace.map-only .panel { display: none; }
+.workspace-restore { position: absolute; z-index: 12; bottom: 12px; left: 12px; }
+.workspace.map-only .world-caption { left: 68px; max-width: min(460px, calc(100% - 155px)); }
+.workspace.map-only .agent-launcher { bottom: 12px; }
 .panel-brand { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 10px 14px 10px 16px; border-bottom: 1px solid var(--border); }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--foreground); text-decoration: none; font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
 .brand img { width: 26px; height: 26px; flex-shrink: 0; }
@@ -706,6 +710,11 @@ button.world-bubble { pointer-events: auto; }
 .catalog-filters .search-field { flex: 1; }
 .catalog-filters select { width: 180px; }
 .catalog-items { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; }
+.welcome-card { background: var(--brand-soft); border-color: var(--glass-border); }
+.welcome-card h2 { font-size: 19px; line-height: 1.25; }
+.welcome-card > small { display: block; margin-top: 8px; color: var(--muted-foreground); }
+.session-line { padding: 8px 10px; border-radius: 8px; }
+.session-line.current { outline: 2px solid var(--primary); background: var(--brand-soft); }
 .catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
 .offer-card header strong, .offer-card header small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .offer-card header .badge { flex-shrink: 0; }

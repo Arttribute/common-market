@@ -33,4 +33,4 @@ writeFileSync(target + '/vercel.json', JSON.stringify({
 }, null, 2) + '\n')
 const cli = args => execFileSync('vercel', [...args, '--scope', scope], { cwd: target, stdio: 'inherit' })
 cli(['link', '--project', project, '--yes'])
-cli(['deploy', '--yes', '--prod'])
+cli(['deploy', '--yes', '--prod', ...(process.env.VERCEL_MARKET_PROMOTE === 'off' ? ['--skip-domain'] : [])])

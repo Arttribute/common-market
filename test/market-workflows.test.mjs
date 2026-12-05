@@ -9,8 +9,10 @@ import { createCommerce } from '../src/commerce.mjs'
 import { baseSepoliaUSDC } from '../src/checkout.mjs'
 import { createCollectiveDecisions } from '../src/collective-decisions.mjs'
 import { createCollectiveBargaining } from '../src/collective-bargaining.mjs'
+import { createBargainSessions } from '../src/bargain-sessions.mjs'
 import { createCommunities } from '../src/communities.mjs'
 import { createPlatformActions } from '../src/market-actions.mjs'
+import { createMarketAudit } from '../src/market-audit.mjs'
 import { createNeighborhood } from '../src/neighborhood.mjs'
 import { createOrganizations } from '../src/organizations.mjs'
 import { createSharedWorld } from '../src/shared-world.mjs'
@@ -33,6 +35,53 @@ before(async () => {
   store = await connectStore({ uri: mongo.getUri(), dbName: 'market_workflows' })
 })
 after(async () => { await store?.close(); await mongo?.stop() })
+
+test('recorded bargain sessions include actual receipts and keep private turns with their members', async () => {
+  const group = 'session-replay'
+  const rooms = createCommunities({ group, store, publish, fail })
+  const create = (title, visibility) => rooms.create(buyerWallet, { title, visibility, area: 'east', joinPolicy: 'invite',
+    rules: 'Buyers coordinate the terms and pay for their own order.' })
+  const publicRoom = await create('Public bargain', 'public')
+  const privateRoom = await create('Private bargain', 'private')
+  const now = new Date()
+  for (const room of [publicRoom, privateRoom]) await store.commerceRounds.create({ _id: room.id, group, communityId: group + ':' + room.id,
+    step: 'finished', finished: now, updatedAt: now, product: 'compute', quantity: 6, price: 9000, members: ['first', 'second'],
+    events: [{ id: room.id, role: 'supplier', title: 'Final quote', text: 'Nine thousand atomic units per minute.', agent: 'private-agent-id', createdAt: now }] })
+  const tx = '0x' + 'f'.repeat(64)
+  await store.commerceOrders.create({ _id: 'replay-receipt', group, round: publicRoom.id, state: 'paid', quantity: 3,
+    mandate: 'replay-commitment', amount: 27000, transaction: tx, payer: buyerWallet })
+  const feed = createBargainSessions({ group, store, catalog: () => [compute] })
+  const publicView = await feed.list({ area: 'east' })
+  assert.deepEqual(publicView.map(item => item.title), ['Public bargain'])
+  assert.deepEqual(publicView[0].receipts, [{ transaction: tx, quantity: 3, amount: 27000 }])
+  assert.equal(publicView[0].lines[0].agent, undefined)
+  assert.deepEqual(await feed.list({ collective: privateRoom.id, wallet: strangerWallet }), [])
+  assert.equal((await feed.list({ collective: privateRoom.id, wallet: buyerWallet }))[0].title, 'Private bargain')
+})
+
+test('Hedera audit batches public facts and skips private discussions', async () => {
+  const group = 'audit-replay'
+  const topic = '0.0.100'
+  const writes = []
+  const client = { setOperator: () => client, setRequestTimeout: () => client, close() {} }
+  const audit = createMarketAudit({ group, store, env: { HCS_TOPIC_ID: topic, HEDERA_OPERATOR_ID: '0.0.200', HEDERA_OPERATOR_KEY: 'test' },
+    loadSdk: async () => ({ Client: { forTestnet: () => client }, AccountId: { fromString: value => value },
+      PrivateKey: { fromStringECDSA: value => value }, TopicMessageSubmitTransaction: class {
+        constructor({ message }) { writes.push(message) }
+        execute() { return { getReceipt: () => ({ topicSequenceNumber: 5 }) } }
+      } }) })
+  for (let i = 0; i < 2; i++) await audit.record({ _id: 'public-round', product: 'compute' }, {
+    id: 'audit-public-' + i, role: 'supplier', text: 'Private input', createdAt: new Date(Date.now() - 181000) }, 'response')
+  await audit.record({ _id: 'hidden-round', communityId: group + ':hidden', product: 'compute' }, {
+    id: 'audit-private', role: 'buyer', createdAt: new Date() }, 'pay')
+  assert.equal(await audit.flush(), 2)
+  assert.equal(writes.length, 1)
+  assert.equal(JSON.parse(writes[0]).length, 2)
+  assert.ok(!writes[0].includes('Private input'))
+  assert.equal(await store.auditRecords.countDocuments({ group, sequence: 5 }), 2)
+  assert.equal(await audit.flush(), 0)
+  audit.close()
+})
 
 test('funding targets only a connected agent wallet and verifies the exact Base Sepolia USDC transfer', async () => {
   const actor = { id: 'funding-owner', agent: 'buyer-agent', link: 'funding' }

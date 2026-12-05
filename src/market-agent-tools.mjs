@@ -113,9 +113,21 @@ function explicitWalk(text) {
   return null
 }
 
+function purchaseVoteRequest(text, world) {
+  const instruction = /^\s*(?:please\s+)?(?:use propose_collective_decision in collective (\S+) to\s+)?(?:open|start|create)\s+a\s+purchase\s+(?:vote|proposal)\s+(?:titled|called)\s+["“]([^"”]{3,90})["”]\s+(?:using service|for)\s+(compute|inference|common\s*os|common\s*router)[.\s]*(?:description\s*:|:)\s*([\s\S]{8,3000})$/i.exec(text)
+  if (!instruction) return null
+  const [, target, title, serviceName, description] = instruction
+  const collective = target ?? world?.collective
+  if (!collective) return null
+  const service = /^(compute|common\s*os)$/i.test(serviceName) ? 'compute' : 'inference'
+  return { tool: 'propose_collective_decision', args: { collective, kind: 'purchase', title, service, description }, immediate: true }
+}
+
 export function marketCommand(text, drafts, snapshot, world) {
   const place = explicitWalk(text)
   if (place) return { tool: 'visit_place', args: { place } }
+  const ballot = purchaseVoteRequest(text, world)
+  if (ballot) return ballot
   const value = text.toLowerCase()
   if (asksForInitiative(text) && /\b(?:next|scheduled)\s+check[- ]?in\b/i.test(text)) return { tool: 'queue_quiet_check_in', args: {} }
   if (/\b(?:act on (?:it|(?:the|this|that) (?:fresh )?activity)|keep (?:it|things|the bargain) (?:rolling|moving)|move (?:it|the bargain|the buy) forward|(?:do|take) (?:whatever|something|the next step)\b.{0,85}\b(?:collective|bargain|activity|permissions?))\b/i.test(text)

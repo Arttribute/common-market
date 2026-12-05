@@ -382,19 +382,5 @@ export function createPurchases({ api, node, button, field, modal, actions, card
     })
   }
 
-  function marketCards(items) {
-    return items.map(item => node('article', { class: 'offer-card', id: 'market-service-' + item.id, tabindex: '-1' },
-      node('header', {}, lead(item.name, serviceIcons[item.id] ?? 'package', item.id),
-        node('div', {}, node('strong', {}, item.name), node('small', {}, 'Sold per ' + item.unit))),
-      node('div', { class: 'offer-price' }, price(item.listPrice).replace(' USDC', ''), node('small', {}, ' USDC list price')),
-      button('Buy', async () => {
-        if (!hasAccount()) return onConnect()
-        const snapshot = await api('/commerce/desk')
-        const product = snapshot.products.find(row => row.id === item.id)
-        if (!product) throw new Error('This supplier is unavailable.')
-        return newPurchase(snapshot, product)
-      }, { variant: 'outline', size: 'sm', icon: 'shopping-cart', block: true })))
-  }
-
-  return { products, buying, marketCards, proposalCard, inlineOrder, newPurchase }
+  return { products, buying, proposalCard, inlineOrder, newPurchase }
 }

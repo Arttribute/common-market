@@ -924,7 +924,7 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     repaint()
   }
 
-  function agentActivities(events, spotlight = false) {
+  function agentActivities(events, spotlight = false, { replay = false } = {}) {
     const now = performance.now()
     const place = key => placeFor(key) ?? buildings.market
     if (spotlight) reveal(events[0]?.to)
@@ -935,11 +935,22 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
       const speaker = { supplier: place(event.product).label, bargaining: 'Bargaining agent',
         treasurer: 'Treasurer agent', personal: 'Buying agent', inference: place(event.product).label }[event.role] ?? 'Market agent'
       const start = now + index * 850
-      marketJourneys.set(event.id, { role: event.role, start, depart: start + 5600, end: point(to),
-        bubble: speech(speaker, event.title + (event.text ? ' · ' + event.text : ''), undefined, 'public'),
+      marketJourneys.set(event.id, { role: event.role, replay, start, depart: start + 5600, end: point(to),
+        bubble: speech(speaker, event.title + (event.text ? ' · ' + event.text : ''), undefined, event.audience ?? 'public'),
         path: motion && !prefersReduced.matches ? routeBetween(from.gate, to.gate) : null })
     })
     repaint()
+  }
+
+  function clearReplay() {
+    let changed = false
+    for (const [id, trip] of marketJourneys) {
+      if (!trip.replay) continue
+      trip.bubble.remove()
+      marketJourneys.delete(id)
+      changed = true
+    }
+    if (changed) repaint()
   }
 
   function zoom(direction) {
@@ -1039,6 +1050,6 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     return true
   }
 
-  return { update, journey: runJourney, agentActivities, agentPresence, sharedAgents, agentStep, reveal, insets, center, focus, appearance,
+  return { update, journey: runJourney, agentActivities, clearReplay, agentPresence, sharedAgents, agentStep, reveal, insets, center, focus, appearance,
     inspect: inspectKey, clearInspection }
 }

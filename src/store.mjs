@@ -252,6 +252,13 @@ const commerceBudgetSchema = new Schema({
   _id: String, uses: Number, expires: { type: Date, expires: 0 }
 }, { versionKey: false, collection: 'commerce_budgets' })
 
+const marketAuditSchema = new Schema({
+  _id: String, group: String, topic: String, round: String, message: Schema.Types.Mixed,
+  createdAt: Date, sequence: Number, nextAttempt: Date, tries: { type: Number, default: 0 }
+}, { versionKey: false, collection: 'market_audit_records' })
+marketAuditSchema.index({ group: 1, topic: 1, createdAt: 1 })
+marketAuditSchema.index({ group: 1, round: 1, sequence: -1 })
+
 export async function connectStore({ uri, dbName = 'common_market' }) {
   if (!uri) throw new Error('Set MONGODB_URI or run pnpm local for local MongoDB.')
   const connection = mongoose.createConnection(uri, {
@@ -288,16 +295,19 @@ export async function connectStore({ uri, dbName = 'common_market' }) {
     const deskActions = connection.model('DeskAction', deskActionSchema)
     const externalPermits = connection.model('ExternalAgentPermit', externalPermitSchema)
     const commerceBudgets = connection.model('CommerceBudget', commerceBudgetSchema)
+    const auditRecords = connection.model('MarketAuditRecord', marketAuditSchema)
     await Promise.all([
       markets.init(), reports.init(), signerLocks.init(), usage.init(), profiles.init(),
       presences.init(), homes.init(), worldAgents.init(), collectiveDecisions.init(), recommendations.init(), transactions.init(), sessions.init(), commonsLinks.init(),
       communities.init(), memberships.init(), communityInvites.init(), messages.init(), organizations.init(), organizationInvites.init(),
-      commerceMandates.init(), commerceRounds.init(), commerceOrders.init(), agentDesks.init(), deskActions.init(), externalPermits.init(), commerceBudgets.init()
+      commerceMandates.init(), commerceRounds.init(), commerceOrders.init(), agentDesks.init(), deskActions.init(), externalPermits.init(), commerceBudgets.init(), auditRecords.init()
     ])
     return {
       markets, reports, signerLocks, usage, profiles, presences, homes, worldAgents, collectiveDecisions, recommendations, transactions,
       sessions, commonsLinks, communities, memberships, communityInvites, messages, organizations, organizationInvites,
-      commerceMandates, commerceRounds, commerceOrders, agentDesks, deskActions, externalPermits, commerceBudgets,
+      commerceMandates, commerceRounds, commerceOrders, agentDesks, deskActions, externalPermits, commerceBudgets, auditRecords,
+      priorProfile: commonsId => connection.collection('cm_users').findOne({ kind: 'commons', commonsId },
+        { projection: { _id: 0, interests: 1, 'commons.agentId': 1 } }),
       ping: () => connection.db.command({ ping: 1 }),
       close: () => connection.close()
     }

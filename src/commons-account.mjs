@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import { withMarketLock } from './automation.mjs'
+import { normalizeInterests } from '../public/interests.js'
 
 const maxAge = 7 * 86400
 const scopes = 'openid profile email offline_access agents:read agents:run agents:write'
@@ -78,10 +79,18 @@ export function createCommonsAccount({ env, store, group, fail, fetcher = fetch 
       if (!response.ok) throw new Error('Agent Commons could not verify the account.')
       const user = await response.json()
       if (typeof user.sub !== 'string' || !user.sub) throw new Error('No verified Agent Commons account was returned.')
+      const verified = user.email_verified === true
+      const profile = verified && store.priorProfile ? await store.priorProfile(user.sub).catch(() => null) : null
+      let previous
+      if (profile) {
+        let interests = []
+        try { interests = normalizeInterests(profile.interests ?? []) } catch { /* The prior editor accepted longer labels. */ }
+        previous = { agent: typeof profile.commons?.agentId === 'string' ? profile.commons.agentId : null, interests }
+      }
       const existing = cookieValue(request, sessionCookie)
       const session = random()
       await store.commonsLinks.create({ _id: hash(session), group, kind: 'account', expires: new Date(Date.now() + maxAge * 1000),
-        payload: seal({ id: user.sub, name: user.name || 'Agent Commons account', verified: user.email_verified === true,
+        payload: seal({ id: user.sub, name: user.name || 'Agent Commons account', verified, ...(previous && { previous }),
           token: token.access_token, refresh: token.refresh_token, tokenExpires: Date.now() + Number(token.expires_in) * 1000 }) })
       if (existing) await store.commonsLinks.deleteOne({ _id: hash(existing), group, kind: 'account' })
       next.searchParams.set('agent', 'connected')
@@ -102,7 +111,8 @@ export function createCommonsAccount({ env, store, group, fail, fetcher = fetch 
 
   async function profile(request) {
     const source = await current(request)
-    return source ? { id: source.account.id, name: source.account.name, verified: source.account.verified, agent: source.record.agent ?? null } : null
+    return source ? { id: source.account.id, name: source.account.name, verified: source.account.verified, agent: source.record.agent ?? null,
+      ...(source.account.previous && { previous: source.account.previous }) } : null
   }
 
   async function authorization(request) {

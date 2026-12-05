@@ -17,10 +17,15 @@
     "smoke": "node --env-file-if-exists=.env.market-runtime scripts/smoke.mjs",
     "package:aws": "node scripts/package-aws.mjs",
     "deploy:events": "node scripts/deploy-live.mjs",
-    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce scripts/deploy-aws.mjs",
+    "deploy:ens": "forge build && node --env-file-if-exists=.env.market-chain scripts/deploy-ens.mjs",
+    "deploy:bloxchain": "node --env-file-if-exists=.env.market-wallets --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-bloxchain.mjs",
+    "deploy:aws": "pnpm package:aws && node --env-file=.env --env-file-if-exists=.env.market-deployment --env-file-if-exists=.env.market-runtime --env-file-if-exists=.env.market-wallets --env-file-if-exists=.market-build/live.env --env-file-if-exists=.env.market-account --env-file-if-exists=.env.market-commerce --env-file-if-exists=.env.market-chain scripts/deploy-aws.mjs",
     "deploy:web": "node scripts/build-ui.mjs && node scripts/deploy-web.mjs"
   },
   "dependencies": {
+    "@bloxchain/contracts": "2.0.0",
+    "@bloxchain/sdk": "2.0.2",
+    "@hiero-ledger/sdk": "2.91.0",
     "aws4fetch": "1.0.20",
     "fastify": "^5.12.8",
     "mongoose": "^9.13.2",

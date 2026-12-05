@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import Fastify from 'fastify'
-import { getAddress, isAddressEqual, keccak256, toHex } from 'viem'
+import { getAddress, isAddress, isAddressEqual, keccak256, toHex } from 'viem'
 import { createMarketSigner, withSigner } from './automation.mjs'
 import { acceptanceMessage, agentProtocol, delegatedBids } from './agent-protocol.mjs'
 import { createAgents, describeDecision } from './agents.mjs'
@@ -26,6 +26,9 @@ import { createCollectiveBargaining } from './collective-bargaining.mjs'
 import { createEscrowAutomation } from './escrow-automation.mjs'
 import { createMarketReader } from './market-knowledge.mjs'
 import { createCommerce } from './commerce.mjs'
+import { createBargainSessions } from './bargain-sessions.mjs'
+import { createMarketAudit } from './market-audit.mjs'
+import { createEns } from './ens.mjs'
 import { createDelivery } from './service-delivery.mjs'
 import { createPresences } from './presence.mjs'
 import { createRecommendations } from './recommendations.mjs'
@@ -104,12 +107,21 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const directory = createDirectory(env)
   const chainId = Number(env.MARKET_CHAIN_ID || 296)
   const rpcUrl = env.MARKET_RPC_URL || 'https://testnet.hashio.io/api'
-  const connection = await connectChain({ rpcUrl, chainId, artifact })
+  const [chain, database] = await Promise.allSettled([
+    connectChain({ rpcUrl, chainId, artifact }),
+    connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
+  ])
+  if (chain.status === 'rejected') {
+    if (database.status === 'fulfilled') await database.value.close()
+    throw chain.reason
+  }
+  if (database.status === 'rejected') throw database.reason
+  const connection = chain.value
+  const store = database.value
   const managedTreasurer = createMarketSigner(env.MARKET_TREASURER_KEY, connection)
   const managedDelegate = createMarketSigner(env.MARKET_DELEGATE_KEY, connection)
   const managedSupplier = createMarketSigner(env.MARKET_SUPPLIER_KEY, connection)
   const group = env.MARKET_GROUP || 'hedera-testnet'
-  const store = await connectStore({ uri: env.MONGODB_URI, dbName: env.MONGODB_DB })
   const markets = createMarkets({ store, connection, group })
   const live = createLiveEvents(env)
   const activity = createTransactionActivity({ store, connection, markets, broadcast: live.publish, fail })
@@ -145,9 +157,17 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   const recommendations = createRecommendations({ store, markets, group, chainId, verify: verifyWalletMessage, fail })
   const auth = request => checkOperator(request.headers.authorization, env.MARKET_OPERATOR_TOKEN)
   const delivery = createDelivery({ env, store, personal: personalAgents, fail })
+  const audit = createMarketAudit({ env, store, group })
+  const ens = createEns({ env, catalog: () => commerce.catalog(), lookupBargainer: () => isAddress(env.MARKET_ADDRESS ?? '')
+    ? markets.binding({ address: env.MARKET_ADDRESS }).read('bargainingAccount') : null })
   const commerce = createCommerce({ env, store, group, commons: commonsAccount, personal: personalAgents,
-    publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, collectiveDecisions: decisions,
+    publish: live.publish, fail, deliver: delivery.deliver, routerBalances: delivery.routerBalances, collectiveDecisions: decisions, audit, ens,
     learnPurchase: (...args) => agentAutomation.rememberPurchase(...args), ...commerceOptions })
+  const bargainSessions = createBargainSessions({ store, group, catalog: commerce.catalog })
+  const proof = hash => /^0x[0-9a-f]{64}$/i.test(hash ?? '') ? hash : null
+  const treasury = isAddress(env.BLOX_ACCOUNT_ADDRESS ?? '') && proof(env.BLOX_PROOF_ALLOWED) && proof(env.BLOX_PROOF_REFUSED_TOKEN)
+    ? { account: env.BLOX_ACCOUNT_ADDRESS, allowed: proof(env.BLOX_PROOF_ALLOWED), refusedToken: proof(env.BLOX_PROOF_REFUSED_TOKEN),
+      refusedSigner: proof(env.BLOX_PROOF_REFUSED_SIGNER) } : null
   const bargaining = createCollectiveBargaining({ group, store, decisions, communities, commerce, neighborhood, fail })
   const marketReader = createMarketReader({ neighborhood, communities, markets, organizations, decisions, bargaining, sharedWorld, walletProof: sessions.walletProof,
     unit: connection.chain.nativeCurrency.symbol })
@@ -185,8 +205,8 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
     throw error
   }
 
-  const app = Fastify({ bodyLimit: 12 * 1024, requestTimeout: 60000 })
-  app.addHook('onClose', async () => store.close())
+  const app = Fastify({ bodyLimit: 12 * 1024, requestTimeout: 60000, routerOptions: { maxParamLength: 2048 } })
+  app.addHook('onClose', async () => { audit.close(); await store.close() })
   app.addHook('onSend', async (request, reply, payload) => {
     if (!reply.hasHeader('Cache-Control')) reply.header('Cache-Control', 'no-store')
     reply.header('X-Content-Type-Options', 'nosniff')
@@ -242,6 +262,9 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
       },
       agents: agents.mode,
       operatorEnabled: Boolean(env.MARKET_OPERATOR_TOKEN),
+      auditTopic: audit.topic,
+      ens: ens.info,
+      treasury,
       admissionEnabled: Boolean(env.MARKET_MEMBERSHIP_SECRET),
       fulfilledSupplier: agents.mode === 'commons' && env.COMMONS_INFERENCE_AGENT_ID ? managedSupplier?.address ?? null : null,
       live: live.config,
@@ -265,6 +288,11 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.get('/api/world/forum', request => sharedWorld.forum(request.query.area))
   app.get('/api/world/bargains', async request => ({ buys: await bargaining.activity({ area: request.query.area,
     collective: request.query.collective, service: request.query.service, wallet: await sessions.current(request) }) }))
+  app.get('/api/world/sessions', async request => ({ sessions: await bargainSessions.list({
+    area: typeof request.query.area === 'string' ? request.query.area : null,
+    collective: typeof request.query.collective === 'string' ? request.query.collective : null, wallet: await sessions.current(request)
+  }) }))
+  ens.routes(app)
   app.post('/api/world/agents', async request => {
     const actor = await commonsAccount.delegate(request)
     if (!actor.agent) fail('Choose an Agent Commons agent to share.', 409)
@@ -470,14 +498,22 @@ export async function createApp(env, { artifact, serveUI = true, commerceOptions
   app.post('/api/commerce/tick', async request => {
     auth(request)
     const scheduled = request.body?.scheduled === true
+    const started = Date.now()
+    const results = []
     if (scheduled) {
-      await desk.checkOfferAlerts().catch(error => console.warn('Offer check delayed', safeError(error)))
-      if (Math.floor(Date.now() / 60000) % 2 === 0) {
-        if (await agentAutomation.tick()) return [{ service: 'agent-background' }]
-        if (await desk.advance(commonsAccount.authorizationFor)) return [{ service: 'agent-desk' }]
+      for (let pass = 0; pass < 2 && Date.now() - started < 10000; pass++) {
+        if (!await agentAutomation.tick('buying')) break
+        results.push({ service: 'agent-buying' })
+      }
+      if (Math.floor(started / 60000) % 2 === 0 && Date.now() - started < 10000) {
+        if (await agentAutomation.tick('background')) results.push({ service: 'agent-background' })
+        else if (await desk.advance(commonsAccount.authorizationFor)) results.push({ service: 'agent-desk' })
       }
     }
-    return commerce.tick({ scheduled })
+    if (!scheduled || Date.now() - started < 19000) results.push(...await commerce.tick({ scheduled }))
+    if (scheduled && Date.now() - started < 23000) await audit.flush().catch(error => console.warn('Hedera audit delayed', safeError(error)))
+    if (scheduled && Date.now() - started < 30000) await desk.checkOfferAlerts().catch(error => console.warn('Offer check delayed', safeError(error)))
+    return results
   })
 
   app.get('/api/communities', async request => communities.directory(await sessions.current(request)))

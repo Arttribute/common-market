@@ -24,10 +24,12 @@
       <header class="panel-brand">
         <a class="brand" href="/" aria-label="Common Market home"><img src="/brand.svg" alt="" width="26" height="26"><span>Common Market</span></a>
         <span id="network" class="status-pill" data-state="connecting" data-tooltip-side="bottom"><i></i><span>Connecting</span></span>
+        <button id="workspace-collapse" class="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Hide workspace" data-tooltip="Hide workspace"><i data-icon="panel-left-close" data-size="16"></i></button>
       </header>
       <div class="panel-head"><div id="tabs"></div></div>
       <div id="content" class="panel-body" aria-live="polite" tabindex="-1"><p class="empty">Connecting to the market…</p></div>
     </aside>
+    <button id="workspace-toggle" class="glass-button workspace-restore" type="button" aria-label="Show workspace" data-tooltip="Show workspace" hidden><i data-icon="panel-left-open" data-size="18"></i></button>
     <div class="top-controls">
       <div class="map-controls glass-group" role="group" aria-label="Map">
         <button id="map-minus" type="button" class="glass-button" aria-label="Zoom out" data-tooltip="Zoom out" data-tooltip-side="bottom"><i data-icon="minus" data-size="18"></i></button>
@@ -48,7 +50,7 @@
     </button>
     <section id="catalog" class="catalog" aria-labelledby="catalog-title" hidden>
       <header class="catalog-head">
-        <div><h2 id="catalog-title">Supplier catalog</h2><p>Compare signed bids by price, volume and latency.</p></div>
+        <div><h2 id="catalog-title">Market catalog</h2><p>Review individual prices and group buys.</p></div>
         <button id="catalog-close" class="btn btn-ghost btn-icon" type="button" aria-label="Close catalog" data-tooltip="Close"><i data-icon="x"></i></button>
       </header>
       <div class="catalog-filters">
@@ -56,8 +58,8 @@
           <label class="sr-only" for="catalog-search">Search supplier bids</label>
           <input id="catalog-search" type="search" placeholder="Search by supplier or collective">
         </div>
-        <label class="sr-only" for="catalog-sort">Sort bids</label>
-        <select id="catalog-sort"><option value="price">Lowest price</option><option value="volume">Minimum volume</option><option value="latency">Lowest latency</option></select>
+        <label class="sr-only" for="catalog-sort">Sort catalog</label>
+        <select id="catalog-sort"><option value="activity">Group activity</option><option value="price">Lowest price</option><option value="volume">Bid minimum volume</option><option value="latency">Bid latency</option></select>
       </div>
       <div id="catalog-items" class="catalog-items"></div>
     </section>

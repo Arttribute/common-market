@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const name = process.env.AWS_MARKET_FUNCTION || 'common-market-api'
+const name = process.env.AWS_MARKET_FUNCTION || 'common-market-guided-api'
 const region = process.env.AWS_REGION || 'eu-west-1'
 const archive = resolve('.market-build/aws/common-market-api.zip')
 const envNames = [
@@ -14,6 +14,9 @@ const envNames = [
   'COMMONS_INFERENCE_AGENT_ID', 'COMMONS_TREASURER_AGENT_ID', 'COMMONS_PERSONAL_AGENT_ID', 'COMMONS_BARGAINING_AGENT_ID', 'COMMONS_SUPPLIER_AGENT_ID',
   'MARKET_TREASURER_KEY', 'MARKET_DELEGATE_KEY', 'MARKET_SUPPLIER_KEY',
   'ENS_RPC_URL', 'ENS_CHAIN_ID', 'ENS_UNIVERSAL_RESOLVER', 'SUPPLIER_ENS_NAMES',
+  'HEDERA_OPERATOR_ID', 'HEDERA_OPERATOR_KEY', 'HEDERA_NETWORK', 'HCS_TOPIC_ID',
+  'ENS_PARENT', 'ENS_RESOLVER_ADDRESS', 'ENS_SIGNER_KEY', 'MARKET_KEY_SECRET', 'SEPOLIA_RPC_URL',
+  'BLOX_ACCOUNT_ADDRESS', 'BLOX_PROOF_ALLOWED', 'BLOX_PROOF_REFUSED_TOKEN', 'BLOX_PROOF_REFUSED_SIGNER',
   'MARKET_EVENTS_HTTP', 'MARKET_EVENTS_WS', 'MARKET_EVENTS_KEY',
   'COMMONS_IDENTITY_ISSUER', 'COMMONS_IDENTITY_CLIENT_ID', 'COMMONS_IDENTITY_CLIENT_SECRET',
   'COMMONS_ACCOUNT_SECRET', 'COMMON_MARKET_ORIGIN',
@@ -84,7 +87,7 @@ try {
     aws(['lambda', 'add-permission', '--function-name', name, '--statement-id', 'CommonMarketPublicViaUrl',
       '--action', 'lambda:InvokeFunction', '--principal', '*', '--invoked-via-function-url'])
   }
-  if (variables.COMMON_ROUTER_URL && variables.MARKET_OPERATOR_TOKEN) {
+  if (process.env.AWS_MARKET_WORKER !== 'off' && variables.COMMON_ROUTER_URL && variables.MARKET_OPERATOR_TOKEN) {
     const schedule = 'common-market-commerce'
     const rule = aws(['events', 'put-rule', '--name', schedule, '--schedule-expression', 'rate(1 minute)', '--state', 'ENABLED'])
     const config = aws(['lambda', 'get-function-configuration', '--function-name', name])

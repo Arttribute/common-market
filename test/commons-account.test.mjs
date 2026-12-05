@@ -8,7 +8,10 @@ test('Commons account linking consumes the PKCE request once and keeps the crede
     const item = records.get(query._id)
     return item?.group === query.group && item.kind === query.kind ? item : null
   }
-  const store = { commonsLinks: {
+  const store = { priorProfile: async subject => {
+    assert.equal(subject, 'account-1')
+    return { commons: { agentId: 'previous-agent', sealed: 'previous-credential' }, interests: ['Compute', 'AI'], cash: 250 }
+  }, commonsLinks: {
     create: async item => records.set(item._id, item),
     findOne: query => ({ lean: async () => matches(query) }),
     findOneAndDelete: query => ({ lean: async () => {
@@ -41,6 +44,8 @@ test('Commons account linking consumes the PKCE request once and keeps the crede
   assert.ok(completed.cookies.every(value => value.includes('HttpOnly') && !value.includes('example.jwt.token')))
   const session = { headers: { cookie: completed.cookies[1].split(';')[0] } }
   assert.equal((await link.profile(session)).id, 'account-1')
+  assert.deepEqual((await link.profile(session)).previous, { agent: 'previous-agent', interests: ['ai', 'compute'] })
+  assert.equal((await link.profile(session)).agent, null)
   await link.select(session, 'agent-1')
   assert.equal((await link.profile(session)).agent, 'agent-1')
   assert.equal(await link.authorization(session), 'Bearer example.jwt.token')
