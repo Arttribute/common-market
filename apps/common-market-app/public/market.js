@@ -156,6 +156,8 @@ try {
   if (Array.isArray(saved.skipped)) guide.skipped = saved.skipped.filter(value => typeof value === 'string')
 } catch { /* A new visitor can start without storage. */ }
 const catalog = $('#catalog')
+const collectivePanel = $('#collective-panel')
+const collectiveContent = $('#collective-panel-content')
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 })
 const price = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const units = () => state.config?.chain.unit || ''
@@ -479,7 +481,7 @@ async function openDeskReference(reference) {
     if (['discussion', 'partners'].includes(reference.kind)) {
       await communityWorkspace.openConversation(reference.id, reference.kind, reference.organization)
       if (reference.message) {
-        const post = panel.querySelector('[data-message-id="' + CSS.escape(reference.message) + '"]')
+        const post = collectiveContent.querySelector('[data-message-id="' + CSS.escape(reference.message) + '"]')
         post?.scrollIntoView({ block: 'nearest' })
         post?.focus({ preventScroll: true })
       }
@@ -679,7 +681,7 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
     render()
   }
 }, { id: arrival.searchParams.get('room'), access: arrival.searchParams.get('access'), organization: arrival.searchParams.get('organization'),
-  pane: arrival.searchParams.get('pane') })
+  pane: arrival.searchParams.get('pane'), channel: arrival.searchParams.get('channel') })
 
 function preferencesKey(wallet = state.wallet) {
   return 'common-market-neighborhood:' + (wallet?.toLowerCase() || 'visitor')
@@ -3482,6 +3484,7 @@ function storefronts(market) {
 }
 
 function openCatalog() {
+  if (!collectivePanel.hidden) void communityWorkspace.selectPane('overview')
   catalog.hidden = false
   renderCatalog()
   $('#catalog-search').focus()
@@ -3962,6 +3965,42 @@ function openActivity() {
   const sheet = popover(bell, content, { label: 'Market activity' })
 }
 
+function renderCollectivePanel() {
+  const view = state.tab === 'collectives' && !state.escrow ? communityWorkspace.expandedView() : null
+  if (!view) {
+    if (!collectivePanel.hidden) {
+      collectivePanel.hidden = true
+      collectiveContent.replaceChildren()
+    }
+    return
+  }
+
+  const changed = collectivePanel.hidden || collectiveContent.dataset.view !== view.key
+  const previousThread = collectiveContent.querySelector('.collective-thread')
+  const offset = (previousThread ?? collectiveContent).scrollTop
+  const followLatest = previousThread && previousThread.scrollHeight - previousThread.clientHeight - offset <= 16
+  catalog.hidden = true
+  collectivePanel.hidden = false
+  collectiveContent.dataset.view = view.key
+  collectiveContent.dataset.pane = view.pane
+  const heading = $('#collective-panel-title')
+  heading.textContent = view.title
+  $('#collective-panel-room').textContent = view.room
+  collectiveContent.replaceChildren(...view.content.flat().filter(Boolean))
+  const thread = collectiveContent.querySelector('.collective-thread')
+  const scroll = thread ?? collectiveContent
+  const position = changed ? 0 : offset
+  scroll.scrollTop = thread && (changed || followLatest) ? thread.scrollHeight : position
+  if (changed && !dialog.open) heading.focus({ preventScroll: true })
+}
+
+function closeCollectivePanel() {
+  void communityWorkspace.selectPane('overview')
+  const restore = $('#workspace-toggle')
+  const target = restore.hidden ? panel.querySelector('[aria-label="Collective sections"] [data-value="overview"]') : restore
+  target?.focus({ preventScroll: true })
+}
+
 function render() {
   const views = { home, discover, collectives: state.escrow ? collective : communityWorkspace.view, market: marketView, forum }
   syncTabs()
@@ -3988,6 +4027,7 @@ function render() {
   const scroll = panel.scrollTop
   panel.replaceChildren(...views[state.tab](map).flat().filter(Boolean))
   panel.scrollTop = scroll
+  renderCollectivePanel()
   if (drafting) {
     const field = $('#community-draft')
     field?.focus({ preventScroll: true })
@@ -4040,10 +4080,12 @@ $('#dialog-close').addEventListener('click', () => dialog.close())
 $('#catalog-close').addEventListener('click', () => { catalog.hidden = true })
 $('#catalog-search').addEventListener('input', renderCatalog)
 $('#catalog-sort').addEventListener('change', renderCatalog)
+$('#collective-panel-close').addEventListener('click', closeCollectivePanel)
 dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close() })
 window.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || dialog.open || document.querySelector('.menu, .popover')) return
-  if (!catalog.hidden) catalog.hidden = true
+  if (!collectivePanel.hidden) closeCollectivePanel()
+  else if (!catalog.hidden) catalog.hidden = true
   else agentDesk.close()
 })
 provider?.on?.('accountsChanged', wallets => {

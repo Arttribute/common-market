@@ -35,8 +35,8 @@ export default function MarketPage() {
           <span className="launcher-avatar"></span>
           <span className="launcher-badge" aria-hidden="true"><i data-icon="sparkles" data-size="11"></i></span>
         </button>
-        <section id="catalog" className="catalog" aria-labelledby="catalog-title" hidden>
-          <header className="catalog-head">
+        <section id="catalog" className="catalog wide-panel" aria-labelledby="catalog-title" hidden>
+          <header className="catalog-head wide-panel-head">
             <div><h2 id="catalog-title">Market catalog</h2><p>Review individual prices and group buys.</p></div>
             <button id="catalog-close" className="btn btn-ghost btn-icon" type="button" aria-label="Close catalog" data-tooltip="Close"><i data-icon="x"></i></button>
           </header>
@@ -48,7 +48,14 @@ export default function MarketPage() {
             <label className="sr-only" htmlFor="catalog-sort">Sort catalog</label>
             <select id="catalog-sort"><option value="activity">Group activity</option><option value="price">Lowest price</option><option value="volume">Bid minimum volume</option><option value="latency">Bid latency</option></select>
           </div>
-          <div id="catalog-items" className="catalog-items"></div>
+          <div id="catalog-items" className="catalog-items wide-panel-body"></div>
+        </section>
+        <section id="collective-panel" className="wide-panel" aria-labelledby="collective-panel-title" hidden>
+          <header className="wide-panel-head">
+            <div><h2 id="collective-panel-title" tabIndex={-1}></h2><p id="collective-panel-room"></p></div>
+            <button id="collective-panel-close" className="btn btn-ghost btn-icon" type="button" aria-label="Close collective view" data-tooltip="Close"><i data-icon="x"></i></button>
+          </header>
+          <div id="collective-panel-content" className="wide-panel-body collective-view"></div>
         </section>
       </main>
       <div id="toasts" className="toast-region" role="status" aria-live="polite"></div>

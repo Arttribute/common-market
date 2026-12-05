@@ -332,7 +332,7 @@
   }
   .form select, .catalog select, .field select { appearance: none; padding-right: 32px; background-image: linear-gradient(45deg, transparent 50%, var(--muted-foreground) 50%), linear-gradient(135deg, var(--muted-foreground) 50%, transparent 50%); background-size: 5px 5px, 5px 5px; background-repeat: no-repeat; background-position: calc(100% - 17px) 52%, calc(100% - 12px) 52%; }
   .form textarea, .field textarea { min-height: 72px; resize: vertical; line-height: 1.5; }
-  :is(.form, .field, .catalog, .panel) :is(input, select, textarea):focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 22%, transparent); }
+  :is(.form, .field, .wide-panel, .panel) :is(input, select, textarea):focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 22%, transparent); }
   .form input[readonly] { background: var(--muted); }
   .form [role=status]:empty { display: none; }
   .form [role=status] { color: var(--muted-foreground); font-size: 13px; }
@@ -372,12 +372,12 @@
    and the agent launcher at the bottom right. There is no solid bar. */
 .workspace { position: fixed; inset: 0; overflow: hidden; }
 
-.panel, .agent-panel, .catalog {
+.panel, .agent-panel, .wide-panel {
   position: absolute; display: flex; flex-direction: column; overflow: hidden;
   border: 1px solid var(--glass-border); border-radius: 16px; background: var(--glass); box-shadow: var(--shadow-floating);
   backdrop-filter: blur(16px) saturate(1.4); -webkit-backdrop-filter: blur(16px) saturate(1.4);
 }
-.agent-panel, .catalog { background: var(--card); }
+.agent-panel, .wide-panel { background: var(--card); }
 .panel { z-index: 10; top: 12px; left: 12px; bottom: 12px; width: var(--panel-width); }
 .workspace.map-only .panel { display: none; }
 .workspace-restore { position: absolute; z-index: 12; bottom: 12px; left: 12px; }
@@ -420,7 +420,7 @@
 /* The wallet is asked for when an action needs it, so the connect button stays quiet and the panel keeps the one primary action. */
 .wallet-button.is-connect { padding: 0 16px 0 14px; }
 .wallet-button.is-connect svg { color: var(--primary); }
-.workspace:has(.catalog:not([hidden])) .map-controls { display: none; }
+.workspace:has(.wide-panel:not([hidden])) .map-controls { display: none; }
 
 /* ---------- Agent launcher and panel ----------
    As in Agent Commons: a round button with the agent's avatar opens a full-height panel that has its own close button. */
@@ -555,7 +555,7 @@
 .post header strong { font-size: 13px; font-weight: 500; }
 .post header time { margin-left: auto; color: var(--muted-foreground); font-size: 12px; }
 .post p { margin-top: 2px; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.post-actions { opacity: 0; transition: opacity .15s; }
+.post > .post-actions { flex: none; opacity: 0; transition: opacity .15s; }
 .post:hover .post-actions, .post:focus-within .post-actions { opacity: 1; }
 .compose-box { margin-top: 16px; padding: 6px; border: 1px solid var(--border); border-radius: 14px; background: var(--card); box-shadow: var(--shadow-composer); }
 .compose-box textarea { display: block; width: 100%; min-height: 56px; padding: 6px 8px; border: 0; background: none; color: var(--foreground); font: inherit; resize: vertical; outline: none; }
@@ -699,29 +699,39 @@ button.world-bubble { pointer-events: auto; }
 .world-caption p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .world-caption svg { color: var(--muted-foreground); }
 
-/* Catalog */
-/* The right margin keeps the agent launcher clear of the catalog. */
-.catalog { z-index: 11; top: 68px; bottom: 12px; left: calc(var(--panel-width) + 24px); right: 92px; max-width: 980px; }
-.catalog-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 16px 12px 20px; }
-.catalog-head > div { flex: 1; }
-.catalog-head h2 { font-size: 18px; letter-spacing: -.01em; }
-.catalog-head p { color: var(--muted-foreground); font-size: 13px; }
+/* Expanded workspace views */
+/* The right margin keeps the agent launcher clear of the panel. */
+.wide-panel { z-index: 11; top: 68px; bottom: 12px; left: calc(var(--panel-width) + 24px); right: 92px; max-width: 980px; }
+.wide-panel-head { display: flex; align-items: flex-start; gap: 12px; padding: 18px 16px 12px 20px; }
+.wide-panel-head > div { flex: 1; min-width: 0; }
+.wide-panel-head h2 { font-size: 18px; letter-spacing: -.01em; }
+.wide-panel-head p { color: var(--muted-foreground); font-size: 13px; overflow-wrap: anywhere; }
 .catalog-filters { display: flex; gap: 8px; padding: 0 20px 14px; border-bottom: 1px solid var(--border); }
 .catalog-filters .search-field { flex: 1; }
 .catalog-filters select { width: 180px; }
-.catalog-items { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; }
+.wide-panel-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 20px 24px; }
+.collective-view > .section-head:first-child { margin-top: 0; }
+.collective-view[data-pane=conversation] { display: flex; flex-direction: column; overflow: hidden; }
+.collective-thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.collective-thread .post p { max-width: 75ch; }
+.collective-view .compose-box:focus-within { border-color: var(--primary); }
+.collective-view .compose-box textarea:focus { box-shadow: none; }
 .welcome-card { background: var(--brand-soft); border-color: var(--glass-border); }
 .welcome-card h2 { font-size: 19px; line-height: 1.25; }
 .welcome-card > small { display: block; margin-top: 8px; color: var(--muted-foreground); }
 .session-line { padding: 8px 10px; border-radius: 8px; }
 .session-line.current { outline: 2px solid var(--primary); background: var(--brand-soft); }
-.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.collective-proposals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: start; gap: 12px; }
+.collective-proposals .card { margin: 0; overflow-wrap: anywhere; }
+.collective-proposals .card > p { max-width: 75ch; }
+.collective-proposals .card .btn-group > .btn { flex: 0 1 auto; }
 .offer-card header strong, .offer-card header small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .offer-card header .badge { flex-shrink: 0; }
 
 /* ---------- Layout states ---------- */
 @media (min-width: 761px) {
-  .workspace:has(.agent-panel:not([hidden])) :is(.top-controls, .catalog) { right: calc(var(--agent-width) + 24px); }
+  .workspace:has(.agent-panel:not([hidden])) :is(.top-controls, .wide-panel) { right: calc(var(--agent-width) + 24px); }
   body:has(.agent-panel:not([hidden])) .toast-region { right: calc(var(--agent-width) + 24px); }
   .workspace:has(.agent-panel:not([hidden])) .world-caption { max-width: min(460px, calc(100% - var(--panel-width) - var(--agent-width) - 120px)); }
 }
@@ -733,9 +743,10 @@ button.world-bubble { pointer-events: auto; }
   .workspace[data-view=desk] .panel { display: none; }
   .workspace[data-view=workspace] .agent-panel { display: none; }
   .workspace[data-view=workspace] .top-controls { right: 12px; }
+  .workspace[data-view=workspace] .wide-panel { right: 92px; }
   .workspace[data-view=desk] .map-controls { display: none; }
   .workspace[data-view=desk] .world-caption { left: 12px; }
-  .workspace[data-view=desk] .catalog { left: 12px; }
+  .workspace[data-view=desk] .wide-panel { left: 12px; }
 }
 @media (max-width: 760px) {
   :root { --sheet-height: min(56dvh, 500px); }
@@ -762,11 +773,11 @@ button.world-bubble { pointer-events: auto; }
   .landmark small { font-size: 9.5px; }
   .place-card { width: 252px; }
   .place-card .place-text, .place-card .dl { display: none; }
-  .catalog { inset: 8px !important; z-index: 20; max-width: none; }
+  .wide-panel { inset: 8px !important; z-index: 20; max-width: none; }
   .catalog-filters { flex-direction: column; padding: 0 14px 12px; }
   .catalog-filters select { width: 100%; }
-  .catalog-head { padding: 14px 10px 10px 14px; }
-  .catalog-items { padding: 12px 14px 20px; }
+  .wide-panel-head { padding: 14px 10px 10px 14px; }
+  .wide-panel-body { padding: 12px 14px 20px; }
   .toast-region { top: 56px; right: 8px; left: 8px; align-items: stretch; }
   .toast { width: auto; }
   .composer textarea { font-size: 16px; }
