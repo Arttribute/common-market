@@ -8,7 +8,7 @@ const labels = { open: 'Open to join', approval: 'Approval required', invite: 'I
 export function createCommunityWorkspace(ui, initial) {
   const { node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout, badge, field, choice, formDialog, empty,
     Tabs, Tile, tileColor, icon, api, render, short, signIn, activate, viewEscrow, deployEscrow, enableSupplier, shareInvitation, notify, district, visit,
-    draftOrganizationOffer, regionOptions, homeDistrict, onReference, invitationFields, invitationValues, sharedMembers, visitHome, joinBuy } = ui
+    draftOrganizationOffer, regionOptions, homeDistrict, onReference, invitationFields, invitationValues, sharedMembers, visitHome, joinBuy, findPeople } = ui
   const state = { id: initial.id, access: initial.access, organization: initial.organization, directory: null, room: null, channel: 'discussion',
     pane: initial.pane === 'decisions' ? 'decisions' : 'overview', posts: [], decisions: null, error: null, loading: false, draft: '', session: null }
   let directoryRequest
@@ -469,6 +469,7 @@ export function createCommunityWorkspace(ui, initial) {
         oninput: event => filter(event.target.value) }))
     if (state.query) filter(state.query)
     return [title('Collectives', 'Bargain together with neighbors and suppliers.',
+      iconButton('Find people', 'user-search', findPeople),
       iconButton('Create a collective', 'plus', async () => { if (await authenticate()) settings() })),
     !state.session && callout('Sign in to see your collectives', 'Your wallet signs a message to prove it is yours. It costs nothing.',
       button('Sign in with wallet', authenticate, { variant: 'outline', size: 'sm' }), { icon: 'wallet' }),

@@ -417,9 +417,9 @@
 .wallet-button { gap: 8px; padding: 0 12px 0 14px; }
 .wallet-button svg { color: var(--muted-foreground); }
 .wallet-button .wallet-dot { width: 7px; height: 7px; border-radius: 99px; background: #22c55e; box-shadow: 0 0 0 3px rgb(34 197 94 / .16); }
-.wallet-button.is-connect { padding: 0 16px 0 14px; border-color: transparent; background: var(--primary); color: var(--primary-foreground); }
-.wallet-button.is-connect svg { color: currentColor; }
-.wallet-button.is-connect:hover { background: var(--primary-hover); }
+/* The wallet is asked for when an action needs it, so the connect button stays quiet and the panel keeps the one primary action. */
+.wallet-button.is-connect { padding: 0 16px 0 14px; }
+.wallet-button.is-connect svg { color: var(--primary); }
 .workspace:has(.catalog:not([hidden])) .map-controls { display: none; }
 
 /* ---------- Agent launcher and panel ----------

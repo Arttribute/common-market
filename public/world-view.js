@@ -109,7 +109,7 @@ export function projectWorld({ entries, selected, market, wallet, homeLabel, aff
     const person = people.find(item => address(item.wallet) === wallet) ?? { ...record, plot, reason: 'District resident' }
     return [{ ...plot, key: mine ? 'home' : 'neighbor/' + wallet, tab: mine ? 'home' : 'neighbor', person,
       resident: true, label: record.label || record.name || record.wallet.slice(0, 6) + '…' + record.wallet.slice(-4),
-      status: 'Published home', design: record.design, inviter: wallet === hostWallet }]
+      status: mine ? 'Published home' : null, design: record.design, inviter: wallet === hostWallet }]
   })
   const halls = roomLots.filter(lot => lot.room.area === focus.id).map(({ room, ...plot }, index) => ({
     ...plot, key: 'community/' + room.id, communityId: room.id, marketAddress: address(room.market), tab: 'community',

@@ -255,6 +255,10 @@ function list(values) {
   return node('dl', { class: 'dl' }, values.flatMap(([label, value]) => [node('dt', {}, label), node('dd', {}, value)]))
 }
 
+function backLink(label, action) {
+  return node('button', { class: 'back-link', type: 'button', onclick: () => void task(action) }, icon('chevron-left', { size: 16 }), label)
+}
+
 function empty(message) {
   return node('p', { class: 'empty' }, message)
 }
@@ -639,7 +643,7 @@ function describePlace(place, close) {
 
 const communityWorkspace = createCommunityWorkspace({ node, title, section, card, row, rows, lead, actions, button, iconButton, menu, callout,
   badge, field, choice, formDialog, empty, Tabs, Tile, tileColor, icon, api, render, short, signIn: signInToMarket, viewEscrow: selectMarket, deployEscrow: deployCommunityEscrow, draftOrganizationOffer,
-  onReference: openDeskReference,
+  onReference: openDeskReference, findPeople: () => task(openDiscovery),
   async enableSupplier(market, wallet) {
     await selectMarket(market)
     if (!same(state.wallet, state.market?.coordinator)) throw new Error('Connect the escrow coordinator wallet.')
@@ -990,29 +994,31 @@ function gettingStarted(map) {
   if (guide.hidden) return null
   const agent = personalAgent?.agent.id
   if (!agent && !guide.practised) return node('section', { class: 'card welcome-card', 'aria-label': 'Getting started' },
-    node('h2', {}, 'Start with something you need'),
-    node('p', {}, 'A collective is a group that buys together. Your agent finds people who want the same thing and bargains within the budget you set.'),
-    node('small', {}, map.inviterPlot ? 'Practise in the neighborhood you were invited to.' : 'Try it here in ' + map.area.label + ' before you connect a wallet.'),
+    node('h2', {}, 'Buy together, through your agent'),
+    node('p', {}, 'Your agent finds people who need the same thing, bargains as a group and pays only within the limit you set.'),
+    node('small', {}, map.inviterPlot ? 'Practise in the neighborhood you were invited to.' : 'Start with a practice run. No wallet or sign-in needed.'),
     actions(button('Try a group buy', openPractice, { variant: 'primary', icon: 'play' }),
       button('Connect my agent', connectPersonalAgent, 'outline'),
-      button('Skip introduction', () => { saveGuide({ practised: true }); render() }, 'link')))
+      button('Skip', () => { saveGuide({ practised: true }); render() }, 'link')))
   const steps = [
-    { id: 'connect', complete: Boolean(agent), title: 'Meet your buying agent', label: linkedAccount ? 'Choose my agent' : 'Connect Agent Commons',
-      action: connectPersonalAgent, help: 'Your agent compares live offers and helps you buy on your own or bargain with a group.' },
+    { id: 'connect', complete: Boolean(agent), title: 'Meet your buying agent', label: linkedAccount ? 'Choose my agent' : 'Connect my agent',
+      action: connectPersonalAgent, help: 'Sign in with Agent Commons. Your agent compares live offers and buys for you, alone or with a group.' },
     { id: 'buying', complete: Boolean(agent && guide.buyingAgent === agent), title: 'Start with something you need', label: 'Plan a purchase',
       action: startFirstPurchase, help: 'Choose a service and a budget. Your agent will prepare terms for you to review.' },
-    ...(linkedAccount?.verified ? [{ id: 'background', complete: guide.backgroundAgent === agent, title: 'Put your agent to work', label: 'Delegate a group buy',
+    // Counted before an agent connects too, so the step count stays the same on the usual Agent Commons path.
+    ...(!agent || linkedAccount?.verified ? [{ id: 'background', complete: guide.backgroundAgent === agent, title: 'Put your agent to work', label: 'Delegate a group buy',
       action: () => configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id)),
       help: 'Give your agent a quantity and price cap. It can find a buy, vote and join the bargain on your behalf.' }] : [])
   ]
   const next = steps.find(step => !step.complete && !guide.skipped.includes(step.id))
   if (!next) return null
   const done = steps.filter(step => step.complete).length
+  const position = steps.indexOf(next) + 1
   const bar = node('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length),
     'aria-valuenow': String(done), 'aria-label': 'Getting started progress' }, node('i'))
   bar.firstChild.style.width = done / steps.length * 100 + '%'
   return node('section', { class: 'card', 'aria-label': 'Getting started' },
-    node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, next.title), node('small', {}, 'Getting started')),
+    node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, next.title), node('small', {}, 'Step ' + position + ' of ' + steps.length)),
     menu([
       next.id !== 'connect' && { label: 'Skip this step', icon: 'skip-forward', onSelect: () => { saveGuide({ skipped: [...guide.skipped, next.id] }); render() } },
       { label: 'Hide guide', icon: 'eye-off', onSelect: () => { saveGuide({ hidden: true }); render() } }
@@ -1035,7 +1041,7 @@ async function openPractice() {
   const sample = products.find(item => item.id === 'compute') ?? products[0]
   const priceHint = node('p', { class: 'note' })
   formDialog('Practise a group buy', [
-    node('p', {}, 'Rehearse a purchase in ' + area.label + ' using a live catalog price. You can review the steps before connecting a wallet.'),
+    node('p', {}, 'See how your agent decides, using a live catalog price. Nothing is bought.'),
     choice('What do you need?', 'service', products.map(item => [item.id, item.name]), sample.id),
     field('Maximum price per unit in USDC', 'cap', { type: 'number', min: .000001, step: .000001, required: true, value: sample.listPrice / 1e6 }),
     priceHint
@@ -1051,8 +1057,8 @@ async function openPractice() {
       list([['List price', usdc(product.listPrice)], ['Example group offer', usdc(quote)], ['Your cap', usdc(cap)],
         ['Your agent’s decision', accepted ? 'Accept within your limit' : 'Decline above your limit']]),
       node('p', {}, 'In a real buy, the supplier quotes against the group’s funded demand. Each agent checks the final price against its own limit.'),
-      actions(button('Browse live services', () => { dialog.close(); openCatalog() }, 'primary'),
-        button('Connect my agent', connectPersonalAgent, 'outline'))))
+      actions(button('Connect my agent', connectPersonalAgent, 'primary'),
+        button('Browse live services', () => { dialog.close(); openCatalog() }, 'outline'))))
     return { keepOpen: true }
   }, form => {
     const show = () => {
@@ -1266,7 +1272,8 @@ function agentSetupView() {
     node('div', { class: 'agent-hero' }, avatar, node('h3', {}, 'Meet your personal agent'),
       node('p', {}, 'It compares offers, joins buying groups and pays only within the limits you set.')),
     node('div', { class: 'stack mt-4' },
-      button(linkedAccount ? 'Choose my agent' : 'Connect Agent Commons', connectPersonalAgent, { variant: 'primary', block: true, size: 'lg' }),
+      button(linkedAccount ? 'Choose my agent' : 'Connect my agent', connectPersonalAgent, { variant: 'primary', block: true, size: 'lg' }),
+      !linkedAccount && node('small', { class: 'note text-center' }, 'You sign in with Agent Commons, where your agent lives.'),
       state.config?.commonsSignIn && !linkedAccount && button('Use a project key instead', connectWithProjectKey, { variant: 'ghost', block: true })),
     node('div', { class: 'settings-group' }, node('h4', {}, 'More options'),
       rows([
@@ -2503,10 +2510,11 @@ async function loadDistrictBuying() {
   return request.work
 }
 
-function districtBargains(area, includePaid = true) {
+function districtBargains(area, { includePaid = true, limit = 5 } = {}) {
   if (districtBuying.key !== area + '/' + (state.session ?? '') || !districtBuying.buys.length) return []
   const buys = includePaid ? districtBuying.buys : districtBuying.buys.filter(buy => buy.phase !== 'settled')
-  return buys.length ? [section('Collective buying'), rows(buys.slice(0, 5).map(buy => {
+  const more = buys.length > limit && button('See all', () => { state.forumPane = 'bargaining'; return selectTab('forum') }, 'link')
+  return buys.length ? [section('Collective buying', null, more), rows(buys.slice(0, limit).map(buy => {
     const stage = { voting: 'Voting', negotiating: 'Bargaining with supplier', payment: 'Orders ready', settled: 'Paid' }[buy.phase]
       ?? buy.buyers + ' of ' + buy.minimumBuyers + ' buyers committed'
     return row(buy.title, [buy.supplier, areaFor(buy.area)?.label, stage].join(' · '), undefined,
@@ -2919,37 +2927,40 @@ function home(map) {
   const localRooms = (communityWorkspace.state.directory?.public ?? []).filter(room => room.area === map.area.id)
   const hasEscrow = account && (positive(mandate?.deposit) || positive(account.lastAllocation) || positive(account.withdrawable))
   const starter = gettingStarted(map)
+  const neighbors = map.landmarks.filter(place => place.tab === 'neighbor').map(place => place.person)
+  // While the guide is open, the plot waits in the menu so a newcomer sees one next step.
+  const plotLater = Boolean(starter) && !state.land.owned
   return [
     title(appearance.name || 'Your home', map.inviterPlot ? 'You’re visiting your inviter’s neighborhood.'
-      : 'Buy together with your neighbors. Your agent checks every offer against the limits you set.',
+      : starter ? null : 'Buy together with your neighbors. Your agent checks every offer against the limits you set.',
     iconButton('Invite someone', 'user-plus', inviteSomeone),
     menu([
+      plotLater && { label: map.preview ? 'Claim a plot' : 'Choose a plot', icon: 'house', onSelect: choosePlot },
       { label: 'Edit display name and interests', icon: 'tags', onSelect: editInterests },
       personalAgent && linkedAccount?.verified && { label: 'Agent in the world', icon: 'map-pin', onSelect: sharedAgentSettings },
       { label: 'Share this district', icon: 'share-2', onSelect: shareDistrict },
-      { label: 'World map', icon: 'map', onSelect: switchDistrict },
       { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
       (guide.hidden || guide.skipped.length > 0) && { label: 'Show getting started', icon: 'list-checks', onSelect: reopenGuide }
     ], { label: 'Home actions' })),
     visitNotice(map),
     starter,
-    ...districtBargains(map.area.id),
-    plotCard(map, { quiet: Boolean(starter) }),
+    ...districtBargains(map.area.id, { limit: 3 }),
+    !plotLater && plotCard(map, { quiet: Boolean(starter) }),
     hasEscrow && section('Your escrow', state.market.title),
     hasEscrow && metrics([['In escrow', coins(mandate?.deposit)], ['Last allocation', count(account.lastAllocation)],
       ['Withdrawable', coins(account.withdrawable)]]),
     positive(account?.withdrawable) && button('Withdraw available funds', () => transact('withdraw', {}, { from: 'vault', to: 'home' }),
       { variant: 'primary', block: true, icon: 'arrow-down-to-line' }),
-    section('Your neighborhood', null, iconButton('Find people', 'user-search', openDiscovery, { size: 'sm' })),
-    map.neighborhood.length ? rows(map.neighborhood.map(item => row(item.label, item.status, undefined,
+    map.neighborhood.length > 0 && section('Your neighborhood', null, iconButton('Find people', 'user-search', openDiscovery, { size: 'sm' })),
+    map.neighborhood.length > 0 && rows(map.neighborhood.map(item => row(item.label, item.status, undefined,
       () => communityWorkspace.open((communityWorkspace.state.directory?.public ?? []).find(room => same(room.market, item.key))?.id ?? item.key),
-      lead(item.label, 'landmark', item.key))))
-      : empty('Follow a collective or add interests to see collectives near your home.'),
-    map.landmarks.some(place => place.tab === 'neighbor') && section('Neighbors in this district'),
-    map.landmarks.filter(place => place.tab === 'neighbor').length > 0 && rows(map.landmarks.filter(place => place.tab === 'neighbor').slice(0, 8).map(place => place.person).map(person => row(person.name || person.label || short(person.wallet), person.reason, undefined,
+      lead(item.label, 'landmark', item.key)))),
+    !starter && neighbors.length > 0 && section('Neighbors in this district', null,
+      neighbors.length > 4 && button('Find people', openDiscovery, 'link')),
+    !starter && neighbors.length > 0 && rows(neighbors.slice(0, 4).map(person => row(person.name || person.label || short(person.wallet), person.reason, undefined,
       () => showNeighbor(person), Tile({ label: person.label || person.wallet.slice(2), color: tileColor(person.wallet), size: 32 })))),
     section('Collectives in the ' + map.area.label, null, button('Browse all', () => communityWorkspace.open(null), 'link')),
-    localRooms.length ? rows(localRooms.map(room => row(room.title, room.about, undefined, () => communityWorkspace.open(room.id),
+    localRooms.length ? rows(localRooms.slice(0, 3).map(room => row(room.title, room.about, undefined, () => communityWorkspace.open(room.id),
       lead(room.title, 'landmark', room.id))))
       : empty('No collective halls here yet. Browse public collectives or start one.')
   ]
@@ -2998,6 +3009,8 @@ function communityRecommendations() {
   const sources = trustedCollectives()
   const partners = market && (!sources.length || sources.some(source => same(source, market.address)))
     ? market.storefronts?.filter(store => store.status === 'approved') ?? [] : []
+  // Newcomers have no collectives yet, so an empty recommendations section would only add noise.
+  if (!picks.length && !partners.length && !community.loading && !community.error) return []
   return [section('Recommended by your collectives', null,
     community.error && iconButton('Refresh recommendations', 'refresh-cw', () => loadCommunity(true), { size: 'sm' })),
   picks.length || partners.length ? node('div', { class: 'stack-sm' }, picks.map(item => pickCard(item)),
@@ -3030,8 +3043,9 @@ function discover(map) {
     class: 'mt-3', items: [{ value: 'suggested', label: 'For you' }, { value: 'following', label: 'Following', count: followingCount || null },
       directory.query && { value: 'search', label: 'Results' }],
     onChange: mode => { if (mode !== 'search') void task(() => discoveryMode(mode)) } })
-  const result = [title('Discover', 'Find people and collectives to follow.',
-    iconButton('Your public profile', 'id-card', myProfile), iconButton('Invite someone', 'user-plus', inviteSomeone)), form, modes]
+  const result = [backLink('All collectives', () => selectTab('collectives')),
+    title('Find people', 'Follow people and collectives that share your interests.',
+      iconButton('Your public profile', 'id-card', myProfile), iconButton('Invite someone', 'user-plus', inviteSomeone)), form, modes]
   const people = directory.people.filter(person => !same(person.wallet, state.wallet))
   const peopleStatus = fallback => directory.loading ? node('p', { class: 'shimmer py-3' }, 'Finding profiles…')
     : directory.error ? callout('Profiles are unavailable', directory.error, button('Retry', () => loadPeople(true), { variant: 'outline', size: 'sm' }), { icon: 'circle-alert' })
@@ -3567,7 +3581,7 @@ function marketView() {
   const captions = { suppliers: 'Services and signed bids from suppliers.', purchases: 'Proposals, mandates and orders from your agent.',
     organizations: 'Offer services to collectives as an organization.' }
   const tabs = Tabs({ variant: 'underline', label: 'Market sections', value: state.marketMode, class: 'mb-4', items: [
-    { value: 'suppliers', label: 'Suppliers' }, { value: 'purchases', label: 'Purchases' }, { value: 'organizations', label: 'Organizations' }
+    { value: 'suppliers', label: 'Services' }, { value: 'purchases', label: 'Purchases' }, { value: 'organizations', label: 'Organizations' }
   ], onChange: mode => {
     if (mode === 'purchases') void task(openPurchases)
     else {
@@ -3585,19 +3599,22 @@ function marketView() {
   const market = state.market
   const round = market?.round
   const stores = serviceProducts.map(serviceCard)
-  const services = [section('Services', null, button('Browse catalog', openCatalog, 'link')),
+  const services = [section('List prices', null, button('Browse catalog', openCatalog, 'link')),
     stores.length ? node('div', { class: 'product-grid' }, stores) : empty('No services are listed yet.')]
   if (!round) return [...head, ...services]
   const offers = [...round.offers].sort((a, b) => a.price - b.price)
   const bidding = round.phase === 2 && !closed(round)
+  const bidActions = [
+    bidding && market.account?.supplier && { label: 'Publish a bid', icon: 'plus', onSelect: quoteForm },
+    bidding && state.config.operatorEnabled && state.config.agentsCanSign?.supplier && { label: 'Request an agent bid', icon: 'bot', onSelect: requestSupplierBid },
+    state.config?.agents === 'commons' && state.config.operatorEnabled && round.phase === 2 && { label: 'Request bargaining review', icon: 'scale', onSelect: reviewBids }
+  ].filter(Boolean)
+  // Signed bids only matter once a supplier has bid or this person can act on them.
+  if (!offers.length && !bidActions.length) return [...head, ...services]
   return [
     ...head, ...services,
     section('Signed bids', market.title, offers.length > 0 && iconButton('Open catalog', 'layout-grid', openCatalog, { size: 'sm' }),
-      menu([
-        bidding && market.account?.supplier && { label: 'Publish a bid', icon: 'plus', onSelect: quoteForm },
-        bidding && state.config.operatorEnabled && state.config.agentsCanSign?.supplier && { label: 'Request an agent bid', icon: 'bot', onSelect: requestSupplierBid },
-        state.config?.agents === 'commons' && state.config.operatorEnabled && round.phase === 2 && { label: 'Request bargaining review', icon: 'scale', onSelect: reviewBids }
-      ], { label: 'Bid actions', icon: 'plus', size: 'sm' })),
+      bidActions.length > 0 && menu(bidActions, { label: 'Bid actions', icon: 'plus', size: 'sm' })),
     offers.length ? rows(offers.map(offer => row(
       supplierLabel(offer), count(offer.minPacks) + '+ packs · ' + offerStatus(offer)[0],
       node('span', { class: 'price' }, cost(offer.price)),
@@ -3652,7 +3669,8 @@ const events = {
 }
 
 function eventRow(event) {
-  const [heading, from, destination] = events[event.name] || [event.name, 'forum', 'forum']
+  const readable = event.name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().replace(/^./, letter => letter.toUpperCase())
+  const [heading, from, destination] = events[event.name] || [readable, 'forum', 'forum']
   const owner = event.data.owner
   const neighbor = owner && 'neighbor/' + owner.toLowerCase()
   const ownerLocation = same(owner, state.wallet) ? 'home'
@@ -3789,7 +3807,7 @@ function bargainingSessions(area) {
   const reading = bargainFeed.key === bargainKey() ? bargainFeed : null
   const session = reading?.sessions.find(item => item.id === selectedBargain)
   if (!session) return [
-    ...districtBargains(area.id, false),
+    ...districtBargains(area.id, { includePaid: false }),
     reading?.error && callout('Bargaining sessions are unavailable', reading.error, button('Retry', loadBargainSessions, 'outline')),
     section('Live and past sessions'),
     reading?.sessions.length ? rows(reading.sessions.map(item => row(item.title, item.stage + ' · ' + item.buyers + ' buyers',
@@ -3801,7 +3819,7 @@ function bargainingSessions(area) {
   const txLink = (label, href) => node('a', { class: 'btn btn-link btn-sm', href, target: '_blank', rel: 'noopener noreferrer' }, label)
   const proofs = session.receipts.filter(receipt => /^0x[0-9a-f]{64}$/i.test(receipt.transaction ?? ''))
   return [
-    button('All sessions', () => showBargainSession(null), { variant: 'link', icon: 'arrow-left', size: 'sm' }),
+    backLink('All sessions', () => showBargainSession(null)),
     node('section', { class: 'card stack-sm' }, node('strong', {}, session.title),
       list([['Stage', session.stage], ['Demand', (session.quantity ?? 0) + ' units from ' + session.buyers + ' buyers'],
         ...(session.listPrice ? [['List price per unit', usdc(session.listPrice)]] : []),
@@ -3828,30 +3846,32 @@ function forum() {
   const logs = (timeline?.logs || []).map(eventRow)
   const area = currentView?.area ?? areaFor(state.district) ?? areaFor('east')
   const nearby = districtForum.area === area.id ? districtForum : null
+  // Purchases, agent sessions and chain events share one Activity feed. Older links name the separate feeds.
   const panes = [
     { value: 'bargaining', label: 'Bargaining', count: bargainFeed.key === bargainKey() ? bargainFeed.sessions.length || null : null },
     { value: 'discussion', label: 'Discussion', count: nearby?.posts.length || null },
-    commerceActivity.length > 0 && { value: 'purchases', label: 'Purchases', count: commerceActivity.length },
-    { value: 'sessions', label: 'Agent sessions', count: tasks.length || null },
-    { value: 'chain', label: 'Chain', count: logs.length || null }
-  ].filter(Boolean)
-  const pane = panes.some(item => item.value === state.forumPane) ? state.forumPane : panes[0].value
+    { value: 'activity', label: 'Activity', count: commerceActivity.length + tasks.length + logs.length || null }
+  ]
+  const requested = ['purchases', 'sessions', 'chain'].includes(state.forumPane) ? 'activity' : state.forumPane
+  const pane = panes.some(item => item.value === requested) ? requested : panes[0].value
   const feedRow = (item, kind, action) => row(item.heading ?? item.title, item.note ?? item.text, undefined, action, lead(kind, feedIcons[kind], kind))
+  const activity = pane === 'activity' && [
+    commerceActivity.length > 0 && section('Purchases'),
+    commerceActivity.length > 0 && rows(commerceActivity.slice(-12).reverse().map(item => feedRow(item, 'purchases', () => world.agentActivities([item], true)))),
+    tasks.length > 0 && section('Agent sessions'),
+    tasks.length > 0 && rows(tasks.map(item => feedRow(item, 'sessions', () => showActivity(item)))),
+    logs.length > 0 && section('Signed on chain', state.market?.title),
+    logs.length > 0 && rows(logs.map(item => feedRow(item, 'chain', () => showActivity(item)))),
+    !commerceActivity.length && !tasks.length && !logs.length && empty('Purchases, agent sessions and signed actions appear here.')
+  ].filter(Boolean)
   const discussion = pane === 'discussion' && [
-    ...districtBargains(area.id),
     nearby?.error && callout('Forum is temporarily unavailable', nearby.error, button('Try again', loadDistrictForum, 'outline')),
     nearby?.posts.length ? node('div', { class: 'stack-sm' }, nearby.posts.map(post => node('article', {
       class: 'card', 'data-district-post': post.id, tabindex: '-1'
     }, node('div', { class: 'card-row' }, lead(post.name, 'message-circle', post.id), node('div', {}, node('strong', {}, post.name),
       node('small', {}, new Date(post.at).toLocaleString()))), node('p', { class: 'wrap' }, post.text))))
       : empty(nearby ? 'Ask your agent to make the first public post in this district.' : 'Loading district posts…')]
-  const body = pane === 'bargaining' ? bargainingSessions(area) : pane === 'discussion' ? discussion : pane === 'purchases'
-    ? rows(commerceActivity.slice(-12).reverse().map(item => feedRow(item, 'purchases', () => world.agentActivities([item], true))))
-    : pane === 'sessions'
-      ? tasks.length ? rows(tasks.map(item => feedRow(item, 'sessions', () => showActivity(item))))
-        : empty('Recorded agent sessions appear after a market task runs.')
-      : logs.length ? rows(logs.map(item => feedRow(item, 'chain', () => showActivity(item))))
-        : empty(timeline ? 'No events in the current history window.' : 'Select a collective to load its events.')
+  const body = pane === 'bargaining' ? bargainingSessions(area) : pane === 'discussion' ? discussion : activity
   return [
     title('Sessions', pane === 'discussion' ? 'Public discussion in ' + area.label + '.' : 'Follow live bargaining or replay an earlier session.',
       menu([state.config?.agents === 'commons' && state.config.operatorEnabled && state.market?.round?.phase === 2
@@ -3866,13 +3886,14 @@ function forum() {
 function syncTabs() {
   if (!workspaceTabs) {
     workspaceTabs = Tabs({ label: 'Workspace views', value: state.tab, items: [
-      { value: 'home', label: 'Home' }, { value: 'discover', label: 'Discover' }, { value: 'collectives', label: 'Collectives' },
+      { value: 'home', label: 'Home' }, { value: 'collectives', label: 'Collectives' },
       { value: 'market', label: 'Market' }, { value: 'forum', label: 'Sessions' }
     ], onChange: tab => void task(() => selectTab(tab)) })
     $('#tabs').append(workspaceTabs)
   }
+  const current = state.tab === 'discover' ? 'collectives' : state.tab
   for (const trigger of workspaceTabs.querySelectorAll('[role=tab]')) {
-    const selected = trigger.dataset.value === state.tab
+    const selected = trigger.dataset.value === current
     trigger.dataset.state = selected ? 'active' : 'inactive'
     trigger.setAttribute('aria-selected', String(selected))
     trigger.tabIndex = selected ? 0 : -1
@@ -3931,7 +3952,7 @@ function openActivity() {
     node('div', { class: 'popover-head' }, node('h2', {}, 'Market activity'), state.live && badge('Live', 'green')),
     node('div', { class: 'popover-body' }, purchasesFeed.length || events.length
       ? node('div', { class: 'rows' }, purchasesFeed, events) : empty('Purchases and signed actions will show up here.')),
-    node('div', { class: 'popover-foot' }, button('Open the forum', () => { sheet.close(); deskLayout('workspace'); return selectTab('forum') },
+    node('div', { class: 'popover-foot' }, button('See all activity', () => { sheet.close(); deskLayout('workspace'); state.forumPane = 'activity'; return selectTab('forum') },
       { variant: 'ghost', block: true, size: 'sm', trailing: 'arrow-right' })))
   const sheet = popover(bell, content, { label: 'Market activity' })
 }
@@ -4000,14 +4021,12 @@ $('#wallet').addEventListener('click', event => {
   ], { label: 'Wallet', onError: error => notify(error.message, true) })
 })
 $('#settings').addEventListener('click', event => showMenu(event.currentTarget, [
-  { label: 'Appearance', icon: 'palette', onSelect: customizeAppearance },
-  { label: 'Asset workshop', icon: 'paintbrush', onSelect: () => openWorkshop() },
-  { label: 'World map', icon: 'map', onSelect: switchDistrict },
-  state.config && { label: 'Market evidence', icon: 'link-2', onSelect: showMarketEvidence },
   { label: document.documentElement.dataset.theme === 'dark' ? 'Day theme' : 'Night theme', icon: document.documentElement.dataset.theme === 'dark' ? 'sun' : 'moon',
     onSelect: toggleTheme },
+  { label: 'Appearance', icon: 'palette', onSelect: customizeAppearance },
+  { label: 'Asset workshop', icon: 'paintbrush', onSelect: () => openWorkshop() },
   'separator',
-  { label: 'Refresh market', icon: 'refresh-cw', onSelect: async () => { await refresh(); notify('Market refreshed.') } },
+  state.config && { label: 'Market evidence', icon: 'link-2', onSelect: showMarketEvidence },
   { label: 'Agent protocol', icon: 'file-code', onSelect: () => { window.open('/api/agent-protocol', '_blank', 'noopener') } }
 ], { label: 'Settings', onError: error => notify(error.message, true) }))
 $('#activity').addEventListener('click', openActivity)

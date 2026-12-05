@@ -953,10 +953,16 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     if (changed) repaint()
   }
 
-  function zoom(direction) {
+  function zoomBy(factor) {
+    const next = Math.max(.64, Math.min(2.15, view.zoom * factor))
+    if (next === view.zoom) return
     camera = null
-    view.zoom = Math.max(.64, Math.min(2.15, view.zoom * (direction > 0 ? 1.16 : .86)))
+    view.zoom = next
     repaint()
+  }
+
+  function zoom(direction) {
+    zoomBy(direction > 0 ? 1.16 : .86)
   }
 
   function trackHover(event) {
@@ -968,8 +974,21 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     scheduleFrame()
   }
 
+  // Two fingers on a touch screen pinch to zoom; one finger pans.
+  const touches = new Map()
+  let pinch = null
+  const spread = () => { const [a, b] = [...touches.values()]; return Math.hypot(a.x - b.x, a.y - b.y) || 1 }
   stage.addEventListener('pointerdown', event => {
-    if (pointer || event.target !== canvas || event.button !== 0) return
+    if (event.pointerType === 'touch') {
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY })
+      if (touches.size === 2) {
+        pinch = { distance: spread(), zoom: view.zoom }
+        pointer = null
+        stage.classList.remove('dragging')
+        return
+      }
+    }
+    if (pinch || pointer || event.target !== canvas || event.button !== 0) return
     following = false
     camera = null
     pointer = { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY, pointerId: event.pointerId, moved: false }
@@ -977,6 +996,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   })
   stage.addEventListener('pointerover', trackHover)
   stage.addEventListener('pointermove', event => {
+    if (touches.has(event.pointerId)) touches.set(event.pointerId, { x: event.clientX, y: event.clientY })
+    if (pinch && touches.size === 2) { zoomBy(pinch.zoom * spread() / pinch.distance / view.zoom); return }
     if (!pointer) { trackHover(event); return }
     if (event.pointerId !== pointer.pointerId) return
     if (!pointer.moved && Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) < 5) return
@@ -1003,6 +1024,8 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
   })
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     stage.addEventListener(type, event => {
+      touches.delete(event.pointerId)
+      if (touches.size < 2) pinch = null
       if (!pointer || event.pointerId !== pointer.pointerId) return
       pointer = null
       stage.classList.remove('dragging')
@@ -1017,13 +1040,20 @@ export function createWorld({ stage, canvas, layer, speechLayer, select, describ
     if (event.key !== 'Escape' || !inspected || document.querySelector('dialog[open]')) return
     clearInspection()
   }, true)
+  // A mouse wheel moves in large steps and a trackpad pinch (ctrlKey) in small ones, so zoom follows the distance moved.
   stage.addEventListener('wheel', event => {
     event.preventDefault()
-    zoom(event.deltaY < 0 ? 1 : -1)
+    const lines = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1
+    const delta = Math.max(-120, Math.min(120, event.deltaY * lines))
+    zoomBy(Math.exp(-delta * (event.ctrlKey ? .01 : .0025)))
   }, { passive: false })
+  addEventListener('keydown', event => {
+    if (event.metaKey || event.ctrlKey || event.altKey || document.querySelector('dialog[open]')) return
+    if (event.target.closest?.('input, textarea, select, [contenteditable]')) return
+    if (event.key === '+' || event.key === '=') zoom(1)
+    else if (event.key === '-' || event.key === '_') zoom(-1)
+  })
   new ResizeObserver(resize).observe(stage)
-  document.querySelector('#map-plus').addEventListener('click', () => zoom(1))
-  document.querySelector('#map-minus').addEventListener('click', () => zoom(-1))
   document.querySelector('#map-home').addEventListener('click', center)
   resize()
   function appearance({ dark, animate, building, avatars }) {
