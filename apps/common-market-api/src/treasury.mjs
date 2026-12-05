@@ -7,9 +7,9 @@ import {
 } from '@bloxchain/sdk'
 import { createPublicClient, createWalletClient, encodeAbiParameters, http, keccak256, toBytes } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { sepolia } from 'viem/chains'
+import { baseSepolia, sepolia } from 'viem/chains'
 
-// The bargaining agent's treasury is a Bloxchain governed account (BasicAccount) on Sepolia. Authority is split:
+// The bargaining agent's treasury is a Bloxchain governed account (BasicAccount). Authority is split:
 //   owner (the market's human operator)  sets the rules: which tokens, which roles. Never needed for routine payments.
 //   BARGAINER role (the bargaining agent) may sign one thing: a transfer of the allowed stablecoin.
 //   broadcaster (the market relayer)     submits signed requests and pays gas. It cannot sign anything itself.
@@ -17,17 +17,24 @@ import { sepolia } from 'viem/chains'
 export const BARGAINER_ROLE = keccak256(toBytes('BARGAINER'))
 export const ERC20_TRANSFER = EngineBlox.ERC20_TRANSFER_SELECTOR
 const TRANSFER_OPERATION = keccak256(toBytes('ERC20_TRANSFER'))
-const network = resolveOfficialNetwork(official, sepolia.id)
+const testNetworks = { [baseSepolia.id]: baseSepolia, [sepolia.id]: sepolia }
+
+export function bloxNetwork(chainId) {
+  return testNetworks[Number(chainId || sepolia.id)]
+}
 
 export function bloxClients(env) {
-  const transport = http(env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com', { timeout: 20000 })
-  const client = createPublicClient({ chain: sepolia, transport })
-  const wallet = key => createWalletClient({ account: privateKeyToAccount(key), chain: sepolia, transport })
-  return { client, wallet, chain: sepolia, network }
+  const chain = bloxNetwork(env.BLOX_CHAIN_ID)
+  if (!chain) throw new Error('Use Base Sepolia or Sepolia for the governed treasury.')
+  const rpc = env.BLOX_RPC_URL || (chain.id === sepolia.id ? env.SEPOLIA_RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com' : undefined)
+  const transport = http(rpc, { timeout: 12000, retryCount: 0 })
+  const client = createPublicClient({ chain, transport })
+  const wallet = key => createWalletClient({ account: privateKeyToAccount(key), chain, transport })
+  return { client, wallet, chain, network: resolveOfficialNetwork(official, chain.id) }
 }
 
 /** Runs a guard or role configuration batch: the owner signs it, the relayer submits it, and the inner record must complete. */
-export async function configBatch({ client, wallet, chain }, { account, ownerKey, relayerKey }, kind, actions, sendOptions = {}) {
+export async function configBatch({ client, wallet, chain, network }, { account, ownerKey, relayerKey }, kind, actions, sendOptions = {}) {
   const guard = kind === 'guard'
   const Wrapper = guard ? GuardController : RuntimeRBAC
   const owner = privateKeyToAccount(ownerKey).address
@@ -57,7 +64,7 @@ export async function confirmInner(client, hash) {
  * The rules the account should hold: the stablecoin on the transfer whitelist, the agent's signing grant, the relayer's execute grant.
  * The grants leave handlerForSelectors to the SDK: the deployed transfer schema lists only itself as handler.
  */
-export function rules({ client }, { token, bargainer }) {
+export function rules({ client, network }, { token, bargainer }) {
   const rbac = getOfficialAddress(network, 'RuntimeRBACDefinitions')
   const guardDefs = getOfficialAddress(network, 'GuardControllerDefinitions')
   return {
@@ -68,14 +75,14 @@ export function rules({ client }, { token, bargainer }) {
       { actionType: RoleConfigActionType.ADD_FUNCTION_TO_ROLE, data: encodeAddFunctionToRole(client, rbac, BARGAINER_ROLE, {
         functionSelector: ERC20_TRANSFER, grantedActionsBitmap: 1 << TxAction.SIGN_META_REQUEST_AND_APPROVE }) },
       // The engine checks the signer on both the transfer and the handler it arrives through (requestAndApproveExecution).
-      handlerGrant(client),
+      handlerGrant({ client, network }),
       { actionType: RoleConfigActionType.ADD_FUNCTION_TO_ROLE, data: encodeAddFunctionToRole(client, rbac, EngineBlox.BROADCASTER_ROLE, {
         functionSelector: ERC20_TRANSFER, grantedActionsBitmap: 1 << TxAction.EXECUTE_META_REQUEST_AND_APPROVE }) }
     ]
   }
 }
 
-export function handlerGrant(client) {
+export function handlerGrant({ client, network }) {
   return { actionType: RoleConfigActionType.ADD_FUNCTION_TO_ROLE, data: encodeAddFunctionToRole(client, getOfficialAddress(network, 'RuntimeRBACDefinitions'),
     BARGAINER_ROLE, { functionSelector: GUARD.REQUEST_AND_APPROVE_EXECUTION_SELECTOR, grantedActionsBitmap: 1 << TxAction.SIGN_META_REQUEST_AND_APPROVE }) }
 }

@@ -1,6 +1,6 @@
 # Builder feedback
 
-Notes from building Common Market on Hedera, ENS and Bloxchain. The Hedera escrow and audit topic use testnet. The ENS and treasury experiments used local verification and Sepolia deployment checks. Published proof links are tracked in [the demo notes](docs/demo.md).
+Notes from building Common Market with Hedera, Uniswap, Bloxchain and ENS. Published proof links are tracked in [the demo notes](docs/demo.md).
 
 ## Hedera
 
@@ -30,9 +30,24 @@ Notes from building Common Market on Hedera, ENS and Bloxchain. The Hedera escro
 - The gateway URL for a GET request carries the whole call as hex. Our web framework (Fastify) limits route parameters to 100 characters by default, so the first lookups returned 404 until we raised the limit. A note in the CCIP-read gateway guide would help.
 - ENSIP-25 asks for an ERC-7930 address of the agent registry. Working examples for chains other than Ethereum mainnet would make it easier to check the encoding.
 
+## Uniswap
+
+**What worked well**
+
+- The Base deployment table lists the v3 QuoterV2, SwapRouter02 and WETH addresses for Base Sepolia. We used these to quote against the existing WETH and Circle USDC pools without an API key.
+- Reading all four fee tiers at the same block made the quote comparison reproducible. The pool with the highest output can change with size and liquidity, so the UI shows the expected and minimum USDC for that particular quote.
+- The router can send test USDC directly to the selected agent wallet. One wallet approval covers the funding swap, and the on-chain receipt supplies the exact balance update.
+
+**Where we lost time**
+
+- The v3 addresses and function references are clear. Getting from a QuoterV2 return value to a user-controlled native ETH funding transaction involved assembling the expiry wrapper, minimum output, recipient and ETH refund from several references. A Base Sepolia example that covers that entire path would save time.
+- A funding example could show how to check the recipient’s ERC-20 receipt on Base Sepolia and handle an empty fee tier without hiding good quotes from other pools.
+
+[Funding source](apps/common-market-api/src/uniswap-funding.mjs) · [Funding UI](apps/common-market-app/public/funding.js)
+
 ## Bloxchain
 
-We used `@bloxchain/sdk` 2.0.2 and `@bloxchain/contracts` 2.0.0 with the official Sepolia catalog. The bargaining agent's treasury is a `BasicAccount` in which the agent signs, a relayer submits and the owner sets the rules.
+We used `@bloxchain/sdk` 2.0.2 and `@bloxchain/contracts` 2.0.0 with the official testnet catalog. The bargaining agent's treasury is a `BasicAccount` in which the agent signs, a relayer submits and the owner sets the rules. Base Sepolia lets the treasury use the same test USDC as the market's x402 payments.
 
 **What worked well**
 

@@ -15,6 +15,17 @@ export function createMarketAudit({ env, store, group, loadSdk = () => import('@
     await store.auditRecords.updateOne({ _id: event.id }, { $setOnInsert: { group, topic, round: round._id, message, createdAt: event.createdAt } }, { upsert: true })
   }
 
+  async function recordEscrow(entry, { round, role, action, transaction, quote, approved, agent }) {
+    if (!enabled || !entry.liveAllowed) return
+    const id = 'hedera:' + transaction.hash.toLowerCase()
+    const createdAt = new Date()
+    const message = { version: 1, stage: 'hedera-escrow', market: entry.address, round: String(round), role, action,
+      transaction: transaction.hash, block: transaction.block, source: agent.source,
+      ...(agent.taskId && { taskId: agent.taskId }), ...(quote && { quote }),
+      ...(typeof approved === 'boolean' && { approved }) }
+    await store.auditRecords.updateOne({ _id: id }, { $setOnInsert: { group, topic, round: message.round, message, createdAt } }, { upsert: true })
+  }
+
   async function flush() {
     if (!enabled || pausedUntil > Date.now()) return 0
     return withMarketLock(store, 'hcs:' + group + ':' + topic, 'The audit worker is busy.', async () => {
@@ -31,7 +42,7 @@ export function createMarketAudit({ env, store, group, loadSdk = () => import('@
       }
       if (!batch.length) return 0
       if (batch.length < 4 && batch.length === records.length && Date.now() - batch[0].createdAt < 180000
-        && !batch.some(record => record.message.payment || record.message.stage === 'finished')) return 0
+        && !batch.some(record => record.message.payment || ['finished', 'hedera-escrow'].includes(record.message.stage))) return 0
       const ids = batch.map(item => item._id)
       try {
         const sdk = await loadSdk()
@@ -57,5 +68,5 @@ export function createMarketAudit({ env, store, group, loadSdk = () => import('@
     })
   }
 
-  return { topic: enabled ? topic : null, record, flush, close: () => client?.close() }
+  return { topic: enabled ? topic : null, record, recordEscrow, flush, close: () => client?.close() }
 }
