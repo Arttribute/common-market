@@ -6,7 +6,8 @@ import { parseEnv } from 'node:util'
 
 const origin = new URL(process.env.PUBLIC_API_URL || readFileSync('.market-build/api-url', 'utf8').trim())
 if (origin.protocol !== 'https:' || origin.username || origin.password) throw new Error('Use a public HTTPS API origin.')
-const exported = resolve('apps/common-market-app/out')
+const appDirectory = 'apps/common-market-app'
+const exported = resolve(appDirectory, 'out')
 const target = resolve('.market-build/vercel')
 const output = resolve(target, '.vercel/output')
 const scope = process.env.VERCEL_MARKET_SCOPE || 'arttribute'
@@ -37,11 +38,13 @@ const siteHeaders = {
   ].join('; '),
   'Referrer-Policy': 'strict-origin-when-cross-origin'
 }
-const { dependencies } = JSON.parse(readFileSync('apps/common-market-app/package.json', 'utf8'))
+const { dependencies } = JSON.parse(readFileSync(resolve(appDirectory, 'package.json'), 'utf8'))
 
 rmSync(output, { recursive: true, force: true })
 rmSync(resolve(target, 'vercel.json'), { force: true })
 mkdirSync(output, { recursive: true })
+// Vercel validates the linked project's root even when the build is already in .vercel/output.
+mkdirSync(resolve(target, appDirectory), { recursive: true })
 cpSync(exported, resolve(output, 'static'), { recursive: true })
 writeFileSync(resolve(output, 'config.json'), JSON.stringify({
   version: 3,
