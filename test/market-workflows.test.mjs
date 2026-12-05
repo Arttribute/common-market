@@ -611,7 +611,11 @@ test('a signed chat reads the open member discussion before replying under the c
         assert.match((await post({ channel: 'partners' })).error, /open member discussion/)
         assert.ok((await post({ offerTopic: 'compute' })).action)
         assert.match((await post({})).error, /one contribution/)
-      } else assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel'])
+      } else {
+        assert.deepEqual(options.tools.map(tool => tool.name), ['read_collective_channel'])
+        await onEvent({ type: 'cli_tool_request', requestId: randomUUID(), tool: 'read_collective_channel',
+          args: { before: '2026-12-05T14:10:00.000Z' } }, (_id, value) => assert.equal(value.posts[0].text, topic))
+      }
       return { text: 'The group is discussing a Tuesday 10:00 purchase.' }
     } }
   const desk = createAgentDesk({ group, store, fail, personal, marketReader, platformActions, walletProof,

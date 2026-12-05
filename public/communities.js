@@ -70,10 +70,10 @@ export function createCommunityWorkspace(ui, initial) {
     return request.promise
   }
 
-  async function open(id, access = null, organization = null) {
+  async function open(id, access = null, organization = null, { pane = 'overview', channel = 'discussion' } = {}) {
     roomRequest = null
     Object.assign(state, { id, access, organization, room: null, posts: [], decisions: null, loading: Boolean(id), error: null,
-      pane: 'overview', channel: 'discussion', draft: '' })
+      pane, channel, draft: '' })
     route()
     activate()
     await load()
@@ -484,13 +484,8 @@ export function createCommunityWorkspace(ui, initial) {
     void Promise.allSettled([load(), loadDirectory()])
   }
 
-  async function openConversation(id, channel = 'partners', organization = null) {
-    await open(id, null, organization)
-    if (state.room?.viewer.role) {
-      Object.assign(state, { pane: 'conversation', channel: state.room.viewer.role === 'organization' ? 'partners' : channel })
-      render()
-      await load()
-    }
+  function openConversation(id, channel = 'partners', organization = null) {
+    return open(id, null, organization, { pane: 'conversation', channel })
   }
 
   async function openDecisions(id, proposal) {

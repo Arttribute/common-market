@@ -28,7 +28,9 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
       tool('read_collective', 'Read the charter, owner, moderators and membership rules of a collective. Omit its ID for the open collective. Pass an organization ID if acting through that organization.',
         { collective: string, organization: string }),
       tool('read_collective_channel', 'Read current messages or search back through the selected collective’s discussion or partner desk. Use the returned before cursor for older messages.',
-        { collective: string, channel: { type: 'string', enum: ['discussion', 'partners'] }, before: string, query: string, organization: string }, ['collective', 'channel']),
+        { collective: string, channel: { type: 'string', enum: ['discussion', 'partners'] },
+          before: { type: 'string', description: 'The optional before cursor from an earlier result. Omit it to read the latest messages.' },
+          query: string, organization: string }, ['collective', 'channel']),
       ...(decisions ? [tool('read_collective_decisions', 'Read the proposals, votes and approved buying decisions of a collective you belong to.',
         { collective: string }, ['collective'])] : []),
       tool('find_organization_services', 'Find real services people have published in the organization directory, including their terms and availability.', { query: string }),
@@ -142,7 +144,8 @@ export function createMarketReader({ neighborhood, communities, markets, organiz
         }
         const member = scoped && discussion.proof ? (await walletProof(currentProof?.id))?.wallet : wallet
         if (!member) return scoped ? signIn('Sign in with your member wallet to read this discussion.') : memberAccess()
-        const result = await communities.agentMessages(input.collective, member, input.channel, input)
+        const page = scoped && !/^[a-f0-9]{24}$/.test(input.before ?? '') ? { ...input, before: undefined } : input
+        const result = await communities.agentMessages(input.collective, member, input.channel, page)
         return reply('Read ' + result.posts.length + ' messages from ' + result.title + '.', result,
           [{ ...ref(input.channel, input.collective, 'Open ' + (input.channel === 'discussion' ? 'discussion' : 'partner desk')),
             organization: input.organization }], true)

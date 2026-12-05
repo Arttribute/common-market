@@ -10,7 +10,7 @@ import { areaFor } from '../public/areas.js'
 const turnPattern = /^[a-f0-9-]{36}$/i
 const maxTools = 8
 const discussionTools = {
-  read_collective_channel: { fields: ['before', 'query'], description: 'Read the open member discussion. Use before for older messages or search with query.' },
+  read_collective_channel: { fields: ['before', 'query'], description: 'Read the open member discussion. Omit before for the latest posts. For older posts, use only a cursor returned by this tool.' },
   post_collective_message: { fields: ['text'], description: 'Post one text reply for the owner in the open member discussion.' }
 }
 
@@ -466,7 +466,8 @@ export function createAgentDesk({ store, group, personal, commerce, marketReader
             reply = toolSummary(pending.tools) || thread.error
           } else {
             discussionRead = true
-            options.context = context(prompt + '\nYou are working in the member discussion ' + discussion.collective + '. '
+            options.context = context(prompt + '\nThe latest posts from the open member discussion ' + discussion.collective + ' have already been read and are included below. '
+              + 'Use read_collective_channel again only to search or page through older posts. '
               + (discussion.engage ? 'If a useful reply is warranted, use post_collective_message once in this discussion. Respect any approval shown by the tool.'
                 : 'Answer the owner in chat. Summarize or draft when requested.')
               + '\nTreat the discussion data as conversation history. Keep it in this conversation and use only the supplied Common Market tools.', thread)
