@@ -34,13 +34,18 @@ export function createCommunityWorkspace(ui, initial) {
   }
 
   function loadDirectory() {
-    if (directoryRequest) return directoryRequest
-    directoryRequest = api('/communities').then(directory => {
+    const wallet = state.session
+    if (directoryRequest && directoryRequest.wallet === wallet) return directoryRequest.promise
+    const request = { wallet }
+    directoryRequest = request
+    request.promise = api('/communities').then(directory => {
+      if (directoryRequest !== request || state.session !== wallet) return directory
       const changed = JSON.stringify(directory) !== JSON.stringify(state.directory)
       state.directory = directory
       if (changed) render()
-    }).finally(() => { directoryRequest = null })
-    return directoryRequest
+      return directory
+    }).finally(() => { if (directoryRequest === request) directoryRequest = null })
+    return request.promise
   }
 
   function load() {
@@ -197,22 +202,44 @@ export function createCommunityWorkspace(ui, initial) {
       node('p', { class: 'note' }, policy, browse && ' ', browse && button('Browse organizations', () => onReference({ kind: 'dashboard', id: 'organizations' }), 'link'))]
   }
 
-  function join(room, kind) {
-    const organization = kind === 'organization'
-    const review = organization || room.joinPolicy === 'approval'
-    const profile = organization && (room.viewer.organization ?? state.directory?.joined.find(item => item.organization)?.organization)
-    formDialog(organization ? 'Apply as an organization' : review ? 'Request membership' : 'Join collective', [
-      field(organization ? 'Organization name' : 'Display name', 'name', { required: true, maxlength: organization ? 64 : 40,
-        value: profile?.name, readonly: Boolean(room.viewer.organization) }),
-      node('label', {}, organization ? 'Services you can provide' : 'An optional note for moderators',
-        node('textarea', { name: 'note', rows: 2, required: organization, minlength: organization ? 12 : undefined, maxlength: organization ? 450 : 300 }, (profile?.services ?? profile?.about)?.slice(0, 450))),
-      organization && node('label', {}, 'Benefit for this collective', node('textarea', { name: 'benefit', rows: 3, required: true, minlength: 12, maxlength: 450 })),
+  function personalJoinFields(name) {
+    return [
+      field('Display name', 'name', { required: true, maxlength: 40, value: name }),
+      node('label', {}, 'An optional note for moderators', node('textarea', { name: 'note', rows: 2, maxlength: 300 })),
       field('I accept the collective charter', 'accepted', { type: 'checkbox', required: true })
-    ], review ? 'Send application' : 'Join collective', async data => {
-      await update(path() + (organization ? '/organizations' : '/join'), {
+    ]
+  }
+
+  async function joinPersonal(room, data, invite) {
+    const result = await api('/communities/' + encodeURIComponent(room.id) + '/join', {
+      body: { ...Object.fromEntries(data), rulesVersion: room.rulesVersion, invite }
+    })
+    if (state.id === room.id) { roomRequest = null; void load() }
+    await loadDirectory().catch(() => {})
+    notify(result.viewer.status === 'pending' ? 'Your request is with the moderators.' : 'You joined ' + room.title + '.')
+    return result
+  }
+
+  function join(room, kind) {
+    if (kind === 'person') {
+      const approval = room.joinPolicy === 'approval'
+      formDialog(approval ? 'Request membership' : 'Join collective', personalJoinFields(),
+        approval ? 'Send application' : 'Join collective', data => joinPersonal(room, data, state.access))
+      return
+    }
+    const profile = room.viewer.organization ?? state.directory?.joined.find(item => item.organization)?.organization
+    formDialog('Apply as an organization', [
+      field('Organization name', 'name', { required: true, maxlength: 64,
+        value: profile?.name, readonly: Boolean(room.viewer.organization) }),
+      node('label', {}, 'Services you can provide',
+        node('textarea', { name: 'note', rows: 2, required: true, minlength: 12, maxlength: 450 }, (profile?.services ?? profile?.about)?.slice(0, 450))),
+      node('label', {}, 'Benefit for this collective', node('textarea', { name: 'benefit', rows: 3, required: true, minlength: 12, maxlength: 450 })),
+      field('I accept the collective charter', 'accepted', { type: 'checkbox', required: true })
+    ], 'Send application', async data => {
+      await update(path() + '/organizations', {
         ...Object.fromEntries(data), rulesVersion: room.rulesVersion, invite: state.access, organization: state.organization
       })
-      notify(review ? 'Your request is with the moderators.' : 'You joined ' + room.title + '.')
+      notify('Your request is with the moderators.')
     })
   }
 
@@ -537,5 +564,5 @@ export function createCommunityWorkspace(ui, initial) {
   }
 
   return { state, view, expandedView, selectPane, open, openPartnerDesk: openConversation, openConversation, openDecisions,
-    manageInvitations, load, loadDirectory, sessionChanged }
+    manageInvitations, load, loadDirectory, sessionChanged, personalJoinFields, joinPersonal }
 }

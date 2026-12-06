@@ -9,6 +9,7 @@ import { createCommunityWorkspace } from './communities.js'
 import { createDeskUI } from './agent-desk.js'
 import { createPurchases } from './purchases.js'
 import { createFunding } from './funding.js'
+import { createOnboarding } from './onboarding.js'
 import { areas, areaFor, areaForPlot } from './areas.js'
 import { sessionMessage } from './session.js'
 import { landscapes } from './buildings.js'
@@ -34,8 +35,11 @@ const arrival = new URL(location.href)
 const initialTab = arrival.searchParams.has('orgInvite') ? 'market' : arrival.searchParams.get('tab')
 const visitorInvitation = arrival.searchParams.has('invite') ? null : previewInvitation(arrival)
 let guestSeed = crypto.randomUUID()
+let firstTownVisit = true
 try {
-  guestSeed = localStorage.getItem('common-market-guest') || guestSeed
+  const previousVisit = localStorage.getItem('common-market-guest')
+  firstTownVisit = !previousVisit
+  guestSeed = previousVisit || guestSeed
   localStorage.setItem('common-market-guest', guestSeed)
 } catch { /* The current visit can use its own seed. */ }
 const state = {
@@ -89,10 +93,11 @@ let replayLine
 let purchaseView = { data: null, drafts: [], loading: false, error: null }
 let purchaseFocus
 let organizationsState = { mine: [], public: [] }
+let organizationsWallet
 let organizationInvitation = arrival.searchParams.get('orgInvite')
 const seenOffers = new Map()
 const funding = createFunding({ api, node, button, field, select: choice, modal, inlineForm, notify, provider, switchChain,
-  isOpen: body => dialog.open && dialog.contains(body), onConnect: connectPersonalAgent })
+  dialog, onConnect: connectPersonalAgent })
 const purchases = createPurchases({ api, node, button, field, modal, actions, card, notify, formDialog, inlineForm, select: choice,
   iconButton, menu, callout, section, empty, badge, rows, lead,
   hasAccount: () => Boolean(linkedAccount?.verified), onConnect: connectPersonalAgent, connectExternal: connectExternalCommerce,
@@ -147,13 +152,12 @@ try {
   if (saved && /^0x[0-9a-f]{40}$/i.test(saved.wallet)) externalAgent = saved
 } catch { /* An external agent can be configured later. */ }
 const commonsSite = 'https://www.agentcommons.io'
-const guide = { hidden: false, practised: false, buyingAgent: null, backgroundAgent: null, skipped: [] }
+const guide = { hidden: false, practised: false, buyingAgent: null }
 try {
   const saved = JSON.parse(localStorage.getItem('common-market-guide') || '{}')
   guide.hidden = saved.hidden === true
   guide.practised = saved.practised === true
-  for (const key of ['buyingAgent', 'backgroundAgent']) if (typeof saved[key] === 'string') guide[key] = saved[key]
-  if (Array.isArray(saved.skipped)) guide.skipped = saved.skipped.filter(value => typeof value === 'string')
+  if (typeof saved.buyingAgent === 'string') guide.buyingAgent = saved.buyingAgent
 } catch { /* A new visitor can start without storage. */ }
 const catalog = $('#catalog')
 const collectivePanel = $('#collective-panel')
@@ -683,11 +687,46 @@ const communityWorkspace = createCommunityWorkspace({ node, title, section, card
 }, { id: arrival.searchParams.get('room'), access: arrival.searchParams.get('access'), organization: arrival.searchParams.get('organization'),
   pane: arrival.searchParams.get('pane'), channel: arrival.searchParams.get('channel') })
 
-function preferencesKey(wallet = state.wallet) {
+const onboarding = createOnboarding({
+  node, button, choice, inlineForm, modal, api, commonsLink, beginAgentSignIn, organizationFields, serviceFields,
+  createOrganization, saveService: saveOrganizationService,
+  close: () => dialog.close(), isOpen: contents => dialog.open && dialog.contains(contents), refresh: render,
+  context: () => ({
+    wallet: state.session, walletConnected: Boolean(state.wallet), canSign: Boolean(provider), canConnectAgent: state.config?.commonsSignIn,
+    interests: neighborhoodPreferences().interests, agent: personalAgent?.agent, account: linkedAccount,
+    area: currentView?.area.id, memberships: communityWorkspace.state.directory?.joined ?? [],
+    invitation: !communityWorkspace.state.organization && communityWorkspace.state.access && communityWorkspace.state.id
+      ? { id: communityWorkspace.state.id, access: communityWorkspace.state.access } : null,
+    organizations: organizationsWallet === state.session ? organizationsState.mine : null
+  }),
+  signIn: () => signInToMarket({ keepForm: true }),
+  interestsFields, saveInterests,
+  selectAgent: (agents, id) => usePersonalAgent(null, agents, id, { fromSetup: true }),
+  directory: communityWorkspace.loadDirectory,
+  joinFields: () => communityWorkspace.personalJoinFields(appearance.name),
+  joinCollective: communityWorkspace.joinPersonal,
+  browseCollectives: () => communityWorkspace.open(null),
+  browseBuys: room => {
+    if (room) state.district = room.area
+    state.forumPane = 'bargaining'
+    selectedBargain = null
+    return selectTab('forum')
+  },
+  authorizeBuy: room => configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id), { collective: room.id }),
+  fundAgent: () => openAgentFunding(),
+  organizations: loadOrganizations,
+  openSupplier: async org => {
+    state.marketMode = 'organizations'
+    await selectTab('market')
+    if (org) findPartnerCollective(organizationsState.mine.find(item => item.id === org.id) ?? org)
+  }
+})
+
+function preferencesKey(wallet = state.wallet ?? state.session) {
   return 'common-market-neighborhood:' + (wallet?.toLowerCase() || 'visitor')
 }
 
-function neighborhoodPreferences(wallet = state.wallet) {
+function neighborhoodPreferences(wallet = state.wallet ?? state.session) {
   try {
     const saved = JSON.parse(localStorage.getItem(preferencesKey(wallet)) || '{}')
     const follows = Array.isArray(saved.follows)
@@ -994,45 +1033,27 @@ function saveGuide(update) {
 
 function gettingStarted(map) {
   if (guide.hidden) return null
-  const agent = personalAgent?.agent.id
-  if (!agent && !guide.practised) return node('section', { class: 'card welcome-card', 'aria-label': 'Getting started' },
+  const role = onboarding.currentRole()
+  if (!role && !state.session && !state.wallet && !personalAgent && !guide.practised) return node('section', { class: 'card welcome-card', 'aria-label': 'Getting started' },
     node('h2', {}, 'Buy together, through your agent'),
     node('p', {}, 'Your agent finds people who need the same thing, bargains as a group and pays only within the limit you set.'),
-    node('small', {}, map.inviterPlot ? 'Practise in the neighborhood you were invited to.' : 'Start with a practice run. No wallet or sign-in needed.'),
-    actions(button('Try a group buy', openPractice, { variant: 'primary', icon: 'play' }),
-      button('Connect my agent', connectPersonalAgent, 'outline'),
-      button('Skip', () => { saveGuide({ practised: true }); render() }, 'link')))
-  const steps = [
-    { id: 'connect', complete: Boolean(agent), title: 'Meet your buying agent', label: linkedAccount ? 'Choose my agent' : 'Connect my agent',
-      action: connectPersonalAgent, help: 'Sign in with Agent Commons. Your agent compares live offers and buys for you, alone or with a group.' },
-    { id: 'buying', complete: Boolean(agent && guide.buyingAgent === agent), title: 'Start with something you need', label: 'Plan a purchase',
-      action: startFirstPurchase, help: 'Choose a service and a budget. Your agent will prepare terms for you to review.' },
-    // Counted before an agent connects too, so the step count stays the same on the usual Agent Commons path.
-    ...(!agent || linkedAccount?.verified ? [{ id: 'background', complete: guide.backgroundAgent === agent, title: 'Put your agent to work', label: 'Delegate a group buy',
-      action: () => configureCollectiveBuying(encodeURIComponent(personalAgent.agent.id)),
-      help: 'Give your agent a quantity and price cap. It can find a buy, vote and join the bargain on your behalf.' }] : [])
-  ]
-  const next = steps.find(step => !step.complete && !guide.skipped.includes(step.id))
+    map.inviterPlot && node('small', {}, 'Get started in the neighborhood you were invited to.'),
+    actions(button('Start setup', onboarding.welcome, { variant: 'primary', icon: 'arrow-right' }),
+      button('Try a group buy', openPractice, 'outline')))
+  const next = onboarding.next()
   if (!next) return null
-  const done = steps.filter(step => step.complete).length
-  const position = steps.indexOf(next) + 1
-  const bar = node('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(steps.length),
-    'aria-valuenow': String(done), 'aria-label': 'Getting started progress' }, node('i'))
-  bar.firstChild.style.width = done / steps.length * 100 + '%'
   return node('section', { class: 'card', 'aria-label': 'Getting started' },
-    node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, next.title), node('small', {}, 'Step ' + position + ' of ' + steps.length)),
-    menu([
-      next.id !== 'connect' && { label: 'Skip this step', icon: 'skip-forward', onSelect: () => { saveGuide({ skipped: [...guide.skipped, next.id] }); render() } },
-      { label: 'Hide guide', icon: 'eye-off', onSelect: () => { saveGuide({ hidden: true }); render() } }
-    ], { label: 'Guide options', size: 'sm' })),
-    node('p', {}, next.help), bar,
-    node('div', { class: 'btn-group' }, button(next.label, next.action, { variant: 'primary' }),
-      next.id === 'connect' ? button('Browse services', () => openDeskReference({ kind: 'dashboard', id: 'market' }), 'ghost')
-        : button('Find a collective', () => communityWorkspace.open(null), 'ghost')))
+    node('div', { class: 'card-row' }, node('div', {}, node('strong', {}, next.title),
+      node('small', {}, (role === 'supplier' ? 'Supplier' : 'Buyer') + ' setup · Step ' + next.position + ' of ' + next.total)),
+    menu([{ label: 'Switch setup', icon: 'repeat', onSelect: onboarding.welcome },
+      { label: 'Hide guide', icon: 'eye-off', onSelect: () => { saveGuide({ hidden: true }); render() } }], { label: 'Guide options', size: 'sm' })),
+    node('p', {}, next.copy),
+    actions(button('Continue setup', () => onboarding.open(), { variant: 'primary', icon: 'arrow-right' }),
+      next.id === 'buy' && guide.buyingAgent !== personalAgent?.agent.id && button('Plan a purchase', startFirstPurchase, 'ghost')))
 }
 
 function reopenGuide() {
-  saveGuide({ hidden: false, practised: false, skipped: [] })
+  saveGuide({ hidden: false })
   render()
 }
 
@@ -1059,7 +1080,7 @@ async function openPractice() {
       list([['List price', usdc(product.listPrice)], ['Example group offer', usdc(quote)], ['Your cap', usdc(cap)],
         ['Your agent’s decision', accepted ? 'Accept within your limit' : 'Decline above your limit']]),
       node('p', {}, 'In a real buy, the supplier quotes against the group’s funded demand. Each agent checks the final price against its own limit.'),
-      actions(button('Connect my agent', connectPersonalAgent, 'primary'),
+      actions(button('Start setup', () => onboarding.open('buyer'), 'primary'),
         button('Browse live services', () => { dialog.close(); openCatalog() }, 'outline'))))
     return { keepOpen: true }
   }, form => {
@@ -1106,7 +1127,7 @@ async function startFirstPurchase() {
   })
 }
 
-async function usePersonalAgent(token, agents, agentId) {
+async function usePersonalAgent(token, agents, agentId, { fromSetup = false } = {}) {
   const details = token ? await api('/personal-agents/' + encodeURIComponent(agentId), { token })
     : await api('/commons/agent', { body: { agentId } })
   if (!token && linkedAccount) linkedAccount.agent = agentId
@@ -1114,6 +1135,7 @@ async function usePersonalAgent(token, agents, agentId) {
   agentDesk.sync()
   render()
   if (!token) void syncSharedAgent()
+  if (fromSetup) return
   if (!token && linkedAccount?.verified && await resumePurchaseReview()) return
   await personalAgentSetup()
 }
@@ -1159,6 +1181,10 @@ async function connectPersonalAgent() {
     return
   }
   if (!state.config.commonsSignIn) { connectWithProjectKey(); return }
+  beginAgentSignIn()
+}
+
+function beginAgentSignIn() {
   // The account service returns to the legacy root entry URL, which preserves the town's query.
   const returnTo = '/' + location.search
   location.assign('/api/commons/connect?return=' + encodeURIComponent(returnTo))
@@ -1188,13 +1214,16 @@ async function restoreCommonsAgent() {
     history.replaceState(null, '', url)
   }
   if (status === 'error') notify('Agent Commons sign-in did not finish. You can connect again.', true)
-  if (status === 'connected' && account) { await connectPersonalAgent(); return }
-  if (!account?.agent) return
-  const [details, { agents }] = await Promise.all([api('/personal-agents/' + encodeURIComponent(account.agent)), api('/personal-agents')])
-  personalAgent = { ...details, catalog: agents, token: null }
-  agentDesk.sync()
-  render()
-  void syncSharedAgent()
+  const fromSetup = onboarding.returnedFromAgentSignIn(status)
+  if (status === 'connected' && account && !fromSetup) { await connectPersonalAgent(); return }
+  if (account?.agent) {
+    const [details, { agents }] = await Promise.all([api('/personal-agents/' + encodeURIComponent(account.agent)), api('/personal-agents')])
+    personalAgent = { ...details, catalog: agents, token: null }
+    agentDesk.sync()
+    render()
+    void syncSharedAgent()
+  }
+  if (fromSetup) await onboarding.open('buyer')
 }
 
 async function syncSharedAgent(settings, prompt = false) {
@@ -1445,30 +1474,60 @@ async function loadOrganizations() {
   const directory = await api('/organizations')
   if (session !== state.session) return
   organizationsState = directory
-  if (state.tab === 'market' && state.marketMode === 'organizations') render()
+  organizationsWallet = session
+  if ((state.tab === 'market' && state.marketMode === 'organizations') || (state.tab === 'home' && onboarding.currentRole() === 'supplier')) render()
+  return directory
+}
+
+function organizationFields() {
+  return [
+    field('Organization name', 'name', { minlength: 2, maxlength: 64, required: true }),
+    node('label', {}, 'What will you offer?', node('textarea', { name: 'about', minlength: 12, maxlength: 650, rows: 3, required: true }))
+  ]
+}
+
+async function createOrganization(data) {
+  const owner = state.session
+  const org = await api('/organizations', { body: Object.fromEntries(data) })
+  if (owner === state.session) {
+    organizationsState = { ...organizationsState, mine: [{ ...org, affiliations: [] },
+      ...(organizationsWallet === owner ? organizationsState.mine : [])] }
+    organizationsWallet = owner
+    render()
+  }
+  return org
 }
 
 async function newOrganization() {
   if (!await signInToMarket()) return
-  formDialog('Create a shared organization', [
-    field('Organization name', 'name', { minlength: 2, maxlength: 64, required: true }),
-    node('label', {}, 'What will you offer?', node('textarea', { name: 'about', minlength: 12, maxlength: 650, rows: 3, required: true }))
-  ], 'Create organization', async data => {
-    await api('/organizations', { body: Object.fromEntries(data) })
-    await loadOrganizations()
-  })
+  formDialog('Create a shared organization', organizationFields(), 'Create organization', createOrganization)
 }
 
-function updateOrganizationService(org, service) {
-  formDialog(service ? 'Edit service' : 'Add service', [
+function serviceFields(service, { publish = true } = {}) {
+  return [
     field('Service name', 'name', { minlength: 2, maxlength: 60, required: true, value: service?.name }),
     node('label', {}, 'Description', node('textarea', { name: 'about', minlength: 12, maxlength: 500, rows: 3, required: true }, service?.about)),
     field('Pricing and availability', 'terms', { maxlength: 250, value: service?.terms }),
-    field('Publish in the public service directory', 'published', { type: 'checkbox', checked: service?.published === true })
-  ], 'Save service', async data => {
-    await api('/organizations/' + org.id + '/services', { body: { ...Object.fromEntries(data), id: service?.id, published: data.has('published') } })
-    await loadOrganizations()
-  })
+    publish && field('Publish in the public service directory', 'published', { type: 'checkbox', checked: service?.published === true })
+  ]
+}
+
+async function saveOrganizationService(org, service, data, published = data.has('published')) {
+  const owner = state.session
+  const saved = await api('/organizations/' + org.id + '/services', { body: { ...Object.fromEntries(data), id: service?.id, published } })
+  if (owner !== state.session) return
+  const current = organizationsState.mine.find(item => item.id === org.id) ?? org
+  const update = { ...current, services: [...current.services.filter(item => item.id !== saved.id), saved] }
+  const directory = organizationsState.public.filter(item => item.id !== org.id)
+  const publicServices = update.services.filter(item => item.published)
+  organizationsState = { mine: organizationsState.mine.map(item => item.id === org.id ? update : item), public: publicServices.length
+    ? [{ id: org.id, name: org.name, about: org.about, services: publicServices }, ...directory] : directory }
+  render()
+}
+
+function updateOrganizationService(org, service) {
+  formDialog(service ? 'Edit service' : 'Add service', serviceFields(service), 'Save service',
+    data => saveOrganizationService(org, service, data))
 }
 
 async function inviteCoOwner(org) {
@@ -1509,28 +1568,31 @@ async function acceptCoOwner() {
   notify('You joined as a co-owner.')
 }
 
-function organizationCard(org, directory) {
-  function chooseCollective() {
-    const previous = new Set(org.affiliations.map(room => room.id))
-    const available = directory.public.filter(room => room.organizations && !previous.has(room.id) && (room.partnerPolicy !== 'selected'
-      || room.welcome?.organizations?.some(item => item.id === org.id)
-      || room.welcome?.services?.some(item => item.organization === org.id && org.services.some(service => service.id === item.id && service.published))))
-    formDialog('Find a collective for ' + org.name, [
-      available.length > 0 && choice('Public collective', 'collective', [['', 'Choose a collective'], ...available.map(room => [room.id, room.title])]),
-      field('Or paste an organization invitation', 'invite', { type: 'url' })
-    ], 'Review charter', async data => {
-      if (data.get('invite')) {
-        const link = new URL(data.get('invite'))
-        const room = link.searchParams.get('room')
-        const token = link.searchParams.get('access')
-        if (link.origin !== location.origin || !room || !token) throw new Error('Choose a Common Market invitation.')
-        await communityWorkspace.open(room, token, org.id)
-      } else {
-        if (!data.get('collective')) throw new Error('Choose a collective or provide an invitation.')
-        await communityWorkspace.open(data.get('collective'), null, org.id)
-      }
-    })
-  }
+function findPartnerCollective(org) {
+  const directory = communityWorkspace.state.directory ?? { public: [] }
+  const previous = new Set(org.affiliations.map(room => room.id))
+  const available = directory.public.filter(room => room.organizations && !previous.has(room.id) && (room.partnerPolicy !== 'selected'
+    || room.welcome?.organizations?.some(item => item.id === org.id)
+    || room.welcome?.services?.some(item => item.organization === org.id && org.services.some(service => service.id === item.id && service.published))))
+  formDialog('Find a collective for ' + org.name, [
+    available.length > 0 && choice('Public collective', 'collective', [['', 'Choose a collective'], ...available.map(room => [room.id, room.title])]),
+    !available.length && node('p', {}, 'There are no open applications for this organization. Use a partner invitation from a collective to continue.'),
+    field(available.length ? 'Or paste an organization invitation' : 'Organization invitation', 'invite', { type: 'url', required: !available.length })
+  ], 'Review charter', async data => {
+    if (data.get('invite')) {
+      const link = new URL(data.get('invite'))
+      const room = link.searchParams.get('room')
+      const token = link.searchParams.get('access')
+      if (link.origin !== location.origin || !room || !token) throw new Error('Choose a Common Market invitation.')
+      await communityWorkspace.open(room, token, org.id)
+    } else {
+      if (!data.get('collective')) throw new Error('Choose a collective or provide an invitation.')
+      await communityWorkspace.open(data.get('collective'), null, org.id)
+    }
+  })
+}
+
+function organizationCard(org) {
   return node('section', { class: 'card' },
     node('div', { class: 'card-row' }, Tile({ icon: 'building-2', label: org.name, color: tileColor(org.id), size: 40 }),
       node('div', {}, node('strong', {}, org.name), node('small', {}, org.owners.length + (org.owners.length === 1 ? ' owner' : ' co-owners')
@@ -1548,11 +1610,12 @@ function organizationCard(org, directory) {
         : room.storefront ? 'Storefront published' : 'Approved partner', undefined, () => communityWorkspace.open(room.id, null, org.id),
       lead(room.title, 'landmark', room.id)))
     ], false),
-    button('Find a collective', chooseCollective, { variant: 'outline', icon: 'search', block: true }))
+    button('Find a collective', () => findPartnerCollective(org), { variant: 'outline', icon: 'search', block: true }))
 }
 
 function organizationWorkspace() {
   const directory = communityWorkspace.state.directory ?? { joined: [], public: [] }
+  const mine = organizationsWallet === state.session ? organizationsState.mine : []
   const connected = directory.joined.filter(room => room.organization)
   const joined = new Set(directory.joined.map(room => room.id))
   const open = directory.public.filter(room => room.organizations && !joined.has(room.id))
@@ -1572,9 +1635,9 @@ function organizationWorkspace() {
       button('Sign in with wallet', signInToMarket, { variant: 'outline', size: 'sm' }), { icon: 'lock' }),
     section('Your organizations', null, iconButton('Create an organization', 'plus', newOrganization, { size: 'sm' }),
       menu([{ label: 'Open an invitation link', icon: 'link', onSelect: invite }], { label: 'More organization actions', size: 'sm' })),
-    organizationsState.mine.length ? organizationsState.mine.map(org => organizationCard(org, directory))
+    mine.length ? mine.map(organizationCard)
       : node('div', { class: 'empty' }, node('p', {}, 'Create an organization to offer services to collectives.'),
-        button('Create organization', newOrganization, { variant: 'outline', size: 'sm', icon: 'plus', class: 'mt-3' })),
+        button('Set up as a supplier', () => onboarding.open('supplier'), { variant: 'primary', size: 'sm', icon: 'store', class: 'mt-3' })),
     connected.length > 0 && section('Applications', count(connected.length)),
     connected.length > 0 && rows(connected.map(room => row(room.title,
       room.membership === 'pending' ? 'Awaiting moderator approval'
@@ -1744,10 +1807,6 @@ function configureBackground(id, settings, onSaved) {
       topics: data.get('topics').split(',').map(value => value.trim()).filter(Boolean), instructions: data.get('instructions'),
       replies: data.has('replies'), initiative: data.has('initiative'), votes: data.has('votes'), escrowAccept: data.has('escrowAccept'),
       learn: data.has('learn'), notes: data.get('notes') || null, knowledge: data.get('knowledge') || null } })
-    if (saved.enabled && personalAgent && encodeURIComponent(personalAgent.agent.id) === id && guide.backgroundAgent !== personalAgent.agent.id) {
-      saveGuide({ backgroundAgent: personalAgent.agent.id })
-      render()
-    }
     onSaved?.(saved)
     notify(saved.enabled ? 'Background activity is on.' : 'Background settings saved.')
   }, form => {
@@ -1825,7 +1884,7 @@ async function configureCollectiveBuying(id, selected = {}, onSaved) {
     const { triggers, interval, topics, instructions, replies, initiative, votes, escrowAccept, learn, notes, knowledge } = settings
     const saved = await api(path, { body: { access: 'background', enabled: true, triggers, interval, topics, instructions,
       replies, initiative, votes, escrowAccept, learn, notes, knowledge, buying } })
-    if (personalAgent && encodeURIComponent(personalAgent.agent.id) === id) saveGuide({ backgroundAgent: personalAgent.agent.id })
+    if (personalAgent && encodeURIComponent(personalAgent.agent.id) === id) onboarding.finishedBuying()
     notify('Buying plan authorized. Your agent is looking for its next action.')
     const current = await api(path + '/check', { body: {} }).catch(() => saved)
     render()
@@ -1844,7 +1903,16 @@ async function configureCollectiveBuying(id, selected = {}, onSaved) {
       summary.replaceChildren(node('div', {}, node('strong', {}, 'One purchase up to ' + usdc(maximum)),
         node('p', {}, 'Your agent can vote and join a buying round in collectives whose charter you’ve accepted.'),
         node('small', {}, wallet.balance === null ? 'Wallet balance will be checked before joining.' : 'Wallet balance ' + usdc(Number(wallet.balance))),
-        (wallet.balance === null || Number(wallet.balance) < maximum) && button('Fund this wallet', () => openAgentFunding({ address: wallet.address, required: maximum }), 'link')))
+        (wallet.balance === null || Number(wallet.balance) < maximum) && button('Fund this wallet', () => openAgentFunding({
+          address: wallet.address, required: maximum,
+          onBalances: balances => {
+            const funded = balances.find(item => item.id === wallet.id)
+            if (funded && funded.balance !== wallet.balance) {
+              wallet.balance = funded.balance
+              update()
+            }
+          }
+        }), 'link')))
     }
     form.addEventListener('input', update)
     update()
@@ -1952,9 +2020,7 @@ async function checkAgentOffers() {
   }
 }
 
-function editInterests() {
-  const preferences = neighborhoodPreferences()
-  const interests = preferences.interests.length ? preferences.interests : (linkedAccount?.previous?.interests ?? [])
+function interestsFields(interests) {
   const label = field('Interests', 'interests', { value: interests.join(', '), maxlength: 396,
     placeholder: 'Add your own, separated by commas' })
   const input = label.querySelector('input')
@@ -1969,12 +2035,21 @@ function editInterests() {
   }
   input.addEventListener('input', showSelection)
   showSelection()
-  formDialog('Your interests', [
-    node('p', {}, 'Interests help you find collectives and people nearby. They stay in this browser.'),
-    node('div', { class: 'chips', role: 'group', 'aria-label': 'Suggested interests' }, chips),
-    label
-  ], 'Save interests', () => {
-    saveNeighborhood({ ...preferences, interests: normalizeInterests(topics()) })
+  return [node('div', { class: 'chips', role: 'group', 'aria-label': 'Suggested interests' }, chips), label]
+}
+
+function saveInterests(data, { requireInterest = false } = {}) {
+  const interests = normalizeInterests(data.get('interests').split(',').map(value => value.trim()).filter(Boolean))
+  if (requireInterest && !interests.length) throw new Error('Choose at least one interest or add your own.')
+  saveNeighborhood({ ...neighborhoodPreferences(), interests })
+}
+
+function editInterests() {
+  const preferences = neighborhoodPreferences()
+  const interests = preferences.interests.length ? preferences.interests : (linkedAccount?.previous?.interests ?? [])
+  formDialog('Your interests', [node('p', {}, 'Interests help you find collectives and people nearby. They stay in this browser.'),
+    ...interestsFields(interests)], 'Save interests', data => {
+    saveInterests(data)
     notify('Neighborhood updated.')
   })
 }
@@ -2581,11 +2656,16 @@ async function checkChainActivity() {
 
 function modal(heading, contents, { wide = false } = {}) {
   closeMenus()
-  $('#dialog-title').textContent = heading
+  const title = $('#dialog-title')
+  title.textContent = heading
   $('#dialog-content').replaceChildren(contents)
   dialog.classList.toggle('is-wide', wide)
   if (!dialog.open) dialog.showModal()
   $('#dialog-content').scrollTop = 0
+  if (contents.classList?.contains('onboarding')) {
+    title.tabIndex = -1
+    title.focus({ preventScroll: true })
+  }
 }
 
 function field(label, name, attrs = {}) {
@@ -2703,6 +2783,7 @@ async function authenticateWallet(keepForm) {
   state.session = result.wallet
   communityWorkspace.sessionChanged(state.session)
   void syncSharedAgent()
+  render()
   queueSync('land')
   return state.session
 }
@@ -2943,7 +3024,8 @@ function home(map) {
       personalAgent && linkedAccount?.verified && { label: 'Agent in the world', icon: 'map-pin', onSelect: sharedAgentSettings },
       { label: 'Share this district', icon: 'share-2', onSelect: shareDistrict },
       { label: 'Customize building', icon: 'paintbrush', onSelect: () => openWorkshop('building') },
-      (guide.hidden || guide.skipped.length > 0) && { label: 'Show getting started', icon: 'list-checks', onSelect: reopenGuide }
+      { label: 'Offer a service', icon: 'store', onSelect: () => onboarding.open('supplier') },
+      guide.hidden && { label: 'Show getting started', icon: 'list-checks', onSelect: reopenGuide }
     ], { label: 'Home actions' })),
     visitNotice(map),
     starter,
@@ -3915,11 +3997,12 @@ function syncTabs() {
 
 function renderWallet() {
   const wallet = $('#wallet')
-  if (state.wallet) {
+  const address = state.wallet ?? state.session
+  if (address) {
     wallet.className = 'wallet-button'
-    wallet.replaceChildren(node('span', { class: 'wallet-dot' }), node('span', { class: 'wallet-label' }, short(state.wallet)), icon('chevron-down', { size: 14 }))
+    wallet.replaceChildren(node('span', { class: 'wallet-dot' }), node('span', { class: 'wallet-label' }, short(address)), icon('chevron-down', { size: 14 }))
     wallet.setAttribute('aria-haspopup', 'menu')
-    wallet.setAttribute('aria-label', 'Wallet ' + short(state.wallet))
+    wallet.setAttribute('aria-label', 'Wallet ' + short(address))
   } else {
     wallet.className = 'wallet-button is-connect'
     wallet.replaceChildren(icon('wallet', { size: 15 }), node('span', { class: 'wallet-label' }, 'Connect', node('span', { class: 'wallet-label-rest' }, ' wallet')))
@@ -4061,11 +4144,13 @@ $('#map-regions').addEventListener('click', switchDistrict)
 $('#workspace-collapse').addEventListener('click', () => { setWorkspaceVisible(false); $('#workspace-toggle').focus() })
 $('#workspace-toggle').addEventListener('click', () => { setWorkspaceVisible(true); $('#workspace-collapse').focus() })
 $('#wallet').addEventListener('click', event => {
-  if (!state.wallet) { void task(connectWallet); return }
+  const wallet = state.wallet ?? state.session
+  if (!wallet) { void task(connectWallet); return }
   showMenu(event.currentTarget, [
-    { heading: short(state.wallet) + (state.session ? ' · Signed in' : '') },
-    { label: 'Copy address', icon: 'copy', onSelect: async () => { await navigator.clipboard.writeText(state.wallet); notify('Address copied.') } },
+    { heading: short(wallet) + (state.session ? ' · Signed in' : '') },
+    { label: 'Copy address', icon: 'copy', onSelect: async () => { await navigator.clipboard.writeText(wallet); notify('Address copied.') } },
     !state.session && { label: 'Sign in to the market', icon: 'log-in', onSelect: signInToMarket },
+    linkedAccount?.verified && { label: 'Fund agent wallet', icon: 'wallet', onSelect: () => openAgentFunding() },
     { label: 'Your public profile', icon: 'id-card', onSelect: myProfile },
     { label: 'Invite someone', icon: 'user-plus', onSelect: inviteSomeone }
   ], { label: 'Wallet', onError: error => notify(error.message, true) })
@@ -4112,6 +4197,8 @@ void (async () => {
     } else state.session = session.wallet
     communityWorkspace.sessionChanged(state.session)
     await refresh()
+    if (firstTownVisit && !state.session && state.tab === 'home' && !dialog.open
+      && !['area', 'room', 'orgInvite', 'agent'].some(key => arrival.searchParams.has(key))) onboarding.welcome()
     if (state.tab === 'forum') void loadDistrictForum()
     void purchases.products().then(products => {
       serviceProducts = products
@@ -4126,7 +4213,7 @@ void (async () => {
     void loadCommerceActivity().catch(() => {})
     void restoreCommonsAgentOnce().then(() => {
       if (state.tab === 'market' && state.marketMode === 'purchases') return loadPurchases()
-      if (state.tab === 'market' && state.marketMode === 'organizations') return loadOrganizations()
+      if (state.tab === 'market' && state.marketMode === 'organizations' || state.session && onboarding.currentRole() === 'supplier') return loadOrganizations()
     }).catch(() => notify('Agent Commons could not restore the linked agent.', true))
   } catch (error) {
     $('#network span').textContent = 'Connection interrupted'
