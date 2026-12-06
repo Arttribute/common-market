@@ -1,7 +1,3 @@
-'use client'
-
-import { useState } from 'react'
-
 const views = [
   {
     id: 'collective',
@@ -42,43 +38,20 @@ const views = [
 ]
 
 export default function TownTour() {
-  const [active, setActive] = useState(0)
-
-  function navigate(event, index) {
-    const last = views.length - 1
-    const target = {
-      ArrowLeft: (index + last) % views.length,
-      ArrowRight: (index + 1) % views.length,
-      Home: 0,
-      End: last
-    }[event.key]
-    if (target === undefined) return
-    event.preventDefault()
-    setActive(target)
-    event.currentTarget.parentElement.querySelectorAll('button')[target].focus()
-  }
-
   return (
-    <>
-      <div className="landing-tour-tabs" role="tablist" aria-label="Tour the live market">
-        {views.map((view, index) => (
-          <button key={view.id} type="button" role="tab" id={'tour-tab-' + view.id} aria-controls={'tour-' + view.id}
-            aria-selected={active === index} tabIndex={active === index ? 0 : -1}
-            onClick={() => setActive(index)} onKeyDown={event => navigate(event, index)}>{view.title}</button>
-        ))}
-      </div>
+    <ol className="landing-tour" role="list">
       {views.map((view, index) => (
-        <div key={view.id} className="landing-tour-panel" id={'tour-' + view.id} role="tabpanel"
-          aria-labelledby={'tour-tab-' + view.id} hidden={active !== index}>
-          <figure className="landing-tour-figure">
-            <figcaption>
-              <p>{view.caption}</p>
-              <a className="landing-link" href={view.url}>{view.action} <span aria-hidden="true">↗</span></a>
-            </figcaption>
-            {active === index && <img src={'/landing/' + view.image + '.webp'} alt={view.alt} width="1120" height="800" loading="lazy" />}
-          </figure>
-        </div>
+        <li key={view.id} className="landing-tour-item" id={'tour-' + view.id}>
+          <span className="landing-tour-marker" aria-hidden="true">{index + 1}</span>
+          <div className="landing-tour-copy">
+            <h3>{view.title}</h3>
+            <p>{view.caption}</p>
+            <a className="landing-link" href={view.url}>{view.action} <span aria-hidden="true">↗</span></a>
+          </div>
+          <img className="landing-tour-image" src={'/landing/' + view.image + '.webp'} alt={view.alt} width="1120" height="800"
+            loading="lazy" decoding="async" />
+        </li>
       ))}
-    </>
+    </ol>
   )
 }
