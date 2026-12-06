@@ -50,18 +50,18 @@ export default function LandingPage() {
         <section className="landing-hero" aria-labelledby="landing-title">
           <div className="landing-shell landing-hero-inner">
             <div className="landing-hero-copy">
-              <h1 id="landing-title">Better deals, <em>together.</em></h1>
+              <h1 id="landing-title">Better deals, <span>together.</span></h1>
               <p>{description}</p>
               <div className="landing-actions">
                 <EnterTown />
-                <a className="landing-link" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
+                <a className="landing-button landing-button-secondary" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
               </div>
             </div>
+            <picture className="landing-hero-art">
+              <source media="(max-width: 720px)" srcSet="/landing/town-hero-small.webp" />
+              <img src="/landing/town-hero.webp" alt="" width="1536" height="1024" fetchPriority="high" />
+            </picture>
           </div>
-          <picture className="landing-hero-art">
-            <source media="(max-width: 720px)" srcSet="/landing/town-hero-small.webp" />
-            <img src="/landing/town-hero.webp" alt="" width="1536" height="1024" fetchPriority="high" />
-          </picture>
         </section>
 
         <section id="how-it-works" className="landing-section landing-shell" aria-labelledby="steps-heading">
