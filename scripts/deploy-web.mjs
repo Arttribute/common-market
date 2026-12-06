@@ -54,6 +54,7 @@ writeFileSync(resolve(output, 'config.json'), JSON.stringify({
     { src: '^/.*$', headers: siteHeaders, continue: true },
     { src: '^/_next/static/.*$', headers: { 'Cache-Control': 'public, max-age=31536000, immutable' }, continue: true },
     { src: '^/$', dest: '/index.html' },
+    { src: '^/town/?$', dest: '/town.html' },
     { handle: 'filesystem' },
     { src: '^/.*$', status: 404, dest: '/404.html' }
   ]

@@ -18,7 +18,7 @@ for (const [, names, file] of aliasIndex.matchAll(/export \{([^}]+)\} from '\.\/
 function usedIcons() {
   const names = new Set()
   for (const directory of ['public', 'app']) {
-    for (const file of readdirSync(resolve(root, directory))) {
+    for (const file of readdirSync(resolve(root, directory), { recursive: directory === 'app' })) {
       if (!/\.jsx?$/.test(file) || file === 'icons.js') continue
       const text = readFileSync(resolve(root, directory, file), 'utf8')
       for (const [, name] of text.matchAll(/['"]([a-z][a-z0-9]*(?:-[a-z0-9]+)*)['"]/g)) if (available.has(name)) names.add(name)

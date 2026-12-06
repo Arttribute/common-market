@@ -223,7 +223,7 @@ export function createCommunityWorkspace(ui, initial) {
       node('small', {}, 'Invitees review the charter before joining or applying.')
     ], 'Create invitation link', async data => {
       const { token, expires } = await update(path() + '/invites', { audience: data.get('audience'), ...invitationValues(data) })
-      const url = new URL('/?tab=collectives', location.origin)
+      const url = new URL('/town?tab=collectives', location.origin)
       url.searchParams.set('room', room.id)
       url.searchParams.set('access', token)
       shareInvitation('Invite to ' + room.title, 'The link expires on ' + new Date(expires).toLocaleDateString() + '.', url)
