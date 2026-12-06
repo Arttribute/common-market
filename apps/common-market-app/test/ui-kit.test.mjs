@@ -8,7 +8,7 @@ const pages = new URL('../app/', import.meta.url)
 
 async function sources() {
   const browser = (await readdir(assets)).filter(name => name.endsWith('.js') && name !== 'icons.js')
-  const markup = (await readdir(pages)).filter(name => name.endsWith('.jsx'))
+  const markup = (await readdir(pages, { recursive: true })).filter(name => name.endsWith('.jsx'))
   return Promise.all([...browser.map(name => [assets, name]), ...markup.map(name => [pages, name])]
     .map(async ([root, name]) => ({ name, text: await readFile(new URL(name, root), 'utf8') })))
 }
@@ -34,11 +34,11 @@ test('every icon the interface draws is bundled', async () => {
 })
 
 test('the interface source loads no inline styles or offsite assets', async () => {
-  for (const name of ['layout.jsx', 'page.jsx']) {
-    const page = await readFile(new URL(name, pages), 'utf8')
-    assert.doesNotMatch(page, /\sstyle=/)
-    assert.doesNotMatch(page, /<script(?![^>]*\ssrc=)[^>]*>/i)
-    assert.doesNotMatch(page, /(?:src|href)="https?:/)
+  for (const { name, text } of await sources()) {
+    if (!name.endsWith('.jsx')) continue
+    assert.doesNotMatch(text, /\sstyle=/)
+    assert.doesNotMatch(text, /<script(?![^>]*\ssrc=)[^>]*>/i)
+    assert.doesNotMatch(text, /(?:\bsrc="|<link[^>]+\bhref=")https?:/)
   }
   const css = await readFile(new URL('market.css', assets), 'utf8')
   assert.doesNotMatch(css, /url\((?!["']?\/)/, 'Styles may only load files from this site')

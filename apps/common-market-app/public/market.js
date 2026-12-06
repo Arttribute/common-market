@@ -856,7 +856,7 @@ async function inviteNeighbor() {
   const path = '/world/neighborhood/invitation'
   const { invitation } = await api(path)
   function share(invite) {
-    const url = new URL('/', location.origin)
+    const url = new URL('/town', location.origin)
     url.searchParams.set('invite', invite.code)
     const detail = 'Visitors can see your neighborhood and choose an available plot nearby.'
       + (invite.wallet ? ' This link is restricted to ' + short(invite.wallet) + '.' : '')
@@ -919,7 +919,7 @@ function invitationDialog(heading, description, url, alternate) {
 function invitePreviewNeighbor() {
   const plot = currentView?.home
   if (!plot) throw new Error('Choose a home preview to create a neighborhood invitation.')
-  const url = new URL('/', location.origin)
+  const url = new URL('/town', location.origin)
   url.searchParams.set('near', plot.plotId)
   if (appearance.name) url.searchParams.set('host', appearance.name.trim().slice(0, 24))
   invitationDialog('Invite someone', 'This link shows your home preview and suggests the closest vacant plot by road.', url)
@@ -1159,7 +1159,8 @@ async function connectPersonalAgent() {
     return
   }
   if (!state.config.commonsSignIn) { connectWithProjectKey(); return }
-  const returnTo = location.pathname + location.search
+  // The account service returns to the legacy root entry URL, which preserves the town's query.
+  const returnTo = '/' + location.search
   location.assign('/api/commons/connect?return=' + encodeURIComponent(returnTo))
 }
 
@@ -1474,7 +1475,7 @@ async function inviteCoOwner(org) {
   formDialog('Invite a co-owner to ' + org.name, [node('p', {}, 'Co-owners can manage services and represent the organization.'),
     ...invitationFields()], 'Create invitation link', async data => {
     const { code, expires } = await api('/organizations/' + org.id + '/invitations', { body: invitationValues(data) })
-    const url = new URL('/', location.origin)
+    const url = new URL('/town', location.origin)
     url.searchParams.set('orgInvite', code)
     invitationDialog('Invite a co-owner to ' + org.name, 'One wallet can accept this link before ' + new Date(expires).toLocaleDateString() + '.',
       url, [{ label: 'Manage invitations', icon: 'list', onSelect: () => organizationInvites(org) }])
@@ -2918,7 +2919,7 @@ function marketStage(round) {
 }
 
 function shareDistrict() {
-  const url = new URL('/', location.origin)
+  const url = new URL('/town', location.origin)
   url.searchParams.set('area', currentView.area.id)
   invitationDialog('Share the ' + currentView.area.label, 'Visitors see the same published homes, halls and partner storefronts.', url)
 }
@@ -3573,11 +3574,15 @@ function showMarketEvidence() {
       treasury.refusedSigner && link('Rejected signer', treasuryExplorer + '/tx/' + treasury.refusedSigner))))
 }
 
-function serviceCard(product) {
+const serviceArt = { compute: '/market-services/compute.webp', inference: '/market-services/inference.webp' }
+
+function serviceCard(product, illustrated = false) {
   const buy = nearbyBuy(product)
   const description = buy ? buy.phase === 'voting' ? 'A purchase vote is open nearby' : buy.buyers + ' of ' + buy.minimumBuyers + ' funded buyers'
     : 'Buy on your own or ask your agent to look for a group'
-  return node('article', { class: 'offer-card', id: 'market-service-' + product.id, tabindex: '-1' },
+  const artwork = illustrated && serviceArt[product.id]
+  return node('article', { class: 'offer-card', id: illustrated ? null : 'market-service-' + product.id, tabindex: '-1' },
+    artwork && node('img', { class: 'service-art', src: artwork, alt: '', width: 720, height: 480, loading: 'lazy' }),
     node('header', {}, lead(product.name, product.id === 'compute' ? 'cpu' : 'brain', product.id),
       node('div', {}, node('strong', {}, product.name), node('small', {}, product.unit))),
     node('div', { class: 'offer-price' }, usdc(product.listPrice), node('small', {}, ' per ' + product.unit)),
@@ -3606,7 +3611,7 @@ function marketView() {
   if (state.marketMode === 'organizations') return [...head, ...organizationWorkspace()]
   const market = state.market
   const round = market?.round
-  const stores = serviceProducts.map(serviceCard)
+  const stores = serviceProducts.map(product => serviceCard(product))
   const services = [section('List prices', null, button('Browse catalog', openCatalog, 'link')),
     stores.length ? node('div', { class: 'product-grid' }, stores) : empty('No services are listed yet.')]
   if (!round) return [...head, ...services]
@@ -3642,7 +3647,7 @@ function renderCatalog() {
   const offerSort = { volume: 'minPacks', latency: 'latencyMs' }[sort] ?? 'price'
   const offers = [...(state.market?.round?.offers ?? [])]
     .filter(offer => matches(offer.supplier, supplierLabel(offer), state.market?.title)).sort((a, b) => a[offerSort] - b[offerSort])
-  const contents = [services.length && node('div', { class: 'catalog-grid' }, services.map(serviceCard)),
+  const contents = [services.length && node('div', { class: 'catalog-grid catalog-services' }, services.map(product => serviceCard(product, true))),
     partners.length && section('Partners nearby'), partners.length && rows(partners.map(partner => row(partner.name,
       'Approved by its collective', undefined, () => { catalog.hidden = true; return communityWorkspace.openPartnerDesk(partner.community) },
       lead(partner.name, 'store', partner.id)))),
@@ -4111,6 +4116,12 @@ void (async () => {
     void purchases.products().then(products => {
       serviceProducts = products
       render()
+      if (state.tab === 'market' && arrival.searchParams.get('catalog') === '1') {
+        const url = new URL(location.href)
+        url.searchParams.delete('catalog')
+        history.replaceState(null, '', url)
+        openCatalog()
+      }
     }).catch(() => {})
     void loadCommerceActivity().catch(() => {})
     void restoreCommonsAgentOnce().then(() => {

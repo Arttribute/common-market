@@ -3,7 +3,7 @@
    a calm glass dashboard floating over the pixel town, Inter for the interface and Pixelify Sans for map signs. */
 @import "tailwindcss" source(none);
 @source "../public/*.js";
-@source "../app/*.jsx";
+@source "../app/town/*.jsx";
 
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
 
@@ -721,7 +721,9 @@ button.world-bubble { pointer-events: auto; }
 .welcome-card > small { display: block; margin-top: 8px; color: var(--muted-foreground); }
 .session-line { padding: 8px 10px; border-radius: 8px; }
 .session-line.current { outline: 2px solid var(--primary); background: var(--brand-soft); }
-.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.catalog-services { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+.service-art { width: 100%; height: auto; aspect-ratio: 2.15; object-fit: cover; border-radius: 8px; background: var(--muted); }
 .collective-proposals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); align-items: start; gap: 12px; }
 .collective-proposals .card { margin: 0; overflow-wrap: anywhere; }
 .collective-proposals .card > p { max-width: 75ch; }

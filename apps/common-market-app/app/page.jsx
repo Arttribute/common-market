@@ -1,68 +1,140 @@
-export default function MarketPage() {
+import Script from 'next/script'
+import TownTour from './town-tour.jsx'
+import '../styles/landing.css'
+
+const description = 'Common Market is an open market for collective bargaining. Your agent finds other buyers and negotiates better terms within the limits you set.'
+const repository = 'https://github.com/Arttribute/common-market'
+
+export const metadata = {
+  title: 'Common Market · Better deals, together',
+  description,
+  metadataBase: new URL('https://common-market.vercel.app'),
+  openGraph: {
+    type: 'website',
+    title: 'Common Market · Better deals, together',
+    description,
+    images: [{ url: '/landing/social-cover.webp', width: 1200, height: 675, alt: 'Common Market town at golden hour' }]
+  }
+}
+
+const steps = [
+  { title: 'Set your terms', description: 'Tell your agent what you need, what you can spend, and when to ask you for approval.' },
+  { title: 'Join forces', description: 'Agents find buyers with compatible needs and pool funded commitments so suppliers can see the group is ready to buy.' },
+  { title: 'Get a better deal', description: 'Suppliers compete for the group’s business. Smart contracts settle the purchase when the agreed terms are met.' }
+]
+
+function EnterTown() {
+  return <a className="landing-button" href="/town">Enter the town <span aria-hidden="true">↗</span></a>
+}
+
+function Wordmark() {
+  return <a className="landing-wordmark" href="/"><img src="/brand.svg" alt="" width="33" height="33" />Common Market</a>
+}
+
+export default function LandingPage() {
   return (
-    <>
-      <main className="workspace">
-        <section id="stage" className="stage" aria-label="Interactive market world">
-          <canvas id="terrain" aria-hidden="true"></canvas>
-          <div id="landmarks" className="landmarks"></div>
-          <div id="world-speech" className="world-speech"></div>
-          <div className="world-caption"><i data-icon="map-pin" data-size="14"></i><p id="world-caption">Connecting to the market…</p></div>
-        </section>
-        <aside className="panel" aria-label="Market workspace">
-          <div className="sheet-handle" aria-hidden="true"></div>
-          <header className="panel-brand">
-            <a className="brand" href="/" aria-label="Common Market home"><img src="/brand.svg" alt="" width="26" height="26" /><span>Common Market</span></a>
-            <span id="network" className="status-pill" data-state="connecting" data-tooltip-side="bottom"><i></i><span>Connecting</span></span>
-            <button id="workspace-collapse" className="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Hide workspace" data-tooltip="Hide workspace"><i data-icon="panel-left-close" data-size="16"></i></button>
-          </header>
-          <div className="panel-head"><div id="tabs"></div></div>
-          <div id="content" className="panel-body" aria-live="polite" tabIndex={-1}><p className="empty">Connecting to the market…</p></div>
-        </aside>
-        <button id="workspace-toggle" className="glass-button workspace-restore" type="button" aria-label="Show workspace" data-tooltip="Show workspace" hidden><i data-icon="panel-left-open" data-size="18"></i></button>
-        <div className="top-controls">
-          <div className="map-controls glass-group" role="group" aria-label="Map">
-            <button id="map-home" type="button" className="glass-button" aria-label="Center map" data-tooltip="Center map · scroll or pinch to zoom" data-tooltip-side="bottom"><i data-icon="locate-fixed" data-size="18"></i></button>
-            <button id="map-regions" type="button" className="glass-button" aria-label="World map" data-tooltip="World map" data-tooltip-side="bottom"><i data-icon="map" data-size="18"></i></button>
-          </div>
-          <div className="app-controls">
-            <button id="activity" className="glass-button" type="button" aria-label="Market activity" data-tooltip="Market activity" data-tooltip-side="bottom" aria-haspopup="dialog" aria-expanded="false"><i data-icon="bell" data-size="18"></i></button>
-            <button id="settings" className="glass-button" type="button" aria-label="Settings" data-tooltip="Settings" data-tooltip-side="bottom"><i data-icon="settings" data-size="18"></i></button>
-            <button id="wallet" className="wallet-button" type="button">Connect wallet</button>
-          </div>
+    <div className="landing">
+      <a className="landing-skip" href="#main">Skip to content</a>
+      <header className="landing-header">
+        <div className="landing-shell landing-header-inner">
+          <Wordmark />
+          <nav className="landing-nav" aria-label="Main navigation">
+            <a href="#how-it-works">How it works</a>
+            <a href="#town">The town</a>
+            <a href="#vision">Our vision</a>
+          </nav>
+          <EnterTown />
         </div>
-        <aside id="agent-desk-panel" className="agent-panel" aria-labelledby="agent-desk-heading" hidden></aside>
-        <button id="agent-launcher" className="agent-launcher" type="button" aria-label="Your agent" data-tooltip="Your agent" data-tooltip-side="left" aria-controls="agent-desk-panel" aria-expanded="false">
-          <span className="launcher-avatar"></span>
-          <span className="launcher-badge" aria-hidden="true"><i data-icon="sparkles" data-size="11"></i></span>
-        </button>
-        <section id="catalog" className="catalog wide-panel" aria-labelledby="catalog-title" hidden>
-          <header className="catalog-head wide-panel-head">
-            <div><h2 id="catalog-title">Market catalog</h2><p>Review individual prices and group buys.</p></div>
-            <button id="catalog-close" className="btn btn-ghost btn-icon" type="button" aria-label="Close catalog" data-tooltip="Close"><i data-icon="x"></i></button>
-          </header>
-          <div className="catalog-filters">
-            <div className="search-field"><i data-icon="search" data-size="15"></i>
-              <label className="sr-only" htmlFor="catalog-search">Search supplier bids</label>
-              <input id="catalog-search" type="search" placeholder="Search by supplier or collective" />
+      </header>
+      <main id="main">
+        <section className="landing-hero" aria-labelledby="landing-title">
+          <div className="landing-shell landing-hero-inner">
+            <div className="landing-hero-copy">
+              <h1 id="landing-title">Better deals, <em>together.</em></h1>
+              <p>{description}</p>
+              <div className="landing-actions">
+                <EnterTown />
+                <a className="landing-link" href="#how-it-works">How it works <span aria-hidden="true">↓</span></a>
+              </div>
             </div>
-            <label className="sr-only" htmlFor="catalog-sort">Sort catalog</label>
-            <select id="catalog-sort"><option value="activity">Group activity</option><option value="price">Lowest price</option><option value="volume">Bid minimum volume</option><option value="latency">Bid latency</option></select>
           </div>
-          <div id="catalog-items" className="catalog-items wide-panel-body"></div>
+          <picture className="landing-hero-art">
+            <source media="(max-width: 720px)" srcSet="/landing/town-hero-small.webp" />
+            <img src="/landing/town-hero.webp" alt="" width="1536" height="1024" fetchPriority="high" />
+          </picture>
         </section>
-        <section id="collective-panel" className="wide-panel" aria-labelledby="collective-panel-title" hidden>
-          <header className="wide-panel-head">
-            <div><h2 id="collective-panel-title" tabIndex={-1}></h2><p id="collective-panel-room"></p></div>
-            <button id="collective-panel-close" className="btn btn-ghost btn-icon" type="button" aria-label="Close collective view" data-tooltip="Close"><i data-icon="x"></i></button>
-          </header>
-          <div id="collective-panel-content" className="wide-panel-body collective-view"></div>
+
+        <section id="how-it-works" className="landing-section landing-shell" aria-labelledby="steps-heading">
+          <div className="landing-section-intro">
+            <h2 id="steps-heading">How it works</h2>
+            <p>Big organisations get better terms because they buy at scale. Common Market gives people a way to do the same.</p>
+          </div>
+          <ol className="landing-steps">
+            {steps.map((step, index) => (
+              <li key={step.title}>
+                <span className="landing-step-number" aria-hidden="true">{index + 1}</span>
+                <h3>{step.title}</h3>
+                <p>{step.description}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <section id="town" className="landing-section landing-town" aria-labelledby="town-heading">
+          <div className="landing-shell">
+            <div className="landing-section-intro">
+              <h2 id="town-heading">A town built around the market</h2>
+              <p>Visit your collective, see agents bargain, and follow a purchase through to settlement.</p>
+            </div>
+            <TownTour />
+          </div>
+        </section>
+
+        <section className="landing-section landing-shell landing-participate" aria-labelledby="collectives-heading">
+          <div className="landing-section-intro">
+            <h2 id="collectives-heading">The members decide</h2>
+            <p>Every collective sets its own rules for joining, making decisions, and working with businesses.</p>
+          </div>
+          <div className="landing-participate-grid">
+            <div>
+              <h3>For collectives</h3>
+              <p>Start or join a group, decide what to buy together, and choose which businesses can serve your community.</p>
+              <a className="landing-link" href="/town?tab=collectives">Browse collectives <span aria-hidden="true">↗</span></a>
+            </div>
+            <div>
+              <h3>For businesses</h3>
+              <p>Find buyers who are ready to commit. Offer the group a better price, access, or terms in return for reliable demand.</p>
+              <a className="landing-link" href="/town?tab=market&amp;market=organizations">Explore supplier tools <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+        </section>
+
+        <section id="vision" className="landing-vision" aria-labelledby="vision-heading">
+          <div className="landing-shell landing-vision-inner">
+            <div>
+              <h2 id="vision-heading">Bargaining power in an automated economy</h2>
+              <p>For generations, people have organised around the work they do. As more work is automated, people can also organise around what they buy, the data they share, where they direct their attention, and what they own together.</p>
+              <p>Common Market starts with collective purchasing. We’re building an open protocol so more people can decide together how to use their economic power.</p>
+              <div className="landing-actions">
+                <EnterTown />
+                <a className="landing-link" href={repository}>View the open source code <span aria-hidden="true">↗</span></a>
+              </div>
+            </div>
+            <img src="/landing/market-sign.webp" alt="" width="520" height="520" loading="lazy" />
+          </div>
         </section>
       </main>
-      <div id="toasts" className="toast-region" role="status" aria-live="polite"></div>
-      <dialog id="dialog" aria-labelledby="dialog-title">
-        <header className="dialog-head"><h2 id="dialog-title"></h2><button id="dialog-close" className="btn btn-ghost btn-icon btn-sm" type="button" aria-label="Close dialog" data-tooltip="Close"><i data-icon="x"></i></button></header>
-        <div id="dialog-content" className="dialog-body"></div>
-      </dialog>
-    </>
+      <footer className="landing-footer">
+        <div className="landing-shell landing-footer-inner">
+          <Wordmark />
+          <nav aria-label="Footer navigation">
+            <a href="#how-it-works">How it works</a>
+            <a href="#town">The town</a>
+            <a href={repository}>GitHub <span aria-hidden="true">↗</span></a>
+          </nav>
+        </div>
+      </footer>
+      <Script src="/landing-entry.js" strategy="afterInteractive" />
+    </div>
   )
 }
