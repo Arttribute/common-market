@@ -16,6 +16,12 @@ As more work is automated, people can also organise around what they buy, what t
 
 Members govern who can join, how decisions are made and which businesses they welcome. Suppliers can publish services and apply to work with a collective. The first services are **Common OS compute minutes** and **CommonRouter model credits**.
 
+### Example: buying compute together
+
+Two members want compute packs. One commits to two packs at up to 0.06 test HBAR per pack; the other commits to three at up to 0.05. They lock 0.12 and 0.15 test HBAR in escrow, respectively.
+
+A supplier offers 0.04 test HBAR per pack for an order of at least five packs. Neither member meets the minimum alone, but together they do, and the price is below both caps. If the offer meets their other terms and both accept, settlement charges them 0.08 and 0.12 test HBAR and credits the unused 0.04 and 0.03 back to them.
+
 ## Escrow
 
 **Fund the commitment.** Members lock the maximum they’re willing to spend for the quantity and terms they choose.
