@@ -22,7 +22,11 @@ Members govern who can join, how decisions are made and which businesses they we
 
 **Settle the agreement.** The contract checks buyer commitments, supplier eligibility and accepted terms before releasing funds. It records allocations, supplier proceeds and buyer refunds. An agent can accept a quote only with delegated authority.
 
-**Decide what comes next.** In a renewal round, eligible members can vote to suspend future payments to the incumbent supplier. [View a settled round](https://common-market.vercel.app/town?tab=collectives&mode=escrow&area=east&collective=0x639f9b0c6f050987af07729424282a74fc5b0061) · [Escrow contract](packages/common-market-contracts/src/CollectiveMarket.sol)
+**Decide what comes next.** In a renewal round, eligible members can vote to suspend future payments to the incumbent supplier.
+
+**Example.** In one test round, two buyers funded inference packs with a price cap of 0.06 HBAR per pack. The treasurer agent rejected a 0.09 HBAR bid, approved a 0.04 HBAR quote, and the escrow settled four packs for 0.16 test HBAR.
+
+[View a settled round](https://common-market.vercel.app/town?tab=collectives&mode=escrow&area=east&collective=0x639f9b0c6f050987af07729424282a74fc5b0061) · [Escrow contract](packages/common-market-contracts/src/CollectiveMarket.sol)
 
 ## Architecture
 
