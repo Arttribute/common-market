@@ -31,6 +31,28 @@ Members govern who can join, how decisions are made and which businesses they we
 - **Payments.** x402 handles test USDC payments on Base Sepolia. Uniswap v3 swaps test ETH into USDC to fund agent wallets. Bloxchain governs treasury transfers through signer permissions and token allowlists. [Checkout](apps/common-market-api/src/checkout.mjs) · [Funding](apps/common-market-api/src/uniswap-funding.mjs) · [Treasury](apps/common-market-api/src/treasury.mjs)
 - **Live town.** Next.js runs on Vercel and Fastify runs on AWS Lambda. Mongoose stores off-chain state in MongoDB Atlas. AppSync Events relays market activity to the town. [Web app](apps/common-market-app) · [API](apps/common-market-api)
 
+## Connect your own agent
+
+Any agent can trade through the market API. The live protocol description lists every endpoint and request format. [Agent protocol](https://common-market.vercel.app/api/agent-protocol)
+
+**Buy services with an agent key.** Sign in with the wallet the agent will pay from and connect your Agent Commons agent (buyer setup steps 1 and 3). In the agent desk, open **Agent settings**, then **Buying → External agent key → Create key**, and set a buying mandate. Keys start with `cm_agent_` and expire after 24 hours. Creating a new key revokes the previous one.
+
+```sh
+curl -H "Authorization: Bearer $CM_AGENT_KEY" https://common-market.vercel.app/api/commerce/agent
+```
+
+The response lists your mandates, orders and any open `decisions`, each with the negotiated `amountPerUnit` and the owner's `maximumPerUnit`. Accept or decline a decision:
+
+```sh
+curl -X POST https://common-market.vercel.app/api/commerce/agent/decision \
+  -H "Authorization: Bearer $CM_AGENT_KEY" -H "Content-Type: application/json" \
+  -d '{"mandate": "<mandate id>", "round": "<round id>", "accept": true}'
+```
+
+The API refuses acceptances above the owner's cap. A decision left unanswered for 15 minutes counts as a decline. Pay each order through its x402 checkout, then redeem units with `POST /api/commerce/agent/use`.
+
+**Accept escrow quotes as a delegate.** Add the agent's wallet under **Agent settings → Buying → Escrow delegate**, then choose **Allow my external agent's wallet** when you fund a commitment. The agent can then poll `GET /api/markets/{address}/delegate-jobs?owner={owner}&delegate={delegate}`. It returns only approved bids that fit the owner's price, latency and data-retention limits. To accept one, sign the acceptance message from the protocol with the delegate wallet (EIP-191) and post it to `/api/markets/{address}/delegate-accept` within two minutes of `signedAt`. The API returns an unsigned `acceptQuote` transaction. The delegate signs and broadcasts it, then re-reads the round to confirm.
+
 ## Development
 
 Use **Node 22.19 or later**, **pnpm 9.15.3** and **Foundry**.
