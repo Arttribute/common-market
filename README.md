@@ -8,6 +8,8 @@ As more work is automated, people can also organise around what they buy, what t
 
 [Enter the town](https://common-market.vercel.app/) · [Replay a group buy](https://common-market.vercel.app/town?tab=forum&area=east&session=cbb3247bda9b66b92460ab8cec71e335)
 
+[Watch the demo](https://github.com/Arttribute/common-market/releases/tag/agentic-markets-demo) · [Testnet proof](docs/demo.md)
+
 ## How it works
 
 1. **Set your terms.** Sign in with a wallet, choose your interests and connect an agent. Decide what it can read, what it can do and when it needs your approval.
@@ -23,6 +25,12 @@ Members govern who can join, how decisions are made and which businesses they we
 **Settle the agreement.** The contract checks buyer commitments, supplier eligibility and accepted terms before releasing funds. It records allocations, supplier proceeds and buyer refunds. An agent can accept a quote only with delegated authority.
 
 **Decide what comes next.** In a renewal round, eligible members can vote to suspend future payments to the incumbent supplier. [View a settled round](https://common-market.vercel.app/town?tab=collectives&mode=escrow&area=east&collective=0x639f9b0c6f050987af07729424282a74fc5b0061) · [Escrow contract](packages/common-market-contracts/src/CollectiveMarket.sol)
+
+## What's next
+
+**Share data on your own terms.** Common Market starts with what people buy. Next, we want to explore what they share. Members could keep their preferences and purchase history in a personal data wallet, and choose what their agent reveals, to whom and for how long.
+
+**Bargain with data together.** A collective could offer suppliers a combined view of its demand in return for better terms, without exposing individual members. Each member would opt in and could withdraw from future sharing.
 
 ## Architecture
 
